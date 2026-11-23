@@ -193,7 +193,7 @@ def count_all_open_positions():
 
 
 # =====================================================================
-# --- CORRECTION 1 : FERMETURE SÉCURISÉE AVEC PRIX ET TRY/EXCEPT ---
+# --- CORRECTION 1 : FERMETURE SÉCURISÉE (Annulation ordres + Market) ---
 # =====================================================================
 def close_position(symbol, pos, reason, price, pnl_pct):
     global daily_losses, daily_realized_pnl_usdc
@@ -202,14 +202,21 @@ def close_position(symbol, pos, reason, price, pnl_pct):
     contracts = pos['contracts']
 
     try:
-        # Hyperliquid exige le prix actuel pour calculer le slippage maximum
-        current_price = get_current_price(symbol, price)
-        
+        # 1. Annuler les ordres ouverts (SL/TP natifs) pour libérer les fonds bloqués
+        try:
+            exchange.cancel_all_orders(symbol)
+        except Exception as cancel_err:
+            print(f"Note: Impossible d'annuler les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
+
+        # 2. Fermer la position au marché
+        # On passe None pour le prix (car c'est un ordre Market) et on gère le slippage via params
         if side == 'long':
-            exchange.create_order(symbol, 'market', 'sell', contracts, current_price)
+            params = {'slippage': 0.05} # 5% de slippage max
+            exchange.create_order(symbol, 'market', 'sell', contracts, None, params=params)
             direction_label = "LONG"
         else:
-            exchange.create_order(symbol, 'market', 'buy', contracts, current_price)
+            params = {'slippage': 0.05}
+            exchange.create_order(symbol, 'market', 'buy', contracts, None, params=params)
             direction_label = "SHORT"
 
         estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
@@ -224,7 +231,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
 
         msg = (
             f"🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
-            f"Prix: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
+            f"Prix estimé: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
             f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
         )
         print(msg, flush=True)
@@ -479,7 +486,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             return line, free_usdc, analysis
 
         # =====================================================================
-        # --- CORRECTION 2 : SL/TP NATIFS (SUR LE SERVEUR HYPERLIQUID) ---
+        # --- CORRECTION 2 : SL/TP NATIFS AVEC SYNTAXE CCXT (stopLossPrice) ---
         # =====================================================================
         if long_trend and long_trigger and long_rsi_ok:
             # Ordre Limit : On achète très légèrement en dessous du prix du marché pour être Maker
@@ -490,7 +497,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 + tp_dist_ratio)))
             
             # Envoi de l'ordre avec les protections natives
-            params = {'stopLoss': sl_val, 'takeProfit': tp_val}
+            params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'buy', amount, limit_price, params=params)
             
             with state_lock:
@@ -517,7 +524,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 - tp_dist_ratio)))
             
             # Envoi de l'ordre avec les protections natives
-            params = {'stopLoss': sl_val, 'takeProfit': tp_val}
+            params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'sell', amount, limit_price, params=params)
             
             with state_lock:
@@ -726,7 +733,8 @@ DASHBOARD_HTML = """
     }
 
     loadStatus();
-    setInterval(loadStatus, 30000);
+    // Rafraîchissement en direct toutes les 3 secondes
+    setInterval(loadStatus, 3000);
   </script>
 </body>
 </html>
