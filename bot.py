@@ -35,7 +35,7 @@ MIN_ATR_PCT = 0.0012          # Filtre volatilité minimale (ATR / prix >= 0.12%
 
 # --- FILTRE DE VOLUME ---
 VOL_SMA_PERIOD = 20           # Moyenne mobile du volume sur 20 bougies
-MIN_VOL_MULT = 1.2            # Volume actuel >= 1.2 x moyenne du volume
+MIN_VOL_MULT = 1.05           # Volume bougie clôturée >= 1.05 x moyenne récente
 
 # --- STOP-LOSS JOURNALIER ---
 MAX_DAILY_LOSSES = 3          # Coupe-circuit après 3 trades perdants sur la journée
@@ -45,7 +45,7 @@ CLOSE_POSITIONS_ON_DAILY_SL = False  # True = ferme aussi les positions ouvertes
 daily_losses = 0
 daily_realized_pnl_usdc = 0.0
 daily_start_equity = None
-current_day = pd.Timestamp.utcnow().date()
+current_day = pd.Timestamp.now('UTC').date()
 
 
 def send_telegram_message(message):
@@ -83,7 +83,6 @@ def set_initial_leverage(symbol, leverage):
     try:
         exchange.load_markets()
         market = exchange.market(symbol)
-        # Certaines versions de ccxt acceptent (leverage, symbol) ou (leverage, symbol, params)
         try:
             exchange.set_leverage(leverage, symbol)
         except TypeError:
@@ -96,6 +95,17 @@ def set_initial_leverage(symbol, leverage):
         print(msg, flush=True)
         send_telegram_message(msg)
         return False
+
+
+def get_current_price(symbol, fallback_price):
+    try:
+        ticker = exchange.fetch_ticker(symbol)
+        last_price = ticker.get('last') or ticker.get('close')
+        if last_price is not None and float(last_price) > 0:
+            return float(last_price)
+    except Exception:
+        pass
+    return float(fallback_price)
 
 
 def compute_indicators(df):
@@ -189,82 +199,86 @@ def check_signal(symbol, daily_stop_active=False):
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
 
-        prev = df.iloc[-2]
-        last = df.iloc[-1]
-        price = float(last['close'])
-        atr = float(last['ATR_14'])
-        rsi = float(last['RSI_14'])
-        vol = float(last['volume'])
-        vol_sma = float(last['VOL_SMA']) if pd.notna(last['VOL_SMA']) else 0.0
+        # Utilise la dernière bougie clôturée (iloc[-2]) pour éviter les signaux sur bougie incomplète
+        prev_closed = df.iloc[-3]
+        closed = df.iloc[-2]
+        forming_close = float(df.iloc[-1]['close'])
 
-        if atr <= 0 or price <= 0:
-            return f"⚠️ ATR ou prix invalide pour {symbol}"
+        closed_price = float(closed['close'])
+        live_price = get_current_price(symbol, forming_close)
+        atr = float(closed['ATR_14'])
+        rsi = float(closed['RSI_14'])
+        vol = float(closed['volume'])
+        vol_sma = float(closed['VOL_SMA']) if pd.notna(closed['VOL_SMA']) else 0.0
 
-        atr_ratio = atr / price
+        if atr <= 0 or closed_price <= 0 or live_price <= 0:
+            return f"⚠️ Données ATR ou prix invalides pour {symbol}"
+
+        atr_ratio = atr / closed_price
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
         tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
         be_dist_ratio = ATR_BE_MULT * atr_ratio
 
         pos = get_open_position(symbol)
 
-        # --- 1. GESTION POSITION OUVERTE ---
+        # --- 1. GESTION POSITION OUVERTE (PRIX TEMPS RÉEL) ---
         if pos:
             entry = pos['entry_price']
             side = pos['side']
 
             if side == 'long':
-                pnl_pct = (price - entry) / entry
+                pnl_pct = (live_price - entry) / entry
             else:
-                pnl_pct = (entry - price) / entry
+                pnl_pct = (entry - live_price) / entry
 
             if daily_stop_active and CLOSE_POSITIONS_ON_DAILY_SL:
-                return close_position(symbol, pos, "Stop-Loss Journalier", price, pnl_pct)
+                return close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct)
 
             if side == 'long':
                 tp_price = entry * (1 + tp_dist_ratio)
                 be_trigger_price = entry * (1 + be_dist_ratio)
 
-                if price >= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", price, pnl_pct)
+                if live_price >= tp_price:
+                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
 
-                if price >= be_trigger_price:
+                if live_price >= be_trigger_price:
                     sl_price = entry * 1.0005
                     sl_label = "Breakeven+"
                 else:
                     sl_price = entry * (1 - sl_dist_ratio)
                     sl_label = "SL ATR"
 
-                if price <= sl_price:
-                    return close_position(symbol, pos, sl_label, price, pnl_pct)
+                if live_price <= sl_price:
+                    return close_position(symbol, pos, sl_label, live_price, pnl_pct)
 
-                if last['EMA_9'] < last['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Essoufflement EMA9<EMA21", price, pnl_pct)
+                if closed['EMA_9'] < closed['EMA_21'] and pnl_pct > 0:
+                    return close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct)
 
-                return f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                return f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
 
             else:  # SHORT
                 tp_price = entry * (1 - tp_dist_ratio)
                 be_trigger_price = entry * (1 - be_dist_ratio)
 
-                if price <= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", price, pnl_pct)
+                if live_price <= tp_price:
+                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
 
-                if price <= be_trigger_price:
+                if live_price <= be_trigger_price:
                     sl_price = entry * 0.9995
                     sl_label = "Breakeven+"
                 else:
                     sl_price = entry * (1 + sl_dist_ratio)
                     sl_label = "SL ATR"
 
-                if price >= sl_price:
-                    return close_position(symbol, pos, sl_label, price, pnl_pct)
+                if live_price >= sl_price:
+                    return close_position(symbol, pos, sl_label, live_price, pnl_pct)
 
-                if last['EMA_9'] > last['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Rebond EMA9>EMA21", price, pnl_pct)
+                if closed['EMA_9'] > closed['EMA_21'] and pnl_pct > 0:
+                    return close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct)
 
-                return f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                return f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
 
-        # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
+        # --- 2. RECHERCHE NOUVELLE ENTRÉE (SUR BOUGIE CLÔTURÉE) ---
         if daily_stop_active:
             return f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}"
 
@@ -280,31 +294,31 @@ def check_signal(symbol, daily_stop_active=False):
         if free_usdc < (ORDER_SIZE_USDC / max(LEVERAGE, 1)):
             return f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC) pour {symbol}"
 
-        raw_amount = ORDER_SIZE_USDC / price
+        raw_amount = ORDER_SIZE_USDC / live_price
         amount = float(exchange.amount_to_precision(symbol, raw_amount))
         if amount <= 0:
             return f"⚠️ Taille nulle pour {symbol}"
 
-        long_trend = price > last['EMA_50'] and last['EMA_9'] > last['EMA_21']
+        long_trend = closed_price > closed['EMA_50'] and closed['EMA_9'] > closed['EMA_21']
         long_trigger = (
-            (prev['EMA_9'] <= prev['EMA_21'] and last['EMA_9'] > last['EMA_21'])
-            or (last['low'] <= last['EMA_21'] * 1.0015 and price > last['EMA_21'])
+            (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and closed['EMA_9'] > closed['EMA_21'])
+            or (closed['low'] <= closed['EMA_21'] * 1.0015 and closed_price > closed['EMA_21'])
         )
         long_rsi_ok = 46 <= rsi <= 67
 
-        short_trend = price < last['EMA_50'] and last['EMA_9'] < last['EMA_21']
+        short_trend = closed_price < closed['EMA_50'] and closed['EMA_9'] < closed['EMA_21']
         short_trigger = (
-            (prev['EMA_9'] >= prev['EMA_21'] and last['EMA_9'] < last['EMA_21'])
-            or (last['high'] >= last['EMA_21'] * 0.9985 and price < last['EMA_21'])
+            (prev_closed['EMA_9'] >= prev_closed['EMA_21'] and closed['EMA_9'] < closed['EMA_21'])
+            or (closed['high'] >= closed['EMA_21'] * 0.9985 and closed_price < closed['EMA_21'])
         )
         short_rsi_ok = 33 <= rsi <= 54
 
         if long_trend and long_trigger and long_rsi_ok:
             exchange.create_order(symbol, 'market', 'buy', amount)
-            sl_val = price * (1 - sl_dist_ratio)
-            tp_val = price * (1 + tp_dist_ratio)
+            sl_val = live_price * (1 - sl_dist_ratio)
+            tp_val = live_price * (1 + tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE LONG (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {price}$\n"
+                f"⚡ ENTRÉE LONG (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {live_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
@@ -313,17 +327,17 @@ def check_signal(symbol, daily_stop_active=False):
 
         if short_trend and short_trigger and short_rsi_ok:
             exchange.create_order(symbol, 'market', 'sell', amount)
-            sl_val = price * (1 + sl_dist_ratio)
-            tp_val = price * (1 - tp_dist_ratio)
+            sl_val = live_price * (1 + sl_dist_ratio)
+            tp_val = live_price * (1 - tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE SHORT (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {price}$\n"
+                f"⚡ ENTRÉE SHORT (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {live_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
             send_telegram_message(msg)
             return msg
 
-        return f"⚪ Veille {symbol} | Prix: {price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
+        return f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
 
     except Exception as e:
         return f"❌ Erreur sur {symbol}: {e}"
@@ -332,7 +346,6 @@ def check_signal(symbol, daily_stop_active=False):
 def bot_loop():
     global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day
 
-    # Réglage automatique du levier au démarrage
     for crypto in cryptos:
         set_initial_leverage(crypto, LEVERAGE)
         time.sleep(0.5)
@@ -340,7 +353,7 @@ def bot_loop():
     daily_start_equity = get_account_equity_usdc()
 
     while True:
-        today = pd.Timestamp.utcnow().date()
+        today = pd.Timestamp.now('UTC').date()
         if today != current_day:
             current_day = today
             daily_losses = 0
@@ -352,7 +365,7 @@ def bot_loop():
 
         stop_hit, stop_reason = is_daily_stop_hit()
         print(
-            f"\n--- Scan Scalping | {pd.Timestamp.utcnow()} | "
+            f"\n--- Scan Scalping | {pd.Timestamp.now('UTC')} | "
             f"PnL jour: {daily_realized_pnl_usdc:+.2f} USDC | Pertes: {daily_losses}/{MAX_DAILY_LOSSES} | "
             f"Stop jour: {'OUI (' + stop_reason + ')' if stop_hit else 'NON'} ---",
             flush=True
@@ -367,7 +380,7 @@ def bot_loop():
 
 @app.route('/')
 def home():
-    return "Bot Scalping Hyperliquid (Levier + Volume + Stop-Loss Journalier) actif !"
+    return "Bot Scalping Hyperliquid actif !"
 
 
 if __name__ == "__main__":
