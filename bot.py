@@ -9,6 +9,7 @@ from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
+# --- CONFIGURATION HYPERLIQUID ---
 HL_PRIVATE_KEY = os.environ.get("HYPERLIQUID_PRIVATE_KEY")
 HL_WALLET_ADDRESS = os.environ.get("HYPERLIQUID_WALLET_ADDRESS")
 
@@ -17,34 +18,38 @@ exchange = ccxt.hyperliquid({
     'walletAddress': HL_WALLET_ADDRESS,
     'enableRateLimit': True,
     'timeout': 30000,
+    # 'sandbox': True, # DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET AVANT LE RÉEL
 })
 
+# --- CONFIGURATION TELEGRAM & DASHBOARD ---
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 # --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
-TIMEFRAME_HTF = '1h'            # Filtre de tendance supérieure (Multi-Timeframe)
-LOOP_INTERVAL = 45              # Secondes entre deux cycles d'analyse
-ORDER_SIZE_USDC = 15.0          # Taille nominale par trade en USDC
-LEVERAGE = 2                    # Levier réduit à 2x pour la sécurité
-COOLDOWN_SECONDS = 180          # Pause anti-surchauffe par paire (3 min)
+TIMEFRAME_HTF = '1h'            # Filtre de tendance supérieure
+LOOP_INTERVAL = 45              # Secondes entre deux cycles
+ORDER_SIZE_USDC = 15.0          # Taille nominale par trade
+LEVERAGE = 2                    # Levier réduit pour la sécurité
+COOLDOWN_SECONDS = 180          # Pause anti-surchauffe (3 min)
+MAX_CONCURRENT_POSITIONS = 1    # Maximum 1 seule position ouverte sur tout le bot
 
-ATR_SL_MULT = 1.2               # Stop-Loss initial = 1.2 x ATR
-ATR_TP_MULT = 1.8               # Take-Profit = 1.8 x ATR
-ATR_BE_MULT = 0.7               # Passage en Breakeven dès +0.7 x ATR
-MIN_SL_PCT = 0.0035             # Plancher Stop-Loss minimal (0.35%)
-MIN_ATR_PCT = 0.0012            # Filtre volatilité minimale (ATR / prix >= 0.12%)
+# Gestion des Stop-Loss / Take-Profit (basés sur l'ATR)
+ATR_SL_MULT = 1.2               # SL initial = 1.2 x ATR
+ATR_TP_MULT = 1.8               # TP = 1.8 x ATR
+ATR_BE_MULT = 0.7               # Breakeven dès +0.7 x ATR
+MIN_SL_PCT = 0.0035             # Plancher SL (0.35%)
+MIN_ATR_PCT = 0.0012            # Filtre volatilité min (0.12%)
 
-# --- FILTRE DE VOLUME ---
-VOL_SMA_PERIOD = 20             # Moyenne mobile du volume sur 20 bougies
-MIN_VOL_MULT = 1.20             # Augmenté : Volume bougie clôturée >= 1.20x la moyenne
+# Filtre de Volume
+VOL_SMA_PERIOD = 20
+MIN_VOL_MULT = 1.20             # Augmenté : exige un vrai pic de volume
 
-# --- STOP-LOSS JOURNALIER ---
-MAX_DAILY_LOSSES = 3            # Coupe-circuit après 3 trades perdants sur la journée
-MAX_DAILY_LOSS_PCT = 2.0        # Stop-loss journalier max en % du solde de référence du jour
-CLOSE_POSITIONS_ON_DAILY_SL = True # Si stop journalier atteint, on ferme tout
+# Stop-Loss Journalier
+MAX_DAILY_LOSSES = 3            # Coupe-circuit après 3 trades perdants
+MAX_DAILY_LOSS_PCT = 2.0        # Max 2% de perte sur la journée
+CLOSE_POSITIONS_ON_DAILY_SL = True
 
 cryptos = [
     'BTC/USDC:USDC',
@@ -62,18 +67,9 @@ last_trade_ts = {sym: 0.0 for sym in cryptos}
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
 last_pair_analysis = {
     sym: {
-        "symbol": sym,
-        "status": "En attente",
-        "price": None,
-        "rsi": None,
-        "vol_ratio": None,
-        "atr_pct": None,
-        "ema9": None,
-        "ema21": None,
-        "ema50": None,
-        "ema200": None,
-        "setup": "Aucun",
-        "detail": "En attente du premier scan...",
+        "symbol": sym, "status": "En attente", "price": None, "rsi": None,
+        "vol_ratio": None, "atr_pct": None, "ema9": None, "ema21": None,
+        "ema50": None, "ema200": None, "setup": "Aucun", "detail": "En attente...",
     }
     for sym in cryptos
 }
@@ -95,11 +91,7 @@ def send_telegram_message(message):
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            requests.post(
-                url,
-                data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
-                timeout=10
-            )
+            requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
         except Exception as e:
             print(f"Erreur Telegram: {e}", flush=True)
 
@@ -156,7 +148,7 @@ def compute_indicators(df):
     df['EMA_9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['EMA_21'] = df['close'].ewm(span=21, adjust=False).mean()
     df['EMA_50'] = df['close'].ewm(span=50, adjust=False).mean()
-    df['EMA_200'] = df['close'].ewm(span=200, adjust=False).mean() # Nouveau
+    df['EMA_200'] = df['close'].ewm(span=200, adjust=False).mean()
 
     delta = df['close'].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -175,21 +167,29 @@ def compute_indicators(df):
 
 
 def get_open_position(symbol):
-    positions = exchange.fetch_positions([symbol])
-    for pos in positions:
-        contracts = float(pos.get('contracts') or 0)
-        if contracts > 0:
-            side = (pos.get('side') or '').lower()
-            if side not in ('long', 'short'):
-                side = 'long'
-            entry_price = float(pos.get('entryPrice') or 0)
-            if entry_price > 0:
-                return {
-                    'side': side,
-                    'contracts': contracts,
-                    'entry_price': entry_price,
-                }
+    try:
+        positions = exchange.fetch_positions([symbol])
+        for pos in positions:
+            contracts = float(pos.get('contracts') or 0)
+            if contracts > 0:
+                side = (pos.get('side') or '').lower()
+                if side not in ('long', 'short'):
+                    side = 'long'
+                entry_price = float(pos.get('entryPrice') or 0)
+                if entry_price > 0:
+                    return {'side': side, 'contracts': contracts, 'entry_price': entry_price}
+    except Exception as e:
+        print(f"Erreur récupération position {symbol}: {e}", flush=True)
     return None
+
+
+def count_all_open_positions():
+    """Vérifie combien de positions sont ouvertes sur l'ensemble du bot"""
+    count = 0
+    for sym in cryptos:
+        if get_open_position(sym):
+            count += 1
+    return count
 
 
 def close_position(symbol, pos, reason, price, pnl_pct):
@@ -221,10 +221,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
     )
     print(msg, flush=True)
-    log_event(
-        f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)",
-        is_trade=True
-    )
+    log_event(f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)", is_trade=True)
     send_telegram_message(msg)
     return msg
 
@@ -248,21 +245,12 @@ def is_daily_stop_hit():
 
 def check_signal(symbol, free_usdc, daily_stop_active=False):
     analysis = {
-        "symbol": symbol,
-        "status": "Erreur",
-        "price": None,
-        "rsi": None,
-        "vol_ratio": None,
-        "atr_pct": None,
-        "ema9": None,
-        "ema21": None,
-        "ema50": None,
-        "ema200": None,
-        "setup": "Aucun",
-        "detail": "",
+        "symbol": symbol, "status": "Erreur", "price": None, "rsi": None,
+        "vol_ratio": None, "atr_pct": None, "ema9": None, "ema21": None,
+        "ema50": None, "ema200": None, "setup": "Aucun", "detail": "",
     }
     try:
-        # Récupération des données 5m
+        # 1. Récupération des données 5m
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=250)
         if not ohlcv or len(ohlcv) < 200:
             line = f"❌ Pas assez de données pour {symbol}"
@@ -272,7 +260,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
 
-        # Récupération des données 1h pour le filtre de tendance (MTF)
+        # 2. Récupération des données 1h (Filtre de tendance)
         ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=50)
         df_htf = pd.DataFrame(ohlcv_htf, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df_htf['EMA_50'] = df_htf['close'].ewm(span=50, adjust=False).mean()
@@ -306,14 +294,10 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
 
         analysis.update({
-            "price": round(live_price, 4),
-            "rsi": round(rsi, 1),
-            "vol_ratio": round(vol_ratio, 2),
-            "atr_pct": round(atr_ratio * 100, 2),
-            "ema9": round(ema9, 4),
-            "ema21": round(ema21, 4),
-            "ema50": round(ema50, 4),
-            "ema200": round(ema200, 4),
+            "price": round(live_price, 4), "rsi": round(rsi, 1),
+            "vol_ratio": round(vol_ratio, 2), "atr_pct": round(atr_ratio * 100, 2),
+            "ema9": round(ema9, 4), "ema21": round(ema21, 4),
+            "ema50": round(ema50, 4), "ema200": round(ema200, 4),
         })
 
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
@@ -322,7 +306,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
 
         pos = get_open_position(symbol)
 
-        # --- 1. GESTION POSITION OUVERTE ---
+        # --- GESTION POSITION OUVERTE ---
         if pos:
             entry = pos['entry_price']
             side = pos['side']
@@ -370,10 +354,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                line = (
-                    f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
-                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}"
-                )
+                line = f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
@@ -406,15 +387,20 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                line = (
-                    f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
-                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}"
-                )
+                line = f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
-        # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
-        # Ajout de l'EMA 200 et de la tendance 1h pour valider
+        # --- RECHERCHE NOUVELLE ENTRÉE ---
+        
+        # Vérification du nombre max de positions
+        if count_all_open_positions() >= MAX_CONCURRENT_POSITIONS:
+            line = f"🛑 Limite de {MAX_CONCURRENT_POSITIONS} position(s) atteinte. Pas de nouveau trade."
+            analysis["status"] = "Limite positions"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
+
+        # Conditions d'entrée (avec EMA 200 et Tendance 1h)
         long_trend = closed_price > ema200 and closed_price > ema50 and ema9 > ema21 and htf_trend_up
         long_trigger = (
             (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and ema9 > ema21)
@@ -477,43 +463,44 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
+        # --- EXÉCUTION DES ORDRES (LIMIT MAKER) ---
         if long_trend and long_trigger and long_rsi_ok:
-            exchange.create_order(symbol, 'market', 'buy', amount)
+            # Ordre Limit : On achète très légèrement en dessous du prix du marché pour être Maker
+            limit_price = float(exchange.price_to_precision(symbol, live_price * 0.9995)) 
+            exchange.create_order(symbol, 'limit', 'buy', amount, limit_price)
+            
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            sl_val = live_price * (1 - sl_dist_ratio)
-            tp_val = live_price * (1 + tp_dist_ratio)
+            sl_val = limit_price * (1 - sl_dist_ratio)
+            tp_val = limit_price * (1 + tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE LONG (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {live_price}$\n"
+                f"⚡ ENTRÉE LONG (Limit Maker) sur {symbol} à {limit_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(
-                f"OUVERTURE LONG {symbol} @ {live_price}$ | Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | SL {sl_val:.4f}$ / TP {tp_val:.4f}$",
-                is_trade=True
-            )
+            log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val:.4f}$ / TP {tp_val:.4f}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
             return msg, free_usdc, analysis
 
         if short_trend and short_trigger and short_rsi_ok:
-            exchange.create_order(symbol, 'market', 'sell', amount)
+            # Ordre Limit : On vend très légèrement au-dessus du prix du marché pour être Maker
+            limit_price = float(exchange.price_to_precision(symbol, live_price * 1.0005))
+            exchange.create_order(symbol, 'limit', 'sell', amount, limit_price)
+            
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            sl_val = live_price * (1 + sl_dist_ratio)
-            tp_val = live_price * (1 - tp_dist_ratio)
+            sl_val = limit_price * (1 + sl_dist_ratio)
+            tp_val = limit_price * (1 - tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE SHORT (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {live_price}$\n"
+                f"⚡ ENTRÉE SHORT (Limit Maker) sur {symbol} à {limit_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(
-                f"OUVERTURE SHORT {symbol} @ {live_price}$ | Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | SL {sl_val:.4f}$ / TP {tp_val:.4f}$",
-                is_trade=True
-            )
+            log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | SL {sl_val:.4f}$ / TP {tp_val:.4f}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade SHORT ouvert"
             analysis["detail"] = msg
@@ -679,7 +666,7 @@ DASHBOARD_HTML = """
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
           ? trades.map(t => `<div class="row">${t}</div>`).join('')
-          : '<div class="row muted">Aucun trade pris ou clôturé pour le moment (le bot reste en veille tant que les filtres ne sont pas validés).</div>';
+          : '<div class="row muted">Aucun trade pris ou clôturé pour le moment.</div>';
 
         const analysisMap = d.pairs_analysis || {};
         const pairsHtml = Object.values(analysisMap).map(a => `
