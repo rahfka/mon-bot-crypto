@@ -5,7 +5,7 @@ import os
 import threading
 import requests
 from collections import deque
-from flask import Flask, jsonify, render_template_string, request, send_from_directory, Response
+from flask import Flask, jsonify, render_template_string, request, Response
 
 app = Flask(__name__)
 
@@ -18,7 +18,7 @@ exchange = ccxt.hyperliquid({
     'walletAddress': HL_WALLET_ADDRESS,
     'enableRateLimit': True,
     'timeout': 30000,
-    # 'sandbox': True, # ⚠️ DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET
+    # 'sandbox': True,  # ⚠️ DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET
 })
 
 # --- CONFIGURATION TELEGRAM & DASHBOARD ---
@@ -26,27 +26,41 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
-# --- PARAMÈTRES SCALPING & RISQUE ---
-TIMEFRAME = '5m'
-TIMEFRAME_HTF = '1h'            
-LOOP_INTERVAL = 45              
-ORDER_SIZE_USDC = 15.0          
-LEVERAGE = 2                    
-COOLDOWN_SECONDS = 180          
-MAX_CONCURRENT_POSITIONS = 1    
+# --- PARAMÈTRES STRATÉGIE (15m + FILTRE 1h + FRÉQUENCE QUOTIDIENNE ASSOUPLIE) ---
+TIMEFRAME = '15m'               # Meilleur équilibre observé en backtest (5m trop bruité)
+TIMEFRAME_HTF = '1h'            # Filtre de tendance Higher Timeframe
+LOOP_INTERVAL = 45
+ORDER_SIZE_USDC = 15.0
+LEVERAGE = 2
+COOLDOWN_SECONDS = 180
+MAX_CONCURRENT_POSITIONS = 1
 
-ATR_SL_MULT = 1.2               
-ATR_TP_MULT = 1.8               
-TRAILING_ATR_MULT = 0.5         
-MIN_SL_PCT = 0.0035             
-MIN_ATR_PCT = 0.0015            
+# Paramètres EMA & RSI(7) de Wilder
+EMA_FAST = 9
+EMA_MEDIUM = 21
+EMA_SLOW = 50
+HTF_EMA_PERIOD = 50
+
+RSI_PERIOD = 7
+RSI_OVERSOLD = 30.0
+RSI_OVERBOUGHT = 70.0
+RSI_PULLBACK_LOOKBACK = 5
+PULLBACK_THRESHOLD = 0.008      # 0.8% autour de l'EMA21 pour capter plus de pullbacks quotidiens
+REQUIRE_EMA_ALIGNMENT = True
+
+# Paramètres ATR, Stops & Filtres marché (calibrés pour un flux plus régulier)
+ATR_SL_MULT = 1.5
+ATR_TP_MULT = 2.0
+TRAILING_ATR_MULT = 0.5
+MIN_SL_PCT = 0.0035
+MIN_ATR_PCT = 0.0012
 
 VOL_SMA_PERIOD = 20
-MIN_VOL_MULT = 1.20             
-MIN_ADX = 25.0                  
+MIN_VOL_MULT = 1.00             # Volume au moins égal à la moyenne 20 périodes
+MIN_ADX = 16.0                  # Filtre range assoupli pour ne pas bloquer les tendances modérées
 
-MAX_DAILY_LOSSES = 3            
-MAX_DAILY_LOSS_PCT = 2.0        
+MAX_DAILY_LOSSES = 3
+MAX_DAILY_LOSS_PCT = 2.0
 CLOSE_POSITIONS_ON_DAILY_SL = True
 
 cryptos = [
@@ -79,6 +93,7 @@ recent_events = deque(maxlen=30)
 recent_trades = deque(maxlen=20)
 state_lock = threading.Lock()
 
+
 # --- ROUTES POUR L'APPLICATION (PWA) ---
 
 @app.route('/manifest.json')
@@ -100,6 +115,7 @@ def manifest():
         ]
     })
 
+
 @app.route('/sw.js')
 def service_worker():
     js = """
@@ -112,9 +128,9 @@ def service_worker():
     """
     return Response(js, mimetype='application/javascript')
 
+
 @app.route('/icon.svg')
 def icon():
-    # Icône pro : Fond sombre, courbe verte montante, lueur crypto
     svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
       <defs>
         <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -199,23 +215,41 @@ def get_current_price(symbol, fallback_price):
     return float(fallback_price)
 
 
-def compute_indicators(df):
-    df['EMA_9'] = df['close'].ewm(span=9, adjust=False).mean()
-    df['EMA_21'] = df['close'].ewm(span=21, adjust=False).mean()
-    df['EMA_50'] = df['close'].ewm(span=50, adjust=False).mean()
+def wilders_rsi(close: pd.Series, period: int) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1.0 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1.0 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, 1e-9)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df['EMA_9'] = df['close'].ewm(span=EMA_FAST, adjust=False).mean()
+    df['EMA_21'] = df['close'].ewm(span=EMA_MEDIUM, adjust=False).mean()
+    df['EMA_50'] = df['close'].ewm(span=EMA_SLOW, adjust=False).mean()
     df['EMA_200'] = df['close'].ewm(span=200, adjust=False).mean()
 
-    delta = df['close'].diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    rs = gain / loss.replace(0, 1e-9)
-    df['RSI_14'] = 100 - (100 / (1 + rs))
+    df['RSI_7'] = wilders_rsi(df['close'], RSI_PERIOD)
+    df['RSI_14'] = wilders_rsi(df['close'], 14)
+
+    # Confirmation pullback RSI(7) sur les N dernières bougies clôturées
+    df['RSI_WAS_OVERSOLD'] = (
+        df['RSI_7'].rolling(RSI_PULLBACK_LOOKBACK).min() <= RSI_OVERSOLD
+    ) & (df['RSI_7'] > RSI_OVERSOLD)
+
+    df['RSI_WAS_OVERBOUGHT'] = (
+        df['RSI_7'].rolling(RSI_PULLBACK_LOOKBACK).max() >= RSI_OVERBOUGHT
+    ) & (df['RSI_7'] < RSI_OVERBOUGHT)
+
+    df['DIST_TO_EMA21'] = (df['close'] - df['EMA_21']) / df['EMA_21'].replace(0, 1e-9)
+    df['NEAR_EMA21'] = df['DIST_TO_EMA21'].abs() <= PULLBACK_THRESHOLD
 
     high_low = df['high'] - df['low']
     high_close = (df['high'] - df['close'].shift()).abs()
     low_close = (df['low'] - df['close'].shift()).abs()
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df['ATR_14'] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    df['ATR_14'] = tr.ewm(alpha=1.0 / 14, adjust=False).mean()
 
     df['VOL_SMA'] = df['volume'].rolling(window=VOL_SMA_PERIOD).mean()
 
@@ -226,11 +260,11 @@ def compute_indicators(df):
     plus_dm[(up > down) & (up > 0)] = up
     minus_dm[(down > up) & (down > 0)] = down
 
-    plus_di = 100 * (plus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
-    minus_di = 100 * (minus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
-    
-    dx = (abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, 1e-9)) * 100
-    df['ADX_14'] = dx.ewm(alpha=1/14, adjust=False).mean()
+    plus_di = 100.0 * (plus_dm.ewm(alpha=1.0 / 14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
+    minus_di = 100.0 * (minus_dm.ewm(alpha=1.0 / 14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
+
+    dx = (abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, 1e-9)) * 100.0
+    df['ADX_14'] = dx.ewm(alpha=1.0 / 14, adjust=False).mean()
 
     return df
 
@@ -278,7 +312,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
             print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
 
         if side == 'long':
-            params = {'slippage': 0.01} 
+            params = {'slippage': 0.01}
             exchange.create_order(symbol, 'market', 'sell', contracts, price, params=params)
             direction_label = "LONG"
         else:
@@ -308,7 +342,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         log_event(f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)", is_trade=True)
         send_telegram_message(msg)
         return msg
-        
+
     except Exception as e:
         error_msg = f"🚨 ÉCHEC CRITIQUE DE CLÔTURE sur {symbol} ({side}) : {e}. VÉRIFIEZ MANUELLEMENT SUR HYPERLIQUID !"
         print(error_msg, flush=True)
@@ -350,23 +384,30 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
 
-        ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=50)
-        df_htf = pd.DataFrame(ohlcv_htf, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-        df_htf['EMA_50'] = df_htf['close'].ewm(span=50, adjust=False).mean()
-        
-        htf_close = float(df_htf.iloc[-1]['close'])
-        htf_ema50 = float(df_htf.iloc[-1]['EMA_50'])
-        htf_trend_up = htf_close > htf_ema50
-        htf_trend_down = htf_close < htf_ema50
+        # Bougie HTF clôturée (-2) pour éviter tout lookahead
+        ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=HTF_EMA_PERIOD + 10)
+        if not ohlcv_htf or len(ohlcv_htf) < 3:
+            line = f"❌ Pas assez de données HTF pour {symbol}"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
-        prev_closed = df.iloc[-3]
+        df_htf = pd.DataFrame(ohlcv_htf, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df_htf['HTF_EMA'] = df_htf['close'].ewm(span=HTF_EMA_PERIOD, adjust=False).mean()
+
+        closed_htf = df_htf.iloc[-2]
+        htf_close = float(closed_htf['close'])
+        htf_ema = float(closed_htf['HTF_EMA'])
+        htf_trend_up = htf_close > htf_ema
+        htf_trend_down = htf_close < htf_ema
+
+        # Dernière bougie de base clôturée (-2) et bougie en cours (-1)
         closed = df.iloc[-2]
         forming_close = float(df.iloc[-1]['close'])
 
         closed_price = float(closed['close'])
         live_price = get_current_price(symbol, forming_close)
         atr = float(closed['ATR_14'])
-        rsi = float(closed['RSI_14'])
+        rsi7 = float(closed['RSI_7'])
         vol = float(closed['volume'])
         vol_sma = float(closed['VOL_SMA']) if pd.notna(closed['VOL_SMA']) else 0.0
         adx = float(closed['ADX_14']) if pd.notna(closed['ADX_14']) else 0.0
@@ -384,18 +425,23 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
 
         analysis.update({
-            "price": round(live_price, 4), "rsi": round(rsi, 1),
-            "vol_ratio": round(vol_ratio, 2), "atr_pct": round(atr_ratio * 100, 2),
+            "price": round(live_price, 4),
+            "rsi": round(rsi7, 1),
+            "vol_ratio": round(vol_ratio, 2),
+            "atr_pct": round(atr_ratio * 100, 2),
             "adx": round(adx, 1),
-            "ema9": round(ema9, 4), "ema21": round(ema21, 4),
-            "ema50": round(ema50, 4), "ema200": round(ema200, 4),
+            "ema9": round(ema9, 4),
+            "ema21": round(ema21, 4),
+            "ema50": round(ema50, 4),
+            "ema200": round(ema200, 4),
         })
 
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
-        tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
+        tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.3)
 
         pos = get_open_position(symbol)
 
+        # --- GESTION D'UNE POSITION OUVERTE ---
         if pos:
             entry = pos['entry_price']
             side = pos['side']
@@ -424,11 +470,9 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 sl_label = "SL Initial"
 
                 trailing_sl = new_high - (TRAILING_ATR_MULT * atr)
-                
                 if trailing_sl > sl_price:
                     sl_price = trailing_sl
                     sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
-                
                 if sl_price >= entry:
                     sl_label = "Breakeven+/Trailing"
 
@@ -444,9 +488,9 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                if ema9 < ema21 and pnl_pct > 0:
-                    line = close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct)
-                    analysis["status"] = "Clôturée (EMA)"
+                if (ema9 < ema21 and pnl_pct > 0) or (not htf_trend_up and pnl_pct > 0):
+                    line = close_position(symbol, pos, "Essoufflement Tendance", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (Tendance)"
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
@@ -464,11 +508,9 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 sl_label = "SL Initial"
 
                 trailing_sl = new_low + (TRAILING_ATR_MULT * atr)
-                
                 if trailing_sl < sl_price:
                     sl_price = trailing_sl
                     sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
-                
                 if sl_price <= entry:
                     sl_label = "Breakeven+/Trailing"
 
@@ -484,9 +526,9 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                if ema9 > ema21 and pnl_pct > 0:
-                    line = close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct)
-                    analysis["status"] = "Clôturée (EMA)"
+                if (ema9 > ema21 and pnl_pct > 0) or (not htf_trend_down and pnl_pct > 0):
+                    line = close_position(symbol, pos, "Rebond Tendance", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (Tendance)"
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
@@ -494,6 +536,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
+        # --- RECHERCHE DE NOUVELLE ENTRÉE ---
         if count_all_open_positions() >= MAX_CONCURRENT_POSITIONS:
             line = f"🛑 Limite de {MAX_CONCURRENT_POSITIONS} position(s) atteinte. Pas de nouveau trade."
             analysis["status"] = "Limite positions"
@@ -506,24 +549,29 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        long_trend = closed_price > ema200 and closed_price > ema50 and ema9 > ema21 and htf_trend_up
-        long_trigger = (
-            (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and ema9 > ema21)
-            or (float(closed['low']) <= ema21 * 1.0015 and closed_price > ema21)
-        )
-        long_rsi_ok = 46 <= rsi <= 67
+        ema_align_long = ((ema9 > ema21) and (ema21 > ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 > ema21)
+        ema_align_short = ((ema9 < ema21) and (ema21 < ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 < ema21)
 
-        short_trend = closed_price < ema200 and closed_price < ema50 and ema9 < ema21 and htf_trend_down
-        short_trigger = (
-            (prev_closed['EMA_9'] >= prev_closed['EMA_21'] and ema9 < ema21)
-            or (float(closed['high']) >= ema21 * 0.9985 and closed_price < ema21)
+        long_setup = (
+            htf_trend_up
+            and ema_align_long
+            and bool(closed['NEAR_EMA21'])
+            and (closed_price > ema21)
+            and bool(closed['RSI_WAS_OVERSOLD'])
         )
-        short_rsi_ok = 33 <= rsi <= 54
 
-        if long_trend and long_trigger and long_rsi_ok:
-            analysis["setup"] = "Signal LONG détecté"
-        elif short_trend and short_trigger and short_rsi_ok:
-            analysis["setup"] = "Signal SHORT détecté"
+        short_setup = (
+            htf_trend_down
+            and ema_align_short
+            and bool(closed['NEAR_EMA21'])
+            and (closed_price < ema21)
+            and bool(closed['RSI_WAS_OVERBOUGHT'])
+        )
+
+        if long_setup:
+            analysis["setup"] = "Pullback LONG (15m + 1h)"
+        elif short_setup:
+            analysis["setup"] = "Pullback SHORT (15m + 1h)"
         else:
             analysis["setup"] = "Pas de setup valide"
 
@@ -568,23 +616,22 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        if long_trend and long_trigger and long_rsi_ok:
-            limit_price = float(exchange.price_to_precision(symbol, live_price * 0.9995)) 
-            
+        if long_setup:
+            limit_price = float(exchange.price_to_precision(symbol, live_price * 0.9995))
             sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 - sl_dist_ratio)))
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 + tp_dist_ratio)))
-            
+
             params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'buy', amount, limit_price, params=params)
-            
+
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            
+
             msg = (
-                f"⚡ ENTRÉE LONG (Limit Maker) sur {symbol} à {limit_price}$\n"
-                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f} | ADX: {adx:.1f}\n"
-                f"SL natif: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
+                f"⚡ ENTRÉE LONG (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
+                f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
             )
             log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
@@ -592,23 +639,22 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = msg
             return msg, free_usdc, analysis
 
-        if short_trend and short_trigger and short_rsi_ok:
+        if short_setup:
             limit_price = float(exchange.price_to_precision(symbol, live_price * 1.0005))
-            
             sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 + sl_dist_ratio)))
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 - tp_dist_ratio)))
-            
+
             params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'sell', amount, limit_price, params=params)
-            
+
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            
+
             msg = (
-                f"⚡ ENTRÉE SHORT (Limit Maker) sur {symbol} à {limit_price}$\n"
-                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f} | ADX: {adx:.1f}\n"
-                f"SL natif: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
+                f"⚡ ENTRÉE SHORT (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
+                f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
             )
             log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
@@ -616,7 +662,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = msg
             return msg, free_usdc, analysis
 
-        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x"
+        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x"
         analysis["status"] = "Veille (aucun trade)"
         analysis["detail"] = line
         return line, free_usdc, analysis
@@ -663,7 +709,7 @@ def bot_loop():
             pnl_day_now = daily_realized_pnl_usdc
 
         print(
-            f"\n--- Scan Scalping | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
+            f"\n--- Scan Scalping ({TIMEFRAME}/{TIMEFRAME_HTF}) | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
             f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES} | "
             f"Stop jour: {'OUI (' + stop_reason + ')' if stop_hit else 'NON'} ---",
             flush=True
@@ -695,8 +741,7 @@ DASHBOARD_HTML = """
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>Hyperliquid Scalper</title>
-  
-  <!-- META POUR L'APPLICATION MOBILE -->
+
   <link rel="manifest" href="/manifest.json">
   <meta name="theme-color" content="#0f172a">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -752,7 +797,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (5m + Filtre 1h)</h2>
+      <h2>Analyse technique par paire (15m + Filtre 1h)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
@@ -763,7 +808,6 @@ DASHBOARD_HTML = """
   </div>
 
   <script>
-    // Enregistrement du Service Worker pour l'installation
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').then(() => {
         console.log('Service Worker enregistré');
@@ -786,7 +830,7 @@ DASHBOARD_HTML = """
         if (!res.ok) return;
         const d = await res.json();
 
-        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Mise : ${d.order_size_usdc} USDC @ ${d.leverage}x`;
+        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | TF : ${d.timeframe} | Mise : ${d.order_size_usdc} USDC @ ${d.leverage}x`;
         document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
 
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
@@ -807,7 +851,7 @@ DASHBOARD_HTML = """
               <span class="badge">${fmt(a.status)}</span>
             </div>
             <div class="metrics">
-              <span>RSI: <b>${fmt(a.rsi)}</b></span>
+              <span>RSI7: <b>${fmt(a.rsi)}</b></span>
               <span>ADX: <b>${fmt(a.adx)}</b></span>
               <span>Vol: <b>${fmt(a.vol_ratio, 'x')}</b></span>
               <span>ATR: <b>${fmt(a.atr_pct, '%')}</b></span>
