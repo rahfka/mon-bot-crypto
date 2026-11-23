@@ -59,14 +59,34 @@ last_scan_utc = None
 last_free_usdc = 0.0
 last_trade_ts = {sym: 0.0 for sym in cryptos}
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
-recent_events = deque(maxlen=25)
+last_pair_analysis = {
+    sym: {
+        "symbol": sym,
+        "status": "En attente",
+        "price": None,
+        "rsi": None,
+        "vol_ratio": None,
+        "atr_pct": None,
+        "ema9": None,
+        "ema21": None,
+        "ema50": None,
+        "setup": "Aucun",
+        "detail": "En attente du premier scan...",
+    }
+    for sym in cryptos
+}
+recent_events = deque(maxlen=30)
+recent_trades = deque(maxlen=20)
 state_lock = threading.Lock()
 
 
-def log_event(message):
-    now_utc = pd.Timestamp.now('UTC').strftime('%H:%M:%S UTC')
+def log_event(message, is_trade=False):
+    now_utc = pd.Timestamp.now('UTC').strftime('%Y-%m-%d %H:%M:%S UTC')
+    entry = f"[{now_utc}] {message}"
     with state_lock:
-        recent_events.appendleft(f"[{now_utc}] {message}")
+        recent_events.appendleft(entry)
+        if is_trade:
+            recent_trades.appendleft(entry)
 
 
 def send_telegram_message(message):
@@ -109,12 +129,12 @@ def set_initial_leverage(symbol, leverage):
             exchange.set_leverage(symbol, leverage)
         msg = f"⚙️ Levier réglé à {leverage}x sur {symbol} ({market.get('id', symbol)})"
         print(msg, flush=True)
-        log_event(msg)
+        log_event(msg, is_trade=False)
         return True
     except Exception as e:
         msg = f"⚠️ Échec réglage levier {leverage}x sur {symbol}: {e}"
         print(msg, flush=True)
-        log_event(msg)
+        log_event(msg, is_trade=False)
         send_telegram_message(msg)
         return False
 
@@ -198,7 +218,10 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
     )
     print(msg, flush=True)
-    log_event(f"CLÔTURE {direction_label} ({reason}) {symbol} @ {price}$ ({pnl_pct*100:+.2f}%)")
+    log_event(
+        f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)",
+        is_trade=True
+    )
     send_telegram_message(msg)
     return msg
 
@@ -221,10 +244,25 @@ def is_daily_stop_hit():
 
 
 def check_signal(symbol, free_usdc, daily_stop_active=False):
+    analysis = {
+        "symbol": symbol,
+        "status": "Erreur",
+        "price": None,
+        "rsi": None,
+        "vol_ratio": None,
+        "atr_pct": None,
+        "ema9": None,
+        "ema21": None,
+        "ema50": None,
+        "setup": "Aucun",
+        "detail": "",
+    }
     try:
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=100)
         if not ohlcv or len(ohlcv) < 60:
-            return f"❌ Pas assez de données pour {symbol}", free_usdc
+            line = f"❌ Pas assez de données pour {symbol}"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
@@ -239,11 +277,28 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         rsi = float(closed['RSI_14'])
         vol = float(closed['volume'])
         vol_sma = float(closed['VOL_SMA']) if pd.notna(closed['VOL_SMA']) else 0.0
+        ema9 = float(closed['EMA_9'])
+        ema21 = float(closed['EMA_21'])
+        ema50 = float(closed['EMA_50'])
 
         if atr <= 0 or closed_price <= 0 or live_price <= 0:
-            return f"⚠️ Données ATR ou prix invalides pour {symbol}", free_usdc
+            line = f"⚠️ Données ATR ou prix invalides pour {symbol}"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         atr_ratio = atr / closed_price
+        vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
+
+        analysis.update({
+            "price": round(live_price, 4),
+            "rsi": round(rsi, 1),
+            "vol_ratio": round(vol_ratio, 2),
+            "atr_pct": round(atr_ratio * 100, 2),
+            "ema9": round(ema9, 4),
+            "ema21": round(ema21, 4),
+            "ema50": round(ema50, 4),
+        })
+
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
         tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
         be_dist_ratio = ATR_BE_MULT * atr_ratio
@@ -260,15 +315,24 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             else:
                 pnl_pct = (entry - live_price) / entry
 
+            analysis["status"] = f"Position {side.upper()}"
+            analysis["setup"] = f"Entrée {entry}$ | PnL {pnl_pct*100:+.2f}%"
+
             if daily_stop_active and CLOSE_POSITIONS_ON_DAILY_SL:
-                return close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct), free_usdc
+                line = close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct)
+                analysis["status"] = "Clôturée"
+                analysis["detail"] = line
+                return line, free_usdc, analysis
 
             if side == 'long':
                 tp_price = entry * (1 + tp_dist_ratio)
                 be_trigger_price = entry * (1 + be_dist_ratio)
 
                 if live_price >= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct), free_usdc
+                    line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (TP)"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
                 if live_price >= be_trigger_price:
                     sl_price = entry * 1.0005
@@ -278,23 +342,33 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     sl_label = "SL ATR"
 
                 if live_price <= sl_price:
-                    return close_position(symbol, pos, sl_label, live_price, pnl_pct), free_usdc
+                    line = close_position(symbol, pos, sl_label, live_price, pnl_pct)
+                    analysis["status"] = f"Clôturée ({sl_label})"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
-                if closed['EMA_9'] < closed['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct), free_usdc
+                if ema9 < ema21 and pnl_pct > 0:
+                    line = close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (EMA)"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
-                return (
+                line = (
                     f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
-                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}",
-                    free_usdc
+                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}"
                 )
+                analysis["detail"] = line
+                return line, free_usdc, analysis
 
             else:  # SHORT
                 tp_price = entry * (1 - tp_dist_ratio)
                 be_trigger_price = entry * (1 - be_dist_ratio)
 
                 if live_price <= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct), free_usdc
+                    line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (TP)"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
                 if live_price <= be_trigger_price:
                     sl_price = entry * 0.9995
@@ -304,55 +378,86 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     sl_label = "SL ATR"
 
                 if live_price >= sl_price:
-                    return close_position(symbol, pos, sl_label, live_price, pnl_pct), free_usdc
+                    line = close_position(symbol, pos, sl_label, live_price, pnl_pct)
+                    analysis["status"] = f"Clôturée ({sl_label})"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
-                if closed['EMA_9'] > closed['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct), free_usdc
+                if ema9 > ema21 and pnl_pct > 0:
+                    line = close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct)
+                    analysis["status"] = "Clôturée (EMA)"
+                    analysis["detail"] = line
+                    return line, free_usdc, analysis
 
-                return (
+                line = (
                     f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
-                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}",
-                    free_usdc
+                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}"
                 )
+                analysis["detail"] = line
+                return line, free_usdc, analysis
 
         # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
+        long_trend = closed_price > ema50 and ema9 > ema21
+        long_trigger = (
+            (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and ema9 > ema21)
+            or (float(closed['low']) <= ema21 * 1.0015 and closed_price > ema21)
+        )
+        long_rsi_ok = 46 <= rsi <= 67
+
+        short_trend = closed_price < ema50 and ema9 < ema21
+        short_trigger = (
+            (prev_closed['EMA_9'] >= prev_closed['EMA_21'] and ema9 < ema21)
+            or (float(closed['high']) >= ema21 * 0.9985 and closed_price < ema21)
+        )
+        short_rsi_ok = 33 <= rsi <= 54
+
+        if long_trend and long_trigger and long_rsi_ok:
+            analysis["setup"] = "Signal LONG détecté"
+        elif short_trend and short_trigger and short_rsi_ok:
+            analysis["setup"] = "Signal SHORT détecté"
+        else:
+            analysis["setup"] = "Pas de setup valide"
+
         if daily_stop_active:
-            return f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}", free_usdc
+            line = f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}"
+            analysis["status"] = "Bloqué (Stop jour)"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         elapsed_since_trade = time.time() - last_trade_ts.get(symbol, 0.0)
         if elapsed_since_trade < COOLDOWN_SECONDS:
             rem = int(COOLDOWN_SECONDS - elapsed_since_trade)
-            return f"⏳ Cooldown ({rem}s restantes) sur {symbol}", free_usdc
+            line = f"⏳ Cooldown ({rem}s restantes) sur {symbol}"
+            analysis["status"] = f"Cooldown ({rem}s)"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         if atr_ratio < MIN_ATR_PCT:
-            return f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}", free_usdc
+            line = f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}"
+            analysis["status"] = "Volatilité faible"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
-        vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
         if vol_sma <= 0 or vol_ratio < MIN_VOL_MULT:
-            return f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}", free_usdc
+            line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}"
+            analysis["status"] = "Volume faible"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         required_margin = ORDER_SIZE_USDC / max(LEVERAGE, 1)
         if free_usdc < required_margin:
-            return f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC < {required_margin:.2f}) pour {symbol}", free_usdc
+            line = f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC < {required_margin:.2f}) pour {symbol}"
+            analysis["status"] = "Solde insuffisant"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         raw_amount = ORDER_SIZE_USDC / live_price
         amount = float(exchange.amount_to_precision(symbol, raw_amount))
         if amount <= 0:
-            return f"⚠️ Taille nulle pour {symbol}", free_usdc
-
-        long_trend = closed_price > closed['EMA_50'] and closed['EMA_9'] > closed['EMA_21']
-        long_trigger = (
-            (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and closed['EMA_9'] > closed['EMA_21'])
-            or (closed['low'] <= closed['EMA_21'] * 1.0015 and closed_price > closed['EMA_21'])
-        )
-        long_rsi_ok = 46 <= rsi <= 67
-
-        short_trend = closed_price < closed['EMA_50'] and closed['EMA_9'] < closed['EMA_21']
-        short_trigger = (
-            (prev_closed['EMA_9'] >= prev_closed['EMA_21'] and closed['EMA_9'] < closed['EMA_21'])
-            or (closed['high'] >= closed['EMA_21'] * 0.9985 and closed_price < closed['EMA_21'])
-        )
-        short_rsi_ok = 33 <= rsi <= 54
+            line = f"⚠️ Taille nulle pour {symbol}"
+            analysis["status"] = "Taille nulle"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
 
         if long_trend and long_trigger and long_rsi_ok:
             exchange.create_order(symbol, 'market', 'buy', amount)
@@ -366,9 +471,14 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(f"ENTRÉE LONG {symbol} @ {live_price}$ ({ORDER_SIZE_USDC} USDC)")
+            log_event(
+                f"OUVERTURE LONG {symbol} @ {live_price}$ | Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | SL {sl_val:.4f}$ / TP {tp_val:.4f}$",
+                is_trade=True
+            )
             send_telegram_message(msg)
-            return msg, free_usdc
+            analysis["status"] = "Trade LONG ouvert"
+            analysis["detail"] = msg
+            return msg, free_usdc, analysis
 
         if short_trend and short_trigger and short_rsi_ok:
             exchange.create_order(symbol, 'market', 'sell', amount)
@@ -382,17 +492,24 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(f"ENTRÉE SHORT {symbol} @ {live_price}$ ({ORDER_SIZE_USDC} USDC)")
+            log_event(
+                f"OUVERTURE SHORT {symbol} @ {live_price}$ | Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | SL {sl_val:.4f}$ / TP {tp_val:.4f}$",
+                is_trade=True
+            )
             send_telegram_message(msg)
-            return msg, free_usdc
+            analysis["status"] = "Trade SHORT ouvert"
+            analysis["detail"] = msg
+            return msg, free_usdc, analysis
 
-        return (
-            f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x",
-            free_usdc
-        )
+        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
+        analysis["status"] = "Veille (aucun trade)"
+        analysis["detail"] = line
+        return line, free_usdc, analysis
 
     except Exception as e:
-        return f"❌ Erreur sur {symbol}: {e}", free_usdc
+        line = f"❌ Erreur sur {symbol}: {e}"
+        analysis["detail"] = line
+        return line, free_usdc, analysis
 
 
 def bot_loop():
@@ -422,7 +539,7 @@ def bot_loop():
 
         free_usdc, _ = get_free_and_total_usdc()
         stop_hit, stop_reason = is_daily_stop_hit()
-        now_str = str(pd.Timestamp.now('UTC'))
+        now_str = pd.Timestamp.now('UTC').strftime('%Y-%m-%d %H:%M:%S UTC')
 
         with state_lock:
             last_scan_utc = now_str
@@ -438,10 +555,11 @@ def bot_loop():
         )
 
         for crypto in cryptos:
-            line, free_usdc = check_signal(crypto, free_usdc=free_usdc, daily_stop_active=stop_hit)
+            line, free_usdc, analysis = check_signal(crypto, free_usdc=free_usdc, daily_stop_active=stop_hit)
             print(line, flush=True)
             with state_lock:
                 last_pair_lines[crypto] = line
+                last_pair_analysis[crypto] = analysis
                 last_free_usdc = free_usdc
             time.sleep(1)
 
@@ -461,20 +579,25 @@ DASHBOARD_HTML = """
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Hyperliquid Scalping Bot</title>
+  <title>Hyperliquid Scalping — Analyse & Trades</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
-    .wrap { max-width: 780px; margin: 0 auto; }
-    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
-    h1 { font-size: 1.25rem; margin: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 14px; }
+    .wrap { max-width: 880px; margin: 0 auto; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    h1 { font-size: 1.2rem; margin: 0; }
     button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
-    .card { background: #1e293b; border-radius: 10px; padding: 12px; }
-    .label { font-size: 0.78rem; color: #94a3b8; margin-bottom: 4px; }
-    .val { font-size: 1.1rem; font-weight: 700; }
-    .panel { background: #1e293b; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
+    .label { font-size: 0.76rem; color: #94a3b8; margin-bottom: 4px; }
+    .val { font-size: 1.05rem; font-weight: 700; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
     .panel h2 { font-size: 0.95rem; margin: 0 0 10px; color: #e2e8f0; }
-    .row { padding: 8px 0; border-bottom: 1px solid #334155; font-size: 0.9rem; }
+    .pair-card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+    .pair-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; margin-bottom: 6px; }
+    .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: #334155; color: #e2e8f0; }
+    .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
+    .detail { font-size: 0.84rem; color: #94a3b8; }
+    .row { padding: 7px 0; border-bottom: 1px solid #334155; font-size: 0.84rem; word-break: break-word; }
     .row:last-child { border-bottom: 0; }
     .muted { color: #94a3b8; font-size: 0.8rem; }
   </style>
@@ -483,7 +606,7 @@ DASHBOARD_HTML = """
   <div class="wrap">
     <div class="top">
       <div>
-        <h1>Hyperliquid Scalping Bot</h1>
+        <h1>Hyperliquid Scalping — Analyse &amp; Trades</h1>
         <div class="muted" id="scanTime">Dernier scan : chargement...</div>
       </div>
       <button onclick="loadStatus()">Actualiser</button>
@@ -497,13 +620,18 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>État par paire</h2>
-      <div id="pairsList">Chargement...</div>
+      <h2>Trades pris / clôturés (historique récent)</h2>
+      <div id="tradesList">Chargement...</div>
     </div>
 
     <div class="panel">
-      <h2>Journal récent (trades & alertes)</h2>
-      <div id="eventsList">Aucun événement récent.</div>
+      <h2>Analyse technique par paire (5m)</h2>
+      <div id="pairsAnalysis">Chargement...</div>
+    </div>
+
+    <div class="panel">
+      <h2>Journal complet des événements</h2>
+      <div id="eventsList">Chargement...</div>
     </div>
   </div>
 
@@ -512,22 +640,55 @@ DASHBOARD_HTML = """
     const token = params.get('token') || '';
     const qs = token ? `?token=${encodeURIComponent(token)}` : '';
 
+    function fmt(v, suffix = '') {
+      return (v === null || v === undefined) ? '-' : `${v}${suffix}`;
+    }
+
     async function loadStatus() {
-      const res = await fetch(`/status${qs}`);
-      if (!res.ok) return;
-      const d = await res.json();
-      document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'}`;
-      document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
-      const pnl = Number(d.daily_realized_pnl_usdc || 0);
-      document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
-      document.getElementById('losses').textContent = `${d.daily_losses}/${d.max_daily_losses}`;
-      document.getElementById('stopStatus').textContent = d.daily_stop_active ? `ACTIF (${d.daily_stop_reason})` : 'NON';
+      try {
+        const res = await fetch(`/status${qs}`);
+        if (!res.ok) return;
+        const d = await res.json();
 
-      const pairsEl = document.getElementById('pairsList');
-      pairsEl.innerHTML = Object.values(d.pairs_status || {}).map(line => `<div class="row">${line}</div>`).join('') || '<div class="row">Aucune donnée</div>';
+        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Mise : ${d.order_size_usdc} USDC @ ${d.leverage}x`;
+        document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
 
-      const evEl = document.getElementById('eventsList');
-      evEl.innerHTML = (d.recent_events || []).map(ev => `<div class="row">${ev}</div>`).join('') || '<div class="row">Aucun trade ou alerte enregistrée pour le moment.</div>';
+        const pnl = Number(d.daily_realized_pnl_usdc || 0);
+        document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
+        document.getElementById('losses').textContent = `${d.daily_losses}/${d.max_daily_losses}`;
+        document.getElementById('stopStatus').textContent = d.daily_stop_active ? `ACTIF (${d.daily_stop_reason})` : 'NON';
+
+        const trades = d.recent_trades || [];
+        document.getElementById('tradesList').innerHTML = trades.length
+          ? trades.map(t => `<div class="row">${t}</div>`).join('')
+          : '<div class="row muted">Aucun trade pris ou clôturé pour le moment (le bot reste en veille tant que les filtres ne sont pas validés).</div>';
+
+        const analysisMap = d.pairs_analysis || {};
+        const pairsHtml = Object.values(analysisMap).map(a => `
+          <div class="pair-card">
+            <div class="pair-head">
+              <span>${a.symbol} — ${fmt(a.price, '$')}</span>
+              <span class="badge">${fmt(a.status)}</span>
+            </div>
+            <div class="metrics">
+              <span>RSI(14): <b>${fmt(a.rsi)}</b></span>
+              <span>Vol: <b>${fmt(a.vol_ratio, 'x')}</b></span>
+              <span>ATR: <b>${fmt(a.atr_pct, '%')}</b></span>
+              <span>EMA9/21/50: <b>${fmt(a.ema9)} / ${fmt(a.ema21)} / ${fmt(a.ema50)}</b></span>
+              <span>Setup: <b>${fmt(a.setup)}</b></span>
+            </div>
+            <div class="detail">${fmt(a.detail)}</div>
+          </div>
+        `).join('');
+        document.getElementById('pairsAnalysis').innerHTML = pairsHtml || '<div class="row">Aucune donnée</div>';
+
+        const events = d.recent_events || [];
+        document.getElementById('eventsList').innerHTML = events.length
+          ? events.map(ev => `<div class="row">${ev}</div>`).join('')
+          : '<div class="row muted">Aucun événement enregistré.</div>';
+      } catch (e) {
+        console.error(e);
+      }
     }
 
     loadStatus();
@@ -540,7 +701,9 @@ DASHBOARD_HTML = """
 
 @app.route('/')
 def home():
-    return "Bot Scalping Hyperliquid (BTC, ETH, SOL) actif !"
+    if not is_authorized():
+        return "Accès refusé", 401
+    return render_template_string(DASHBOARD_HTML)
 
 
 @app.route('/dashboard')
@@ -570,6 +733,8 @@ def status():
             "daily_stop_active": stop_hit,
             "daily_stop_reason": stop_reason,
             "pairs_status": dict(last_pair_lines),
+            "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
+            "recent_trades": list(recent_trades),
             "recent_events": list(recent_events),
         })
 
