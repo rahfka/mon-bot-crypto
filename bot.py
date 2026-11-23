@@ -192,38 +192,53 @@ def count_all_open_positions():
     return count
 
 
+# =====================================================================
+# --- CORRECTION 1 : FERMETURE SÉCURISÉE AVEC PRIX ET TRY/EXCEPT ---
+# =====================================================================
 def close_position(symbol, pos, reason, price, pnl_pct):
     global daily_losses, daily_realized_pnl_usdc
 
     side = pos['side']
     contracts = pos['contracts']
 
-    if side == 'long':
-        exchange.create_order(symbol, 'market', 'sell', contracts)
-        direction_label = "LONG"
-    else:
-        exchange.create_order(symbol, 'market', 'buy', contracts)
-        direction_label = "SHORT"
+    try:
+        # Hyperliquid exige le prix actuel pour calculer le slippage maximum
+        current_price = get_current_price(symbol, price)
+        
+        if side == 'long':
+            exchange.create_order(symbol, 'market', 'sell', contracts, current_price)
+            direction_label = "LONG"
+        else:
+            exchange.create_order(symbol, 'market', 'buy', contracts, current_price)
+            direction_label = "SHORT"
 
-    estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
+        estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
 
-    with state_lock:
-        daily_realized_pnl_usdc += estimated_pnl_usdc
-        if pnl_pct < 0:
-            daily_losses += 1
-        last_trade_ts[symbol] = time.time()
-        losses_now = daily_losses
-        pnl_day_now = daily_realized_pnl_usdc
+        with state_lock:
+            daily_realized_pnl_usdc += estimated_pnl_usdc
+            if pnl_pct < 0:
+                daily_losses += 1
+            last_trade_ts[symbol] = time.time()
+            losses_now = daily_losses
+            pnl_day_now = daily_realized_pnl_usdc
 
-    msg = (
-        f"🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
-        f"Prix: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
-        f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
-    )
-    print(msg, flush=True)
-    log_event(f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)", is_trade=True)
-    send_telegram_message(msg)
-    return msg
+        msg = (
+            f"🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
+            f"Prix: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
+            f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
+        )
+        print(msg, flush=True)
+        log_event(f"FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)", is_trade=True)
+        send_telegram_message(msg)
+        return msg
+        
+    except Exception as e:
+        # SÉCURITÉ ABSOLUE : Si on ne peut pas fermer, on alerte immédiatement
+        error_msg = f"🚨 ÉCHEC CRITIQUE DE CLÔTURE sur {symbol} ({side}) : {e}. VÉRIFIEZ MANUELLEMENT SUR HYPERLIQUID !"
+        print(error_msg, flush=True)
+        log_event(error_msg, is_trade=True)
+        send_telegram_message(error_msg)
+        return error_msg
 
 
 def is_daily_stop_hit():
@@ -463,23 +478,31 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        # --- EXÉCUTION DES ORDRES (LIMIT MAKER) ---
+        # =====================================================================
+        # --- CORRECTION 2 : SL/TP NATIFS (SUR LE SERVEUR HYPERLIQUID) ---
+        # =====================================================================
         if long_trend and long_trigger and long_rsi_ok:
             # Ordre Limit : On achète très légèrement en dessous du prix du marché pour être Maker
             limit_price = float(exchange.price_to_precision(symbol, live_price * 0.9995)) 
-            exchange.create_order(symbol, 'limit', 'buy', amount, limit_price)
+            
+            # Calcul des prix de sécurité formatés
+            sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 - sl_dist_ratio)))
+            tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 + tp_dist_ratio)))
+            
+            # Envoi de l'ordre avec les protections natives
+            params = {'stopLoss': sl_val, 'takeProfit': tp_val}
+            exchange.create_order(symbol, 'limit', 'buy', amount, limit_price, params=params)
             
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            sl_val = limit_price * (1 - sl_dist_ratio)
-            tp_val = limit_price * (1 + tp_dist_ratio)
+            
             msg = (
                 f"⚡ ENTRÉE LONG (Limit Maker) sur {symbol} à {limit_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
-                f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
+                f"SL natif: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val:.4f}$ / TP {tp_val:.4f}$", is_trade=True)
+            log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
@@ -488,19 +511,25 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         if short_trend and short_trigger and short_rsi_ok:
             # Ordre Limit : On vend très légèrement au-dessus du prix du marché pour être Maker
             limit_price = float(exchange.price_to_precision(symbol, live_price * 1.0005))
-            exchange.create_order(symbol, 'limit', 'sell', amount, limit_price)
+            
+            # Calcul des prix de sécurité formatés
+            sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 + sl_dist_ratio)))
+            tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 - tp_dist_ratio)))
+            
+            # Envoi de l'ordre avec les protections natives
+            params = {'stopLoss': sl_val, 'takeProfit': tp_val}
+            exchange.create_order(symbol, 'limit', 'sell', amount, limit_price, params=params)
             
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            sl_val = limit_price * (1 + sl_dist_ratio)
-            tp_val = limit_price * (1 - tp_dist_ratio)
+            
             msg = (
                 f"⚡ ENTRÉE SHORT (Limit Maker) sur {symbol} à {limit_price}$\n"
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
-                f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
+                f"SL natif: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
             )
-            log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | SL {sl_val:.4f}$ / TP {tp_val:.4f}$", is_trade=True)
+            log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade SHORT ouvert"
             analysis["detail"] = msg
