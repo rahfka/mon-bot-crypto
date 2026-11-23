@@ -5,7 +5,7 @@ import os
 import threading
 import requests
 from collections import deque
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request, send_from_directory, Response
 
 app = Flask(__name__)
 
@@ -18,7 +18,7 @@ exchange = ccxt.hyperliquid({
     'walletAddress': HL_WALLET_ADDRESS,
     'enableRateLimit': True,
     'timeout': 30000,
-    # 'sandbox': True, # ⚠️ DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET AVANT LE RÉEL
+    # 'sandbox': True, # ⚠️ DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET
 })
 
 # --- CONFIGURATION TELEGRAM & DASHBOARD ---
@@ -35,21 +35,16 @@ LEVERAGE = 2
 COOLDOWN_SECONDS = 180          
 MAX_CONCURRENT_POSITIONS = 1    
 
-# Gestion des Stop-Loss / Take-Profit (basés sur l'ATR)
 ATR_SL_MULT = 1.2               
 ATR_TP_MULT = 1.8               
 TRAILING_ATR_MULT = 0.5         
 MIN_SL_PCT = 0.0035             
-
-# Filtre de frais
 MIN_ATR_PCT = 0.0015            
 
-# Filtre de Volume et de Tendance
 VOL_SMA_PERIOD = 20
 MIN_VOL_MULT = 1.20             
 MIN_ADX = 25.0                  
 
-# Stop-Loss Journalier
 MAX_DAILY_LOSSES = 3            
 MAX_DAILY_LOSS_PCT = 2.0        
 CLOSE_POSITIONS_ON_DAILY_SL = True
@@ -83,6 +78,59 @@ position_lows = {}
 recent_events = deque(maxlen=30)
 recent_trades = deque(maxlen=20)
 state_lock = threading.Lock()
+
+# --- ROUTES POUR L'APPLICATION (PWA) ---
+
+@app.route('/manifest.json')
+def manifest():
+    return jsonify({
+        "name": "Hyperliquid Scalper",
+        "short_name": "Scalper",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0f172a",
+        "theme_color": "#0f172a",
+        "icons": [
+            {
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            }
+        ]
+    })
+
+@app.route('/sw.js')
+def service_worker():
+    js = """
+    self.addEventListener('install', (e) => {
+      e.waitUntil(caches.open('v1').then((cache) => cache.addAll(['/'])));
+    });
+    self.addEventListener('fetch', (e) => {
+      e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request)));
+    });
+    """
+    return Response(js, mimetype='application/javascript')
+
+@app.route('/icon.svg')
+def icon():
+    # Icône pro : Fond sombre, courbe verte montante, lueur crypto
+    svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#0f172a" />
+          <stop offset="100%" stop-color="#1e293b" />
+        </linearGradient>
+        <linearGradient id="line" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#34d399" />
+          <stop offset="100%" stop-color="#3b82f6" />
+        </linearGradient>
+      </defs>
+      <rect width="100" height="100" rx="22" fill="url(#bg)"/>
+      <path d="M 20 75 L 40 50 L 60 65 L 80 25" stroke="url(#line)" stroke-width="6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="80" cy="25" r="6" fill="#60a5fa" />
+    </svg>"""
+    return Response(svg, mimetype='image/svg+xml')
 
 
 def log_event(message, is_trade=False):
@@ -348,7 +396,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
 
         pos = get_open_position(symbol)
 
-        # --- GESTION POSITION OUVERTE ---
         if pos:
             entry = pos['entry_price']
             side = pos['side']
@@ -367,14 +414,12 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
-            # --- LOGIQUE DU TRAILING STOP ET BREAKEVEN ---
             if side == 'long':
                 current_high = position_highs.get(symbol, entry)
                 new_high = max(current_high, live_price)
                 position_highs[symbol] = new_high
 
                 tp_price = entry * (1 + tp_dist_ratio)
-                
                 sl_price = entry * (1 - sl_dist_ratio)
                 sl_label = "SL Initial"
 
@@ -415,7 +460,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 position_lows[symbol] = new_low
 
                 tp_price = entry * (1 - tp_dist_ratio)
-                
                 sl_price = entry * (1 + sl_dist_ratio)
                 sl_label = "SL Initial"
 
@@ -450,7 +494,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
-        # --- RECHERCHE NOUVELLE ENTRÉE ---
         if count_all_open_positions() >= MAX_CONCURRENT_POSITIONS:
             line = f"🛑 Limite de {MAX_CONCURRENT_POSITIONS} position(s) atteinte. Pas de nouveau trade."
             analysis["status"] = "Limite positions"
@@ -645,16 +688,23 @@ def is_authorized():
     return token == DASHBOARD_TOKEN
 
 
-# =====================================================================
-# --- DASHBOARD MODIFIÉ (Bouton supprimé, indicateur Live ajouté) ---
-# =====================================================================
 DASHBOARD_HTML = """
 <!doctype html>
 <html lang="fr">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Hyperliquid Scalping — Analyse & Trades</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Hyperliquid Scalper</title>
+  
+  <!-- META POUR L'APPLICATION MOBILE -->
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Scalper">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 14px; }
     .wrap { max-width: 880px; margin: 0 auto; }
@@ -683,7 +733,7 @@ DASHBOARD_HTML = """
   <div class="wrap">
     <div class="top">
       <div>
-        <h1>Hyperliquid Scalping — Analyse &amp; Trades</h1>
+        <h1>Hyperliquid Scalper</h1>
         <div class="muted" id="scanTime">Dernier scan : chargement...</div>
       </div>
       <div class="live-badge"><div class="live-dot"></div> LIVE</div>
@@ -713,6 +763,15 @@ DASHBOARD_HTML = """
   </div>
 
   <script>
+    // Enregistrement du Service Worker pour l'installation
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').then(() => {
+        console.log('Service Worker enregistré');
+      }).catch((err) => {
+        console.log('Erreur Service Worker:', err);
+      });
+    }
+
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token') || '';
     const qs = token ? `?token=${encodeURIComponent(token)}` : '';
@@ -770,7 +829,6 @@ DASHBOARD_HTML = """
     }
 
     loadStatus();
-    // Rafraîchissement automatique toutes les 2 secondes
     setInterval(loadStatus, 2000);
   </script>
 </body>
