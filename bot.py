@@ -202,21 +202,26 @@ def close_position(symbol, pos, reason, price, pnl_pct):
     contracts = pos['contracts']
 
     try:
-        # 1. Annuler les ordres ouverts (SL/TP natifs) pour libérer les fonds bloqués
+        # 1. Annuler les ordres ouverts (SL/TP natifs) un par un (cancel_all_orders non supporté)
         try:
-            exchange.cancel_all_orders(symbol)
+            open_orders = exchange.fetch_open_orders(symbol)
+            for order in open_orders:
+                try:
+                    exchange.cancel_order(order['id'], symbol)
+                except Exception as e:
+                    print(f"Erreur d'annulation de l'ordre {order['id']} sur {symbol}: {e}", flush=True)
         except Exception as cancel_err:
-            print(f"Note: Impossible d'annuler les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
+            print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
 
         # 2. Fermer la position au marché
-        # On passe None pour le prix (car c'est un ordre Market) et on gère le slippage via params
+        # Hyperliquid exige un paramètre 'price' même pour les ordres Market (pour calculer le slippage max)
         if side == 'long':
             params = {'slippage': 0.05} # 5% de slippage max
-            exchange.create_order(symbol, 'market', 'sell', contracts, None, params=params)
+            exchange.create_order(symbol, 'market', 'sell', contracts, price, params=params)
             direction_label = "LONG"
         else:
             params = {'slippage': 0.05}
-            exchange.create_order(symbol, 'market', 'buy', contracts, None, params=params)
+            exchange.create_order(symbol, 'market', 'buy', contracts, price, params=params)
             direction_label = "SHORT"
 
         estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
