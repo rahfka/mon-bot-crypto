@@ -38,18 +38,16 @@ MAX_CONCURRENT_POSITIONS = 1
 # Gestion des Stop-Loss / Take-Profit (basés sur l'ATR)
 ATR_SL_MULT = 1.2               
 ATR_TP_MULT = 1.8               
-TRAILING_ATR_MULT = 0.5         # Distance du Trailing Stop (0.5 x ATR)
+TRAILING_ATR_MULT = 0.5         
 MIN_SL_PCT = 0.0035             
 
-# 💡 NOTE SUR LES FRAIS : 
-# Hyperliquid prend ~0.015% maker et ~0.045% taker. Un aller-retour coûte ~0.06% à 0.09%.
-# MIN_ATR_PCT à 0.15% (au lieu de 0.12%) garantit que le TP (1.8x ATR = 0.27%) couvre largement les frais.
+# Filtre de frais
 MIN_ATR_PCT = 0.0015            
 
 # Filtre de Volume et de Tendance
 VOL_SMA_PERIOD = 20
 MIN_VOL_MULT = 1.20             
-MIN_ADX = 25.0                  # Filtre anti-range : ADX doit être > 25
+MIN_ADX = 25.0                  
 
 # Stop-Loss Journalier
 MAX_DAILY_LOSSES = 3            
@@ -79,7 +77,6 @@ last_pair_analysis = {
     for sym in cryptos
 }
 
-# Suivi du prix le plus haut/bas pour le Trailing Stop
 position_highs = {}
 position_lows = {}
 
@@ -174,7 +171,6 @@ def compute_indicators(df):
 
     df['VOL_SMA'] = df['volume'].rolling(window=VOL_SMA_PERIOD).mean()
 
-    # --- CALCUL DE L'ADX (14) ---
     up = df['high'].diff()
     down = -df['low'].diff()
     plus_dm = pd.Series(0.0, index=df.index)
@@ -182,7 +178,6 @@ def compute_indicators(df):
     plus_dm[(up > down) & (up > 0)] = up
     minus_dm[(down > up) & (down > 0)] = down
 
-    # Utilisation de l'ATR calculé précédemment pour le DI
     plus_di = 100 * (plus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
     minus_di = 100 * (minus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
     
@@ -224,7 +219,6 @@ def close_position(symbol, pos, reason, price, pnl_pct):
     contracts = pos['contracts']
 
     try:
-        # 1. Annuler les ordres ouverts (SL/TP natifs) un par un
         try:
             open_orders = exchange.fetch_open_orders(symbol)
             for order in open_orders:
@@ -235,9 +229,8 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         except Exception as cancel_err:
             print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
 
-        # 2. Fermer la position au marché avec slippage réduit à 1%
         if side == 'long':
-            params = {'slippage': 0.01} # 1% max slippage
+            params = {'slippage': 0.01} 
             exchange.create_order(symbol, 'market', 'sell', contracts, price, params=params)
             direction_label = "LONG"
         else:
@@ -245,7 +238,6 @@ def close_position(symbol, pos, reason, price, pnl_pct):
             exchange.create_order(symbol, 'market', 'buy', contracts, price, params=params)
             direction_label = "SHORT"
 
-        # Nettoyage des trackers de Trailing Stop
         position_highs.pop(symbol, None)
         position_lows.pop(symbol, None)
 
@@ -377,26 +369,21 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
 
             # --- LOGIQUE DU TRAILING STOP ET BREAKEVEN ---
             if side == 'long':
-                # Mettre à jour le plus haut atteint
                 current_high = position_highs.get(symbol, entry)
                 new_high = max(current_high, live_price)
                 position_highs[symbol] = new_high
 
                 tp_price = entry * (1 + tp_dist_ratio)
                 
-                # Calcul du SL initial
                 sl_price = entry * (1 - sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                # Calcul du Trailing Stop (0.5 ATR en dessous du plus haut)
                 trailing_sl = new_high - (TRAILING_ATR_MULT * atr)
                 
-                # Si le trailing stop est plus haut que le SL initial, on l'utilise
                 if trailing_sl > sl_price:
                     sl_price = trailing_sl
                     sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
                 
-                # Si le SL est au-dessus du prix d'entrée, c'est du profit sécurisé (Breakeven+)
                 if sl_price >= entry:
                     sl_label = "Breakeven+/Trailing"
 
@@ -423,21 +410,17 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 return line, free_usdc, analysis
 
             else:  # SHORT
-                # Mettre à jour le plus bas atteint
                 current_low = position_lows.get(symbol, entry)
                 new_low = min(current_low, live_price)
                 position_lows[symbol] = new_low
 
                 tp_price = entry * (1 - tp_dist_ratio)
                 
-                # Calcul du SL initial
                 sl_price = entry * (1 + sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                # Calcul du Trailing Stop (0.5 ATR au dessus du plus bas)
                 trailing_sl = new_low + (TRAILING_ATR_MULT * atr)
                 
-                # Si le trailing stop est plus bas que le SL initial, on l'utilise
                 if trailing_sl < sl_price:
                     sl_price = trailing_sl
                     sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
@@ -474,7 +457,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        # Filtre anti-range ADX
         if adx < MIN_ADX:
             line = f"😴 Marché en range (ADX: {adx:.1f} < {MIN_ADX}) sur {symbol}"
             analysis["status"] = "Marché en range"
@@ -663,6 +645,9 @@ def is_authorized():
     return token == DASHBOARD_TOKEN
 
 
+# =====================================================================
+# --- DASHBOARD MODIFIÉ (Bouton supprimé, indicateur Live ajouté) ---
+# =====================================================================
 DASHBOARD_HTML = """
 <!doctype html>
 <html lang="fr">
@@ -675,7 +660,9 @@ DASHBOARD_HTML = """
     .wrap { max-width: 880px; margin: 0 auto; }
     .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
     h1 { font-size: 1.2rem; margin: 0; }
-    button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .live-badge { display: inline-flex; align-items: center; gap: 6px; background: #064e3b; color: #34d399; padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: bold; }
+    .live-dot { width: 8px; height: 8px; background-color: #34d399; border-radius: 50%; animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
     .label { font-size: 0.76rem; color: #94a3b8; margin-bottom: 4px; }
@@ -699,7 +686,7 @@ DASHBOARD_HTML = """
         <h1>Hyperliquid Scalping — Analyse &amp; Trades</h1>
         <div class="muted" id="scanTime">Dernier scan : chargement...</div>
       </div>
-      <button onclick="loadStatus()">Actualiser</button>
+      <div class="live-badge"><div class="live-dot"></div> LIVE</div>
     </div>
 
     <div class="grid">
@@ -783,7 +770,8 @@ DASHBOARD_HTML = """
     }
 
     loadStatus();
-    setInterval(loadStatus, 3000);
+    // Rafraîchissement automatique toutes les 2 secondes
+    setInterval(loadStatus, 2000);
   </script>
 </body>
 </html>
