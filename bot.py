@@ -4,7 +4,7 @@ import time
 import os
 import threading
 import requests
-from flask import Flask
+from flask import Flask, jsonify
 
 app = Flask(__name__)
 
@@ -23,39 +23,25 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 # --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
-LOOP_INTERVAL = 45            # Secondes entre deux cycles d'analyse
-ORDER_SIZE_USDC = 15.0        # Taille nominale par trade en USDC
-LEVERAGE = 3                  # Levier cible appliqué au démarrage
+LOOP_INTERVAL = 45              # Secondes entre deux cycles d'analyse
+ORDER_SIZE_USDC = 15.0          # Taille nominale par trade en USDC
+LEVERAGE = 3                    # Levier cible appliqué au démarrage
+COOLDOWN_SECONDS = 180          # Pause anti-surchauffe par paire après un trade (3 min)
 
-ATR_SL_MULT = 1.2             # Stop-Loss initial = 1.2 x ATR
-ATR_TP_MULT = 1.8             # Take-Profit = 1.8 x ATR
-ATR_BE_MULT = 0.7             # Passage en Breakeven dès +0.7 x ATR
-MIN_SL_PCT = 0.0035           # Plancher Stop-Loss minimal (0.35%)
-MIN_ATR_PCT = 0.0012          # Filtre volatilité minimale (ATR / prix >= 0.12%)
+ATR_SL_MULT = 1.2               # Stop-Loss initial = 1.2 x ATR
+ATR_TP_MULT = 1.8               # Take-Profit = 1.8 x ATR
+ATR_BE_MULT = 0.7               # Passage en Breakeven dès +0.7 x ATR
+MIN_SL_PCT = 0.0035             # Plancher Stop-Loss minimal (0.35%)
+MIN_ATR_PCT = 0.0012            # Filtre volatilité minimale (ATR / prix >= 0.12%)
 
 # --- FILTRE DE VOLUME ---
-VOL_SMA_PERIOD = 20           # Moyenne mobile du volume sur 20 bougies
-MIN_VOL_MULT = 1.05           # Volume bougie clôturée >= 1.05 x moyenne récente
+VOL_SMA_PERIOD = 20             # Moyenne mobile du volume sur 20 bougies
+MIN_VOL_MULT = 1.05             # Volume bougie clôturée >= 1.05 x moyenne récente
 
 # --- STOP-LOSS JOURNALIER ---
-MAX_DAILY_LOSSES = 3          # Coupe-circuit après 3 trades perdants sur la journée
-MAX_DAILY_LOSS_PCT = 2.0      # Stop-loss journalier max en % du solde de référence du jour
-CLOSE_POSITIONS_ON_DAILY_SL = False  # True = ferme aussi les positions ouvertes si SL journalier atteint
-
-daily_losses = 0
-daily_realized_pnl_usdc = 0.0
-daily_start_equity = None
-current_day = pd.Timestamp.now('UTC').date()
-
-
-def send_telegram_message(message):
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
-        try:
-            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
-        except Exception as e:
-            print(f"Erreur Telegram: {e}", flush=True)
-
+MAX_DAILY_LOSSES = 3            # Coupe-circuit après 3 trades perdants sur la journée
+MAX_DAILY_LOSS_PCT = 2.0        # Stop-loss journalier max en % du solde de référence du jour
+CLOSE_POSITIONS_ON_DAILY_SL = False
 
 cryptos = [
     'BTC/USDC:USDC',
@@ -63,20 +49,43 @@ cryptos = [
     'SOL/USDC:USDC',
 ]
 
+daily_losses = 0
+daily_realized_pnl_usdc = 0.0
+daily_start_equity = None
+current_day = pd.Timestamp.now('UTC').date()
+last_scan_utc = None
+last_trade_ts = {sym: 0.0 for sym in cryptos}
+state_lock = threading.Lock()
 
-def get_account_equity_usdc():
+
+def send_telegram_message(message):
+    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+            requests.post(
+                url,
+                data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+                timeout=10
+            )
+        except Exception as e:
+            print(f"Erreur Telegram: {e}", flush=True)
+
+
+def get_free_and_total_usdc():
     try:
         balance = exchange.fetch_balance()
         usdc_info = balance.get('USDC') or {}
-        total = usdc_info.get('total')
-        if total is not None and float(total) > 0:
-            return float(total)
-        free = float(usdc_info.get('free') or 0)
-        used = float(usdc_info.get('used') or 0)
-        return free + used
+        free = float(usdc_info.get('free') or 0.0)
+        total_raw = usdc_info.get('total')
+        if total_raw is not None and float(total_raw) > 0:
+            total = float(total_raw)
+        else:
+            used = float(usdc_info.get('used') or 0.0)
+            total = free + used
+        return free, total
     except Exception as e:
-        print(f"⚠️ Impossible de récupérer l'équité USDC: {e}", flush=True)
-        return None
+        print(f"⚠️ Impossible de récupérer le solde USDC: {e}", flush=True)
+        return 0.0, None
 
 
 def set_initial_leverage(symbol, leverage):
@@ -113,21 +122,18 @@ def compute_indicators(df):
     df['EMA_21'] = df['close'].ewm(span=21, adjust=False).mean()
     df['EMA_50'] = df['close'].ewm(span=50, adjust=False).mean()
 
-    # RSI (14)
     delta = df['close'].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, 1e-9)
     df['RSI_14'] = 100 - (100 / (1 + rs))
 
-    # ATR (14)
     high_low = df['high'] - df['low']
     high_close = (df['high'] - df['close'].shift()).abs()
     low_close = (df['low'] - df['close'].shift()).abs()
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df['ATR_14'] = tr.ewm(alpha=1 / 14, adjust=False).mean()
 
-    # Volume SMA
     df['VOL_SMA'] = df['volume'].rolling(window=VOL_SMA_PERIOD).mean()
     return df
 
@@ -152,6 +158,7 @@ def get_open_position(symbol):
 
 def close_position(symbol, pos, reason, price, pnl_pct):
     global daily_losses, daily_realized_pnl_usdc
+
     side = pos['side']
     contracts = pos['contracts']
 
@@ -163,15 +170,19 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         direction_label = "SHORT"
 
     estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
-    daily_realized_pnl_usdc += estimated_pnl_usdc
 
-    if pnl_pct < 0:
-        daily_losses += 1
+    with state_lock:
+        daily_realized_pnl_usdc += estimated_pnl_usdc
+        if pnl_pct < 0:
+            daily_losses += 1
+        last_trade_ts[symbol] = time.time()
+        losses_now = daily_losses
+        pnl_day_now = daily_realized_pnl_usdc
 
     msg = (
         f"🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
         f"Prix: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
-        f"PnL jour: {daily_realized_pnl_usdc:+.2f} USDC | Pertes: {daily_losses}/{MAX_DAILY_LOSSES}"
+        f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
     )
     print(msg, flush=True)
     send_telegram_message(msg)
@@ -179,27 +190,31 @@ def close_position(symbol, pos, reason, price, pnl_pct):
 
 
 def is_daily_stop_hit():
-    if daily_losses >= MAX_DAILY_LOSSES:
+    with state_lock:
+        losses_now = daily_losses
+        pnl_day_now = daily_realized_pnl_usdc
+        start_eq = daily_start_equity
+
+    if losses_now >= MAX_DAILY_LOSSES:
         return True, f"Limite de {MAX_DAILY_LOSSES} pertes atteinte"
 
-    if daily_start_equity and daily_start_equity > 0:
-        loss_pct = (-daily_realized_pnl_usdc / daily_start_equity) * 100
+    if start_eq and start_eq > 0:
+        loss_pct = (-pnl_day_now / start_eq) * 100
         if loss_pct >= MAX_DAILY_LOSS_PCT:
             return True, f"Stop-loss journalier atteint (-{loss_pct:.2f}% / -{MAX_DAILY_LOSS_PCT}%)"
 
     return False, ""
 
 
-def check_signal(symbol, daily_stop_active=False):
+def check_signal(symbol, free_usdc, daily_stop_active=False):
     try:
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=100)
         if not ohlcv or len(ohlcv) < 60:
-            return f"❌ Pas assez de données pour {symbol}"
+            return f"❌ Pas assez de données pour {symbol}", free_usdc
 
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
 
-        # Utilise la dernière bougie clôturée (iloc[-2]) pour éviter les signaux sur bougie incomplète
         prev_closed = df.iloc[-3]
         closed = df.iloc[-2]
         forming_close = float(df.iloc[-1]['close'])
@@ -212,7 +227,7 @@ def check_signal(symbol, daily_stop_active=False):
         vol_sma = float(closed['VOL_SMA']) if pd.notna(closed['VOL_SMA']) else 0.0
 
         if atr <= 0 or closed_price <= 0 or live_price <= 0:
-            return f"⚠️ Données ATR ou prix invalides pour {symbol}"
+            return f"⚠️ Données ATR ou prix invalides pour {symbol}", free_usdc
 
         atr_ratio = atr / closed_price
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
@@ -221,7 +236,7 @@ def check_signal(symbol, daily_stop_active=False):
 
         pos = get_open_position(symbol)
 
-        # --- 1. GESTION POSITION OUVERTE (PRIX TEMPS RÉEL) ---
+        # --- 1. GESTION POSITION OUVERTE ---
         if pos:
             entry = pos['entry_price']
             side = pos['side']
@@ -232,14 +247,14 @@ def check_signal(symbol, daily_stop_active=False):
                 pnl_pct = (entry - live_price) / entry
 
             if daily_stop_active and CLOSE_POSITIONS_ON_DAILY_SL:
-                return close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct)
+                return close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct), free_usdc
 
             if side == 'long':
                 tp_price = entry * (1 + tp_dist_ratio)
                 be_trigger_price = entry * (1 + be_dist_ratio)
 
                 if live_price >= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
+                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct), free_usdc
 
                 if live_price >= be_trigger_price:
                     sl_price = entry * 1.0005
@@ -249,19 +264,23 @@ def check_signal(symbol, daily_stop_active=False):
                     sl_label = "SL ATR"
 
                 if live_price <= sl_price:
-                    return close_position(symbol, pos, sl_label, live_price, pnl_pct)
+                    return close_position(symbol, pos, sl_label, live_price, pnl_pct), free_usdc
 
                 if closed['EMA_9'] < closed['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct)
+                    return close_position(symbol, pos, "Essoufflement EMA9<EMA21", live_price, pnl_pct), free_usdc
 
-                return f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                return (
+                    f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
+                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}",
+                    free_usdc
+                )
 
             else:  # SHORT
                 tp_price = entry * (1 - tp_dist_ratio)
                 be_trigger_price = entry * (1 - be_dist_ratio)
 
                 if live_price <= tp_price:
-                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
+                    return close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct), free_usdc
 
                 if live_price <= be_trigger_price:
                     sl_price = entry * 0.9995
@@ -271,33 +290,41 @@ def check_signal(symbol, daily_stop_active=False):
                     sl_label = "SL ATR"
 
                 if live_price >= sl_price:
-                    return close_position(symbol, pos, sl_label, live_price, pnl_pct)
+                    return close_position(symbol, pos, sl_label, live_price, pnl_pct), free_usdc
 
                 if closed['EMA_9'] > closed['EMA_21'] and pnl_pct > 0:
-                    return close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct)
+                    return close_position(symbol, pos, "Rebond EMA9>EMA21", live_price, pnl_pct), free_usdc
 
-                return f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                return (
+                    f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | "
+                    f"PnL: {pnl_pct*100:+.2f}% | {sl_label}",
+                    free_usdc
+                )
 
-        # --- 2. RECHERCHE NOUVELLE ENTRÉE (SUR BOUGIE CLÔTURÉE) ---
+        # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
         if daily_stop_active:
-            return f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}"
+            return f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}", free_usdc
+
+        elapsed_since_trade = time.time() - last_trade_ts.get(symbol, 0.0)
+        if elapsed_since_trade < COOLDOWN_SECONDS:
+            rem = int(COOLDOWN_SECONDS - elapsed_since_trade)
+            return f"⏳ Cooldown ({rem}s restantes) sur {symbol}", free_usdc
 
         if atr_ratio < MIN_ATR_PCT:
-            return f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}"
+            return f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}", free_usdc
 
         vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
         if vol_sma <= 0 or vol_ratio < MIN_VOL_MULT:
-            return f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}"
+            return f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}", free_usdc
 
-        balance = exchange.fetch_balance()
-        free_usdc = float((balance.get('USDC') or {}).get('free') or 0)
-        if free_usdc < (ORDER_SIZE_USDC / max(LEVERAGE, 1)):
-            return f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC) pour {symbol}"
+        required_margin = ORDER_SIZE_USDC / max(LEVERAGE, 1)
+        if free_usdc < required_margin:
+            return f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC < {required_margin:.2f}) pour {symbol}", free_usdc
 
         raw_amount = ORDER_SIZE_USDC / live_price
         amount = float(exchange.amount_to_precision(symbol, raw_amount))
         if amount <= 0:
-            return f"⚠️ Taille nulle pour {symbol}"
+            return f"⚠️ Taille nulle pour {symbol}", free_usdc
 
         long_trend = closed_price > closed['EMA_50'] and closed['EMA_9'] > closed['EMA_21']
         long_trigger = (
@@ -315,6 +342,9 @@ def check_signal(symbol, daily_stop_active=False):
 
         if long_trend and long_trigger and long_rsi_ok:
             exchange.create_order(symbol, 'market', 'buy', amount)
+            with state_lock:
+                last_trade_ts[symbol] = time.time()
+            free_usdc = max(0.0, free_usdc - required_margin)
             sl_val = live_price * (1 - sl_dist_ratio)
             tp_val = live_price * (1 + tp_dist_ratio)
             msg = (
@@ -323,10 +353,13 @@ def check_signal(symbol, daily_stop_active=False):
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
             send_telegram_message(msg)
-            return msg
+            return msg, free_usdc
 
         if short_trend and short_trigger and short_rsi_ok:
             exchange.create_order(symbol, 'market', 'sell', amount)
+            with state_lock:
+                last_trade_ts[symbol] = time.time()
+            free_usdc = max(0.0, free_usdc - required_margin)
             sl_val = live_price * (1 + sl_dist_ratio)
             tp_val = live_price * (1 - tp_dist_ratio)
             msg = (
@@ -335,44 +368,61 @@ def check_signal(symbol, daily_stop_active=False):
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
             send_telegram_message(msg)
-            return msg
+            return msg, free_usdc
 
-        return f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
+        return (
+            f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x",
+            free_usdc
+        )
 
     except Exception as e:
-        return f"❌ Erreur sur {symbol}: {e}"
+        return f"❌ Erreur sur {symbol}: {e}", free_usdc
 
 
 def bot_loop():
-    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day
+    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc
 
     for crypto in cryptos:
         set_initial_leverage(crypto, LEVERAGE)
         time.sleep(0.5)
 
-    daily_start_equity = get_account_equity_usdc()
+    _, initial_eq = get_free_and_total_usdc()
+    with state_lock:
+        daily_start_equity = initial_eq
 
     while True:
         today = pd.Timestamp.now('UTC').date()
-        if today != current_day:
-            current_day = today
-            daily_losses = 0
-            daily_realized_pnl_usdc = 0.0
-            daily_start_equity = get_account_equity_usdc()
+        with state_lock:
+            if today != current_day:
+                current_day = today
+                daily_losses = 0
+                daily_realized_pnl_usdc = 0.0
+                daily_start_equity = None
 
         if daily_start_equity is None:
-            daily_start_equity = get_account_equity_usdc()
+            _, eq_now = get_free_and_total_usdc()
+            with state_lock:
+                daily_start_equity = eq_now
 
+        free_usdc, _ = get_free_and_total_usdc()
         stop_hit, stop_reason = is_daily_stop_hit()
+        now_str = str(pd.Timestamp.now('UTC'))
+
+        with state_lock:
+            last_scan_utc = now_str
+            losses_now = daily_losses
+            pnl_day_now = daily_realized_pnl_usdc
+
         print(
-            f"\n--- Scan Scalping | {pd.Timestamp.now('UTC')} | "
-            f"PnL jour: {daily_realized_pnl_usdc:+.2f} USDC | Pertes: {daily_losses}/{MAX_DAILY_LOSSES} | "
+            f"\n--- Scan Scalping | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
+            f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES} | "
             f"Stop jour: {'OUI (' + stop_reason + ')' if stop_hit else 'NON'} ---",
             flush=True
         )
 
         for crypto in cryptos:
-            print(check_signal(crypto, daily_stop_active=stop_hit), flush=True)
+            line, free_usdc = check_signal(crypto, free_usdc=free_usdc, daily_stop_active=stop_hit)
+            print(line, flush=True)
             time.sleep(1)
 
         time.sleep(LOOP_INTERVAL)
@@ -380,7 +430,25 @@ def bot_loop():
 
 @app.route('/')
 def home():
-    return "Bot Scalping Hyperliquid actif !"
+    return "Bot Scalping Hyperliquid (BTC, ETH, SOL) actif !"
+
+
+@app.route('/status')
+def status():
+    stop_hit, stop_reason = is_daily_stop_hit()
+    with state_lock:
+        return jsonify({
+            "pairs": cryptos,
+            "timeframe": TIMEFRAME,
+            "leverage": LEVERAGE,
+            "last_scan_utc": last_scan_utc,
+            "daily_losses": daily_losses,
+            "max_daily_losses": MAX_DAILY_LOSSES,
+            "daily_realized_pnl_usdc": round(daily_realized_pnl_usdc, 4),
+            "daily_start_equity": daily_start_equity,
+            "daily_stop_active": stop_hit,
+            "daily_stop_reason": stop_reason,
+        })
 
 
 if __name__ == "__main__":
