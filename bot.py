@@ -18,7 +18,7 @@ exchange = ccxt.hyperliquid({
     'walletAddress': HL_WALLET_ADDRESS,
     'enableRateLimit': True,
     'timeout': 30000,
-    # 'sandbox': True, # DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET AVANT LE RÉEL
+    # 'sandbox': True, # ⚠️ DÉCOMMENTE CECI POUR TESTER SUR LE TESTNET AVANT LE RÉEL
 })
 
 # --- CONFIGURATION TELEGRAM & DASHBOARD ---
@@ -28,27 +28,32 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 # --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
-TIMEFRAME_HTF = '1h'            # Filtre de tendance supérieure
-LOOP_INTERVAL = 45              # Secondes entre deux cycles
-ORDER_SIZE_USDC = 15.0          # Taille nominale par trade
-LEVERAGE = 2                    # Levier réduit pour la sécurité
-COOLDOWN_SECONDS = 180          # Pause anti-surchauffe (3 min)
-MAX_CONCURRENT_POSITIONS = 1    # Maximum 1 seule position ouverte sur tout le bot
+TIMEFRAME_HTF = '1h'            
+LOOP_INTERVAL = 45              
+ORDER_SIZE_USDC = 15.0          
+LEVERAGE = 2                    
+COOLDOWN_SECONDS = 180          
+MAX_CONCURRENT_POSITIONS = 1    
 
 # Gestion des Stop-Loss / Take-Profit (basés sur l'ATR)
-ATR_SL_MULT = 1.2               # SL initial = 1.2 x ATR
-ATR_TP_MULT = 1.8               # TP = 1.8 x ATR
-ATR_BE_MULT = 0.7               # Breakeven dès +0.7 x ATR
-MIN_SL_PCT = 0.0035             # Plancher SL (0.35%)
-MIN_ATR_PCT = 0.0012            # Filtre volatilité min (0.12%)
+ATR_SL_MULT = 1.2               
+ATR_TP_MULT = 1.8               
+TRAILING_ATR_MULT = 0.5         # Distance du Trailing Stop (0.5 x ATR)
+MIN_SL_PCT = 0.0035             
 
-# Filtre de Volume
+# 💡 NOTE SUR LES FRAIS : 
+# Hyperliquid prend ~0.015% maker et ~0.045% taker. Un aller-retour coûte ~0.06% à 0.09%.
+# MIN_ATR_PCT à 0.15% (au lieu de 0.12%) garantit que le TP (1.8x ATR = 0.27%) couvre largement les frais.
+MIN_ATR_PCT = 0.0015            
+
+# Filtre de Volume et de Tendance
 VOL_SMA_PERIOD = 20
-MIN_VOL_MULT = 1.20             # Augmenté : exige un vrai pic de volume
+MIN_VOL_MULT = 1.20             
+MIN_ADX = 25.0                  # Filtre anti-range : ADX doit être > 25
 
 # Stop-Loss Journalier
-MAX_DAILY_LOSSES = 3            # Coupe-circuit après 3 trades perdants
-MAX_DAILY_LOSS_PCT = 2.0        # Max 2% de perte sur la journée
+MAX_DAILY_LOSSES = 3            
+MAX_DAILY_LOSS_PCT = 2.0        
 CLOSE_POSITIONS_ON_DAILY_SL = True
 
 cryptos = [
@@ -68,11 +73,16 @@ last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
 last_pair_analysis = {
     sym: {
         "symbol": sym, "status": "En attente", "price": None, "rsi": None,
-        "vol_ratio": None, "atr_pct": None, "ema9": None, "ema21": None,
+        "vol_ratio": None, "atr_pct": None, "adx": None, "ema9": None, "ema21": None,
         "ema50": None, "ema200": None, "setup": "Aucun", "detail": "En attente...",
     }
     for sym in cryptos
 }
+
+# Suivi du prix le plus haut/bas pour le Trailing Stop
+position_highs = {}
+position_lows = {}
+
 recent_events = deque(maxlen=30)
 recent_trades = deque(maxlen=20)
 state_lock = threading.Lock()
@@ -163,6 +173,22 @@ def compute_indicators(df):
     df['ATR_14'] = tr.ewm(alpha=1 / 14, adjust=False).mean()
 
     df['VOL_SMA'] = df['volume'].rolling(window=VOL_SMA_PERIOD).mean()
+
+    # --- CALCUL DE L'ADX (14) ---
+    up = df['high'].diff()
+    down = -df['low'].diff()
+    plus_dm = pd.Series(0.0, index=df.index)
+    minus_dm = pd.Series(0.0, index=df.index)
+    plus_dm[(up > down) & (up > 0)] = up
+    minus_dm[(down > up) & (down > 0)] = down
+
+    # Utilisation de l'ATR calculé précédemment pour le DI
+    plus_di = 100 * (plus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
+    minus_di = 100 * (minus_dm.ewm(alpha=1/14, adjust=False).mean() / df['ATR_14'].replace(0, 1e-9))
+    
+    dx = (abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, 1e-9)) * 100
+    df['ADX_14'] = dx.ewm(alpha=1/14, adjust=False).mean()
+
     return df
 
 
@@ -184,7 +210,6 @@ def get_open_position(symbol):
 
 
 def count_all_open_positions():
-    """Vérifie combien de positions sont ouvertes sur l'ensemble du bot"""
     count = 0
     for sym in cryptos:
         if get_open_position(sym):
@@ -192,9 +217,6 @@ def count_all_open_positions():
     return count
 
 
-# =====================================================================
-# --- CORRECTION 1 : FERMETURE SÉCURISÉE (Annulation ordres + Market) ---
-# =====================================================================
 def close_position(symbol, pos, reason, price, pnl_pct):
     global daily_losses, daily_realized_pnl_usdc
 
@@ -202,7 +224,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
     contracts = pos['contracts']
 
     try:
-        # 1. Annuler les ordres ouverts (SL/TP natifs) un par un (cancel_all_orders non supporté)
+        # 1. Annuler les ordres ouverts (SL/TP natifs) un par un
         try:
             open_orders = exchange.fetch_open_orders(symbol)
             for order in open_orders:
@@ -213,16 +235,19 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         except Exception as cancel_err:
             print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
 
-        # 2. Fermer la position au marché
-        # Hyperliquid exige un paramètre 'price' même pour les ordres Market (pour calculer le slippage max)
+        # 2. Fermer la position au marché avec slippage réduit à 1%
         if side == 'long':
-            params = {'slippage': 0.05} # 5% de slippage max
+            params = {'slippage': 0.01} # 1% max slippage
             exchange.create_order(symbol, 'market', 'sell', contracts, price, params=params)
             direction_label = "LONG"
         else:
-            params = {'slippage': 0.05}
+            params = {'slippage': 0.01}
             exchange.create_order(symbol, 'market', 'buy', contracts, price, params=params)
             direction_label = "SHORT"
+
+        # Nettoyage des trackers de Trailing Stop
+        position_highs.pop(symbol, None)
+        position_lows.pop(symbol, None)
 
         estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
 
@@ -245,7 +270,6 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         return msg
         
     except Exception as e:
-        # SÉCURITÉ ABSOLUE : Si on ne peut pas fermer, on alerte immédiatement
         error_msg = f"🚨 ÉCHEC CRITIQUE DE CLÔTURE sur {symbol} ({side}) : {e}. VÉRIFIEZ MANUELLEMENT SUR HYPERLIQUID !"
         print(error_msg, flush=True)
         log_event(error_msg, is_trade=True)
@@ -273,11 +297,10 @@ def is_daily_stop_hit():
 def check_signal(symbol, free_usdc, daily_stop_active=False):
     analysis = {
         "symbol": symbol, "status": "Erreur", "price": None, "rsi": None,
-        "vol_ratio": None, "atr_pct": None, "ema9": None, "ema21": None,
+        "vol_ratio": None, "atr_pct": None, "adx": None, "ema9": None, "ema21": None,
         "ema50": None, "ema200": None, "setup": "Aucun", "detail": "",
     }
     try:
-        # 1. Récupération des données 5m
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=250)
         if not ohlcv or len(ohlcv) < 200:
             line = f"❌ Pas assez de données pour {symbol}"
@@ -287,7 +310,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
 
-        # 2. Récupération des données 1h (Filtre de tendance)
         ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=50)
         df_htf = pd.DataFrame(ohlcv_htf, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df_htf['EMA_50'] = df_htf['close'].ewm(span=50, adjust=False).mean()
@@ -307,6 +329,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         rsi = float(closed['RSI_14'])
         vol = float(closed['volume'])
         vol_sma = float(closed['VOL_SMA']) if pd.notna(closed['VOL_SMA']) else 0.0
+        adx = float(closed['ADX_14']) if pd.notna(closed['ADX_14']) else 0.0
         ema9 = float(closed['EMA_9'])
         ema21 = float(closed['EMA_21'])
         ema50 = float(closed['EMA_50'])
@@ -323,13 +346,13 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         analysis.update({
             "price": round(live_price, 4), "rsi": round(rsi, 1),
             "vol_ratio": round(vol_ratio, 2), "atr_pct": round(atr_ratio * 100, 2),
+            "adx": round(adx, 1),
             "ema9": round(ema9, 4), "ema21": round(ema21, 4),
             "ema50": round(ema50, 4), "ema200": round(ema200, 4),
         })
 
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
         tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
-        be_dist_ratio = ATR_BE_MULT * atr_ratio
 
         pos = get_open_position(symbol)
 
@@ -352,22 +375,36 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
+            # --- LOGIQUE DU TRAILING STOP ET BREAKEVEN ---
             if side == 'long':
+                # Mettre à jour le plus haut atteint
+                current_high = position_highs.get(symbol, entry)
+                new_high = max(current_high, live_price)
+                position_highs[symbol] = new_high
+
                 tp_price = entry * (1 + tp_dist_ratio)
-                be_trigger_price = entry * (1 + be_dist_ratio)
+                
+                # Calcul du SL initial
+                sl_price = entry * (1 - sl_dist_ratio)
+                sl_label = "SL Initial"
+
+                # Calcul du Trailing Stop (0.5 ATR en dessous du plus haut)
+                trailing_sl = new_high - (TRAILING_ATR_MULT * atr)
+                
+                # Si le trailing stop est plus haut que le SL initial, on l'utilise
+                if trailing_sl > sl_price:
+                    sl_price = trailing_sl
+                    sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
+                
+                # Si le SL est au-dessus du prix d'entrée, c'est du profit sécurisé (Breakeven+)
+                if sl_price >= entry:
+                    sl_label = "Breakeven+/Trailing"
 
                 if live_price >= tp_price:
                     line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
                     analysis["status"] = "Clôturée (TP)"
                     analysis["detail"] = line
                     return line, free_usdc, analysis
-
-                if live_price >= be_trigger_price:
-                    sl_price = entry * 1.0005
-                    sl_label = "Breakeven+"
-                else:
-                    sl_price = entry * (1 - sl_dist_ratio)
-                    sl_label = "SL ATR"
 
                 if live_price <= sl_price:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct)
@@ -381,26 +418,38 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                line = f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                line = f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label} @ {sl_price:.4f}$"
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
             else:  # SHORT
+                # Mettre à jour le plus bas atteint
+                current_low = position_lows.get(symbol, entry)
+                new_low = min(current_low, live_price)
+                position_lows[symbol] = new_low
+
                 tp_price = entry * (1 - tp_dist_ratio)
-                be_trigger_price = entry * (1 - be_dist_ratio)
+                
+                # Calcul du SL initial
+                sl_price = entry * (1 + sl_dist_ratio)
+                sl_label = "SL Initial"
+
+                # Calcul du Trailing Stop (0.5 ATR au dessus du plus bas)
+                trailing_sl = new_low + (TRAILING_ATR_MULT * atr)
+                
+                # Si le trailing stop est plus bas que le SL initial, on l'utilise
+                if trailing_sl < sl_price:
+                    sl_price = trailing_sl
+                    sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
+                
+                if sl_price <= entry:
+                    sl_label = "Breakeven+/Trailing"
 
                 if live_price <= tp_price:
                     line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct)
                     analysis["status"] = "Clôturée (TP)"
                     analysis["detail"] = line
                     return line, free_usdc, analysis
-
-                if live_price <= be_trigger_price:
-                    sl_price = entry * 0.9995
-                    sl_label = "Breakeven+"
-                else:
-                    sl_price = entry * (1 + sl_dist_ratio)
-                    sl_label = "SL ATR"
 
                 if live_price >= sl_price:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct)
@@ -414,20 +463,24 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                     analysis["detail"] = line
                     return line, free_usdc, analysis
 
-                line = f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
+                line = f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {live_price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label} @ {sl_price:.4f}$"
                 analysis["detail"] = line
                 return line, free_usdc, analysis
 
         # --- RECHERCHE NOUVELLE ENTRÉE ---
-        
-        # Vérification du nombre max de positions
         if count_all_open_positions() >= MAX_CONCURRENT_POSITIONS:
             line = f"🛑 Limite de {MAX_CONCURRENT_POSITIONS} position(s) atteinte. Pas de nouveau trade."
             analysis["status"] = "Limite positions"
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        # Conditions d'entrée (avec EMA 200 et Tendance 1h)
+        # Filtre anti-range ADX
+        if adx < MIN_ADX:
+            line = f"😴 Marché en range (ADX: {adx:.1f} < {MIN_ADX}) sur {symbol}"
+            analysis["status"] = "Marché en range"
+            analysis["detail"] = line
+            return line, free_usdc, analysis
+
         long_trend = closed_price > ema200 and closed_price > ema50 and ema9 > ema21 and htf_trend_up
         long_trigger = (
             (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and ema9 > ema21)
@@ -490,18 +543,12 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = line
             return line, free_usdc, analysis
 
-        # =====================================================================
-        # --- CORRECTION 2 : SL/TP NATIFS AVEC SYNTAXE CCXT (stopLossPrice) ---
-        # =====================================================================
         if long_trend and long_trigger and long_rsi_ok:
-            # Ordre Limit : On achète très légèrement en dessous du prix du marché pour être Maker
             limit_price = float(exchange.price_to_precision(symbol, live_price * 0.9995)) 
             
-            # Calcul des prix de sécurité formatés
             sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 - sl_dist_ratio)))
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 + tp_dist_ratio)))
             
-            # Envoi de l'ordre avec les protections natives
             params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'buy', amount, limit_price, params=params)
             
@@ -511,7 +558,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             
             msg = (
                 f"⚡ ENTRÉE LONG (Limit Maker) sur {symbol} à {limit_price}$\n"
-                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f} | ADX: {adx:.1f}\n"
                 f"SL natif: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
             )
             log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
@@ -521,14 +568,11 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             return msg, free_usdc, analysis
 
         if short_trend and short_trigger and short_rsi_ok:
-            # Ordre Limit : On vend très légèrement au-dessus du prix du marché pour être Maker
             limit_price = float(exchange.price_to_precision(symbol, live_price * 1.0005))
             
-            # Calcul des prix de sécurité formatés
             sl_val = float(exchange.price_to_precision(symbol, limit_price * (1 + sl_dist_ratio)))
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 - tp_dist_ratio)))
             
-            # Envoi de l'ordre avec les protections natives
             params = {'stopLossPrice': sl_val, 'takeProfitPrice': tp_val}
             exchange.create_order(symbol, 'limit', 'sell', amount, limit_price, params=params)
             
@@ -538,7 +582,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             
             msg = (
                 f"⚡ ENTRÉE SHORT (Limit Maker) sur {symbol} à {limit_price}$\n"
-                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f} | ADX: {adx:.1f}\n"
                 f"SL natif: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP natif: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
             )
             log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
@@ -547,7 +591,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             analysis["detail"] = msg
             return msg, free_usdc, analysis
 
-        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
+        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI: {rsi:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x"
         analysis["status"] = "Veille (aucun trade)"
         analysis["detail"] = line
         return line, free_usdc, analysis
@@ -717,10 +761,11 @@ DASHBOARD_HTML = """
               <span class="badge">${fmt(a.status)}</span>
             </div>
             <div class="metrics">
-              <span>RSI(14): <b>${fmt(a.rsi)}</b></span>
+              <span>RSI: <b>${fmt(a.rsi)}</b></span>
+              <span>ADX: <b>${fmt(a.adx)}</b></span>
               <span>Vol: <b>${fmt(a.vol_ratio, 'x')}</b></span>
               <span>ATR: <b>${fmt(a.atr_pct, '%')}</b></span>
-              <span>EMA9/21/50/200: <b>${fmt(a.ema9)} / ${fmt(a.ema21)} / ${fmt(a.ema50)} / ${fmt(a.ema200)}</b></span>
+              <span>EMA9/21: <b>${fmt(a.ema9)} / ${fmt(a.ema21)}</b></span>
               <span>Setup: <b>${fmt(a.setup)}</b></span>
             </div>
             <div class="detail">${fmt(a.detail)}</div>
@@ -738,7 +783,6 @@ DASHBOARD_HTML = """
     }
 
     loadStatus();
-    // Rafraîchissement en direct toutes les 3 secondes
     setInterval(loadStatus, 3000);
   </script>
 </body>
