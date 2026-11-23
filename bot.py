@@ -25,10 +25,11 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 # --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
+TIMEFRAME_HTF = '1h'            # Filtre de tendance supérieure (Multi-Timeframe)
 LOOP_INTERVAL = 45              # Secondes entre deux cycles d'analyse
 ORDER_SIZE_USDC = 15.0          # Taille nominale par trade en USDC
-LEVERAGE = 3                    # Levier cible appliqué au démarrage
-COOLDOWN_SECONDS = 180          # Pause anti-surchauffe par paire après un trade (3 min)
+LEVERAGE = 2                    # Levier réduit à 2x pour la sécurité
+COOLDOWN_SECONDS = 180          # Pause anti-surchauffe par paire (3 min)
 
 ATR_SL_MULT = 1.2               # Stop-Loss initial = 1.2 x ATR
 ATR_TP_MULT = 1.8               # Take-Profit = 1.8 x ATR
@@ -38,12 +39,12 @@ MIN_ATR_PCT = 0.0012            # Filtre volatilité minimale (ATR / prix >= 0.1
 
 # --- FILTRE DE VOLUME ---
 VOL_SMA_PERIOD = 20             # Moyenne mobile du volume sur 20 bougies
-MIN_VOL_MULT = 1.05             # Volume bougie clôturée >= 1.05 x moyenne récente
+MIN_VOL_MULT = 1.20             # Augmenté : Volume bougie clôturée >= 1.20x la moyenne
 
 # --- STOP-LOSS JOURNALIER ---
 MAX_DAILY_LOSSES = 3            # Coupe-circuit après 3 trades perdants sur la journée
 MAX_DAILY_LOSS_PCT = 2.0        # Stop-loss journalier max en % du solde de référence du jour
-CLOSE_POSITIONS_ON_DAILY_SL = False
+CLOSE_POSITIONS_ON_DAILY_SL = True # Si stop journalier atteint, on ferme tout
 
 cryptos = [
     'BTC/USDC:USDC',
@@ -70,6 +71,7 @@ last_pair_analysis = {
         "ema9": None,
         "ema21": None,
         "ema50": None,
+        "ema200": None,
         "setup": "Aucun",
         "detail": "En attente du premier scan...",
     }
@@ -154,6 +156,7 @@ def compute_indicators(df):
     df['EMA_9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['EMA_21'] = df['close'].ewm(span=21, adjust=False).mean()
     df['EMA_50'] = df['close'].ewm(span=50, adjust=False).mean()
+    df['EMA_200'] = df['close'].ewm(span=200, adjust=False).mean() # Nouveau
 
     delta = df['close'].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -254,18 +257,30 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         "ema9": None,
         "ema21": None,
         "ema50": None,
+        "ema200": None,
         "setup": "Aucun",
         "detail": "",
     }
     try:
-        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=100)
-        if not ohlcv or len(ohlcv) < 60:
+        # Récupération des données 5m
+        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=250)
+        if not ohlcv or len(ohlcv) < 200:
             line = f"❌ Pas assez de données pour {symbol}"
             analysis["detail"] = line
             return line, free_usdc, analysis
 
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df = compute_indicators(df)
+
+        # Récupération des données 1h pour le filtre de tendance (MTF)
+        ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=50)
+        df_htf = pd.DataFrame(ohlcv_htf, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df_htf['EMA_50'] = df_htf['close'].ewm(span=50, adjust=False).mean()
+        
+        htf_close = float(df_htf.iloc[-1]['close'])
+        htf_ema50 = float(df_htf.iloc[-1]['EMA_50'])
+        htf_trend_up = htf_close > htf_ema50
+        htf_trend_down = htf_close < htf_ema50
 
         prev_closed = df.iloc[-3]
         closed = df.iloc[-2]
@@ -280,6 +295,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
         ema9 = float(closed['EMA_9'])
         ema21 = float(closed['EMA_21'])
         ema50 = float(closed['EMA_50'])
+        ema200 = float(closed['EMA_200'])
 
         if atr <= 0 or closed_price <= 0 or live_price <= 0:
             line = f"⚠️ Données ATR ou prix invalides pour {symbol}"
@@ -297,6 +313,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
             "ema9": round(ema9, 4),
             "ema21": round(ema21, 4),
             "ema50": round(ema50, 4),
+            "ema200": round(ema200, 4),
         })
 
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
@@ -397,14 +414,15 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 return line, free_usdc, analysis
 
         # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
-        long_trend = closed_price > ema50 and ema9 > ema21
+        # Ajout de l'EMA 200 et de la tendance 1h pour valider
+        long_trend = closed_price > ema200 and closed_price > ema50 and ema9 > ema21 and htf_trend_up
         long_trigger = (
             (prev_closed['EMA_9'] <= prev_closed['EMA_21'] and ema9 > ema21)
             or (float(closed['low']) <= ema21 * 1.0015 and closed_price > ema21)
         )
         long_rsi_ok = 46 <= rsi <= 67
 
-        short_trend = closed_price < ema50 and ema9 < ema21
+        short_trend = closed_price < ema200 and closed_price < ema50 and ema9 < ema21 and htf_trend_down
         short_trigger = (
             (prev_closed['EMA_9'] >= prev_closed['EMA_21'] and ema9 < ema21)
             or (float(closed['high']) >= ema21 * 0.9985 and closed_price < ema21)
@@ -625,7 +643,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (5m)</h2>
+      <h2>Analyse technique par paire (5m + Filtre 1h)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
@@ -674,7 +692,7 @@ DASHBOARD_HTML = """
               <span>RSI(14): <b>${fmt(a.rsi)}</b></span>
               <span>Vol: <b>${fmt(a.vol_ratio, 'x')}</b></span>
               <span>ATR: <b>${fmt(a.atr_pct, '%')}</b></span>
-              <span>EMA9/21/50: <b>${fmt(a.ema9)} / ${fmt(a.ema21)} / ${fmt(a.ema50)}</b></span>
+              <span>EMA9/21/50/200: <b>${fmt(a.ema9)} / ${fmt(a.ema21)} / ${fmt(a.ema50)} / ${fmt(a.ema200)}</b></span>
               <span>Setup: <b>${fmt(a.setup)}</b></span>
             </div>
             <div class="detail">${fmt(a.detail)}</div>
