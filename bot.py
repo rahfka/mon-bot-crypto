@@ -4,7 +4,8 @@ import time
 import os
 import threading
 import requests
-from flask import Flask, jsonify
+from collections import deque
+from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
@@ -20,6 +21,7 @@ exchange = ccxt.hyperliquid({
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 # --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
@@ -54,8 +56,17 @@ daily_realized_pnl_usdc = 0.0
 daily_start_equity = None
 current_day = pd.Timestamp.now('UTC').date()
 last_scan_utc = None
+last_free_usdc = 0.0
 last_trade_ts = {sym: 0.0 for sym in cryptos}
+last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
+recent_events = deque(maxlen=25)
 state_lock = threading.Lock()
+
+
+def log_event(message):
+    now_utc = pd.Timestamp.now('UTC').strftime('%H:%M:%S UTC')
+    with state_lock:
+        recent_events.appendleft(f"[{now_utc}] {message}")
 
 
 def send_telegram_message(message):
@@ -98,10 +109,12 @@ def set_initial_leverage(symbol, leverage):
             exchange.set_leverage(symbol, leverage)
         msg = f"⚙️ Levier réglé à {leverage}x sur {symbol} ({market.get('id', symbol)})"
         print(msg, flush=True)
+        log_event(msg)
         return True
     except Exception as e:
         msg = f"⚠️ Échec réglage levier {leverage}x sur {symbol}: {e}"
         print(msg, flush=True)
+        log_event(msg)
         send_telegram_message(msg)
         return False
 
@@ -185,6 +198,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
     )
     print(msg, flush=True)
+    log_event(f"CLÔTURE {direction_label} ({reason}) {symbol} @ {price}$ ({pnl_pct*100:+.2f}%)")
     send_telegram_message(msg)
     return msg
 
@@ -352,6 +366,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
+            log_event(f"ENTRÉE LONG {symbol} @ {live_price}$ ({ORDER_SIZE_USDC} USDC)")
             send_telegram_message(msg)
             return msg, free_usdc
 
@@ -367,6 +382,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
                 f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
+            log_event(f"ENTRÉE SHORT {symbol} @ {live_price}$ ({ORDER_SIZE_USDC} USDC)")
             send_telegram_message(msg)
             return msg, free_usdc
 
@@ -380,7 +396,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False):
 
 
 def bot_loop():
-    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc
+    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc, last_free_usdc
 
     for crypto in cryptos:
         set_initial_leverage(crypto, LEVERAGE)
@@ -410,6 +426,7 @@ def bot_loop():
 
         with state_lock:
             last_scan_utc = now_str
+            last_free_usdc = free_usdc
             losses_now = daily_losses
             pnl_day_now = daily_realized_pnl_usdc
 
@@ -423,9 +440,102 @@ def bot_loop():
         for crypto in cryptos:
             line, free_usdc = check_signal(crypto, free_usdc=free_usdc, daily_stop_active=stop_hit)
             print(line, flush=True)
+            with state_lock:
+                last_pair_lines[crypto] = line
+                last_free_usdc = free_usdc
             time.sleep(1)
 
         time.sleep(LOOP_INTERVAL)
+
+
+def is_authorized():
+    if not DASHBOARD_TOKEN:
+        return True
+    token = request.args.get("token") or request.headers.get("X-Dashboard-Token", "")
+    return token == DASHBOARD_TOKEN
+
+
+DASHBOARD_HTML = """
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hyperliquid Scalping Bot</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    h1 { font-size: 1.25rem; margin: 0; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .card { background: #1e293b; border-radius: 10px; padding: 12px; }
+    .label { font-size: 0.78rem; color: #94a3b8; margin-bottom: 4px; }
+    .val { font-size: 1.1rem; font-weight: 700; }
+    .panel { background: #1e293b; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .panel h2 { font-size: 0.95rem; margin: 0 0 10px; color: #e2e8f0; }
+    .row { padding: 8px 0; border-bottom: 1px solid #334155; font-size: 0.9rem; }
+    .row:last-child { border-bottom: 0; }
+    .muted { color: #94a3b8; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>Hyperliquid Scalping Bot</h1>
+        <div class="muted" id="scanTime">Dernier scan : chargement...</div>
+      </div>
+      <button onclick="loadStatus()">Actualiser</button>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Solde libre</div><div class="val" id="freeUsdc">-</div></div>
+      <div class="card"><div class="label">PnL jour</div><div class="val" id="pnlDay">-</div></div>
+      <div class="card"><div class="label">Pertes jour</div><div class="val" id="losses">-</div></div>
+      <div class="card"><div class="label">Stop jour</div><div class="val" id="stopStatus">-</div></div>
+    </div>
+
+    <div class="panel">
+      <h2>État par paire</h2>
+      <div id="pairsList">Chargement...</div>
+    </div>
+
+    <div class="panel">
+      <h2>Journal récent (trades & alertes)</h2>
+      <div id="eventsList">Aucun événement récent.</div>
+    </div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token') || '';
+    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+
+    async function loadStatus() {
+      const res = await fetch(`/status${qs}`);
+      if (!res.ok) return;
+      const d = await res.json();
+      document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'}`;
+      document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
+      const pnl = Number(d.daily_realized_pnl_usdc || 0);
+      document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
+      document.getElementById('losses').textContent = `${d.daily_losses}/${d.max_daily_losses}`;
+      document.getElementById('stopStatus').textContent = d.daily_stop_active ? `ACTIF (${d.daily_stop_reason})` : 'NON';
+
+      const pairsEl = document.getElementById('pairsList');
+      pairsEl.innerHTML = Object.values(d.pairs_status || {}).map(line => `<div class="row">${line}</div>`).join('') || '<div class="row">Aucune donnée</div>';
+
+      const evEl = document.getElementById('eventsList');
+      evEl.innerHTML = (d.recent_events || []).map(ev => `<div class="row">${ev}</div>`).join('') || '<div class="row">Aucun trade ou alerte enregistrée pour le moment.</div>';
+    }
+
+    loadStatus();
+    setInterval(loadStatus, 30000);
+  </script>
+</body>
+</html>
+"""
 
 
 @app.route('/')
@@ -433,14 +543,25 @@ def home():
     return "Bot Scalping Hyperliquid (BTC, ETH, SOL) actif !"
 
 
+@app.route('/dashboard')
+def dashboard():
+    if not is_authorized():
+        return "Accès refusé", 401
+    return render_template_string(DASHBOARD_HTML)
+
+
 @app.route('/status')
 def status():
+    if not is_authorized():
+        return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
     with state_lock:
         return jsonify({
             "pairs": cryptos,
             "timeframe": TIMEFRAME,
             "leverage": LEVERAGE,
+            "order_size_usdc": ORDER_SIZE_USDC,
+            "free_usdc": round(last_free_usdc, 2),
             "last_scan_utc": last_scan_utc,
             "daily_losses": daily_losses,
             "max_daily_losses": MAX_DAILY_LOSSES,
@@ -448,6 +569,8 @@ def status():
             "daily_start_equity": daily_start_equity,
             "daily_stop_active": stop_hit,
             "daily_stop_reason": stop_reason,
+            "pairs_status": dict(last_pair_lines),
+            "recent_events": list(recent_events),
         })
 
 
