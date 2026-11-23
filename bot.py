@@ -21,20 +21,30 @@ exchange = ccxt.hyperliquid({
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# --- PARAMÈTRES SCALPING BIDIRECTIONNEL (ATR) ---
+# --- PARAMÈTRES SCALPING & RISQUE ---
 TIMEFRAME = '5m'
-LOOP_INTERVAL = 45          # Secondes entre deux cycles d'analyse
-ORDER_SIZE_USDC = 15.0      # Taille nominale par trade en USDC
+LOOP_INTERVAL = 45            # Secondes entre deux cycles d'analyse
+ORDER_SIZE_USDC = 15.0        # Taille nominale par trade en USDC
+LEVERAGE = 3                  # Levier cible appliqué au démarrage
 
-ATR_SL_MULT = 1.2           # Stop-Loss initial = 1.2 x ATR
-ATR_TP_MULT = 1.8           # Take-Profit = 1.8 x ATR (Risk/Reward ~ 1:1.5)
-ATR_BE_MULT = 0.7           # Passage en Breakeven dès +0.7 x ATR
-MIN_SL_PCT = 0.0035         # Plancher Stop-Loss minimal (0.35%) pour éviter le bruit
-MIN_ATR_PCT = 0.0012        # Filtre volatilité minimale (ATR / prix >= 0.12%)
+ATR_SL_MULT = 1.2             # Stop-Loss initial = 1.2 x ATR
+ATR_TP_MULT = 1.8             # Take-Profit = 1.8 x ATR
+ATR_BE_MULT = 0.7             # Passage en Breakeven dès +0.7 x ATR
+MIN_SL_PCT = 0.0035           # Plancher Stop-Loss minimal (0.35%)
+MIN_ATR_PCT = 0.0012          # Filtre volatilité minimale (ATR / prix >= 0.12%)
 
-MAX_DAILY_LOSSES = 3        # Coupe-circuit : arrêt après 3 pertes sur la journée UTC
+# --- FILTRE DE VOLUME ---
+VOL_SMA_PERIOD = 20           # Moyenne mobile du volume sur 20 bougies
+MIN_VOL_MULT = 1.2            # Volume actuel >= 1.2 x moyenne du volume
+
+# --- STOP-LOSS JOURNALIER ---
+MAX_DAILY_LOSSES = 3          # Coupe-circuit après 3 trades perdants sur la journée
+MAX_DAILY_LOSS_PCT = 2.0      # Stop-loss journalier max en % du solde de référence du jour
+CLOSE_POSITIONS_ON_DAILY_SL = False  # True = ferme aussi les positions ouvertes si SL journalier atteint
 
 daily_losses = 0
+daily_realized_pnl_usdc = 0.0
+daily_start_equity = None
 current_day = pd.Timestamp.utcnow().date()
 
 
@@ -47,12 +57,45 @@ def send_telegram_message(message):
             print(f"Erreur Telegram: {e}", flush=True)
 
 
-# Paires liquides recommandées pour le scalping
 cryptos = [
     'BTC/USDC:USDC',
     'ETH/USDC:USDC',
     'SOL/USDC:USDC',
 ]
+
+
+def get_account_equity_usdc():
+    try:
+        balance = exchange.fetch_balance()
+        usdc_info = balance.get('USDC') or {}
+        total = usdc_info.get('total')
+        if total is not None and float(total) > 0:
+            return float(total)
+        free = float(usdc_info.get('free') or 0)
+        used = float(usdc_info.get('used') or 0)
+        return free + used
+    except Exception as e:
+        print(f"⚠️ Impossible de récupérer l'équité USDC: {e}", flush=True)
+        return None
+
+
+def set_initial_leverage(symbol, leverage):
+    try:
+        exchange.load_markets()
+        market = exchange.market(symbol)
+        # Certaines versions de ccxt acceptent (leverage, symbol) ou (leverage, symbol, params)
+        try:
+            exchange.set_leverage(leverage, symbol)
+        except TypeError:
+            exchange.set_leverage(symbol, leverage)
+        msg = f"⚙️ Levier réglé à {leverage}x sur {symbol} ({market.get('id', symbol)})"
+        print(msg, flush=True)
+        return True
+    except Exception as e:
+        msg = f"⚠️ Échec réglage levier {leverage}x sur {symbol}: {e}"
+        print(msg, flush=True)
+        send_telegram_message(msg)
+        return False
 
 
 def compute_indicators(df):
@@ -73,6 +116,9 @@ def compute_indicators(df):
     low_close = (df['low'] - df['close'].shift()).abs()
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df['ATR_14'] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    # Volume SMA
+    df['VOL_SMA'] = df['volume'].rolling(window=VOL_SMA_PERIOD).mean()
     return df
 
 
@@ -95,7 +141,7 @@ def get_open_position(symbol):
 
 
 def close_position(symbol, pos, reason, price, pnl_pct):
-    global daily_losses
+    global daily_losses, daily_realized_pnl_usdc
     side = pos['side']
     contracts = pos['contracts']
 
@@ -106,20 +152,35 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         exchange.create_order(symbol, 'market', 'buy', contracts)
         direction_label = "SHORT"
 
+    estimated_pnl_usdc = ORDER_SIZE_USDC * pnl_pct
+    daily_realized_pnl_usdc += estimated_pnl_usdc
+
     if pnl_pct < 0:
         daily_losses += 1
 
     msg = (
         f"🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
-        f"Prix: {price}$ | PnL estimé: {pnl_pct * 100:+.2f}%\n"
-        f"Pertes du jour: {daily_losses}/{MAX_DAILY_LOSSES}"
+        f"Prix: {price}$ | PnL: {pnl_pct * 100:+.2f}% ({estimated_pnl_usdc:+.2f} USDC)\n"
+        f"PnL jour: {daily_realized_pnl_usdc:+.2f} USDC | Pertes: {daily_losses}/{MAX_DAILY_LOSSES}"
     )
     print(msg, flush=True)
     send_telegram_message(msg)
     return msg
 
 
-def check_signal(symbol, allow_new_entries=True):
+def is_daily_stop_hit():
+    if daily_losses >= MAX_DAILY_LOSSES:
+        return True, f"Limite de {MAX_DAILY_LOSSES} pertes atteinte"
+
+    if daily_start_equity and daily_start_equity > 0:
+        loss_pct = (-daily_realized_pnl_usdc / daily_start_equity) * 100
+        if loss_pct >= MAX_DAILY_LOSS_PCT:
+            return True, f"Stop-loss journalier atteint (-{loss_pct:.2f}% / -{MAX_DAILY_LOSS_PCT}%)"
+
+    return False, ""
+
+
+def check_signal(symbol, daily_stop_active=False):
     try:
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=100)
         if not ohlcv or len(ohlcv) < 60:
@@ -133,11 +194,12 @@ def check_signal(symbol, allow_new_entries=True):
         price = float(last['close'])
         atr = float(last['ATR_14'])
         rsi = float(last['RSI_14'])
+        vol = float(last['volume'])
+        vol_sma = float(last['VOL_SMA']) if pd.notna(last['VOL_SMA']) else 0.0
 
         if atr <= 0 or price <= 0:
             return f"⚠️ ATR ou prix invalide pour {symbol}"
 
-        # Distance ATR convertie en ratio de prix
         atr_ratio = atr / price
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
         tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
@@ -152,6 +214,13 @@ def check_signal(symbol, allow_new_entries=True):
 
             if side == 'long':
                 pnl_pct = (price - entry) / entry
+            else:
+                pnl_pct = (entry - price) / entry
+
+            if daily_stop_active and CLOSE_POSITIONS_ON_DAILY_SL:
+                return close_position(symbol, pos, "Stop-Loss Journalier", price, pnl_pct)
+
+            if side == 'long':
                 tp_price = entry * (1 + tp_dist_ratio)
                 be_trigger_price = entry * (1 + be_dist_ratio)
 
@@ -159,7 +228,7 @@ def check_signal(symbol, allow_new_entries=True):
                     return close_position(symbol, pos, "Take-Profit ATR", price, pnl_pct)
 
                 if price >= be_trigger_price:
-                    sl_price = entry * 1.0005  # Breakeven sécurisé
+                    sl_price = entry * 1.0005
                     sl_label = "Breakeven+"
                 else:
                     sl_price = entry * (1 - sl_dist_ratio)
@@ -174,7 +243,6 @@ def check_signal(symbol, allow_new_entries=True):
                 return f"🟢 LONG {symbol} | Entrée: {entry}$ | Actuel: {price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
 
             else:  # SHORT
-                pnl_pct = (entry - price) / entry
                 tp_price = entry * (1 - tp_dist_ratio)
                 be_trigger_price = entry * (1 - be_dist_ratio)
 
@@ -182,7 +250,7 @@ def check_signal(symbol, allow_new_entries=True):
                     return close_position(symbol, pos, "Take-Profit ATR", price, pnl_pct)
 
                 if price <= be_trigger_price:
-                    sl_price = entry * 0.9995  # Breakeven sécurisé en short
+                    sl_price = entry * 0.9995
                     sl_label = "Breakeven+"
                 else:
                     sl_price = entry * (1 + sl_dist_ratio)
@@ -196,16 +264,20 @@ def check_signal(symbol, allow_new_entries=True):
 
                 return f"🔻 SHORT {symbol} | Entrée: {entry}$ | Actuel: {price}$ | PnL: {pnl_pct*100:+.2f}% | {sl_label}"
 
-        # --- 2. RECHERCHE NOUVELLE ENTRÉE (LONG OU SHORT) ---
-        if not allow_new_entries:
-            return f"⛔ Kill Switch actif : pas de nouvelle entrée sur {symbol}"
+        # --- 2. RECHERCHE NOUVELLE ENTRÉE ---
+        if daily_stop_active:
+            return f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}"
 
         if atr_ratio < MIN_ATR_PCT:
             return f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}"
 
+        vol_ratio = (vol / vol_sma) if vol_sma > 0 else 0.0
+        if vol_sma <= 0 or vol_ratio < MIN_VOL_MULT:
+            return f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}"
+
         balance = exchange.fetch_balance()
-        free_usdc = float(balance.get('USDC', {}).get('free', 0) or 0)
-        if free_usdc < ORDER_SIZE_USDC:
+        free_usdc = float((balance.get('USDC') or {}).get('free') or 0)
+        if free_usdc < (ORDER_SIZE_USDC / max(LEVERAGE, 1)):
             return f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC) pour {symbol}"
 
         raw_amount = ORDER_SIZE_USDC / price
@@ -213,7 +285,6 @@ def check_signal(symbol, allow_new_entries=True):
         if amount <= 0:
             return f"⚠️ Taille nulle pour {symbol}"
 
-        # Setup LONG : biais haussier + pullback/cassure EMA21 + RSI sain
         long_trend = price > last['EMA_50'] and last['EMA_9'] > last['EMA_21']
         long_trigger = (
             (prev['EMA_9'] <= prev['EMA_21'] and last['EMA_9'] > last['EMA_21'])
@@ -221,7 +292,6 @@ def check_signal(symbol, allow_new_entries=True):
         )
         long_rsi_ok = 46 <= rsi <= 67
 
-        # Setup SHORT : biais baissier + rejet/cassure EMA21 + RSI sain
         short_trend = price < last['EMA_50'] and last['EMA_9'] < last['EMA_21']
         short_trigger = (
             (prev['EMA_9'] >= prev['EMA_21'] and last['EMA_9'] < last['EMA_21'])
@@ -234,8 +304,8 @@ def check_signal(symbol, allow_new_entries=True):
             sl_val = price * (1 - sl_dist_ratio)
             tp_val = price * (1 + tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE LONG (ATR) sur {symbol} à {price}$\n"
-                f"Taille: {amount} | RSI: {rsi:.1f} | ATR: {atr_ratio*100:.2f}%\n"
+                f"⚡ ENTRÉE LONG (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {price}$\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (+{tp_dist_ratio*100:.2f}%)"
             )
             send_telegram_message(msg)
@@ -246,32 +316,50 @@ def check_signal(symbol, allow_new_entries=True):
             sl_val = price * (1 + sl_dist_ratio)
             tp_val = price * (1 - tp_dist_ratio)
             msg = (
-                f"⚡ ENTRÉE SHORT (ATR) sur {symbol} à {price}$\n"
-                f"Taille: {amount} | RSI: {rsi:.1f} | ATR: {atr_ratio*100:.2f}%\n"
+                f"⚡ ENTRÉE SHORT (ATR + Vol {vol_ratio:.2f}x) sur {symbol} à {price}$\n"
+                f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI: {rsi:.1f}\n"
                 f"SL: {sl_val:.4f}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val:.4f}$ (-{tp_dist_ratio*100:.2f}%)"
             )
             send_telegram_message(msg)
             return msg
 
-        return f"⚪ Veille {symbol} | Prix: {price}$ | RSI: {rsi:.1f} | ATR: {atr_ratio*100:.2f}%"
+        return f"⚪ Veille {symbol} | Prix: {price}$ | RSI: {rsi:.1f} | Vol: {vol_ratio:.2f}x"
 
     except Exception as e:
         return f"❌ Erreur sur {symbol}: {e}"
 
 
 def bot_loop():
-    global daily_losses, current_day
+    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day
+
+    # Réglage automatique du levier au démarrage
+    for crypto in cryptos:
+        set_initial_leverage(crypto, LEVERAGE)
+        time.sleep(0.5)
+
+    daily_start_equity = get_account_equity_usdc()
+
     while True:
         today = pd.Timestamp.utcnow().date()
         if today != current_day:
             current_day = today
             daily_losses = 0
+            daily_realized_pnl_usdc = 0.0
+            daily_start_equity = get_account_equity_usdc()
 
-        allow_entries = daily_losses < MAX_DAILY_LOSSES
-        print(f"\n--- Scan Scalping ATR ({TIMEFRAME}) | {pd.Timestamp.utcnow()} | Pertes jour: {daily_losses}/{MAX_DAILY_LOSSES} ---", flush=True)
+        if daily_start_equity is None:
+            daily_start_equity = get_account_equity_usdc()
+
+        stop_hit, stop_reason = is_daily_stop_hit()
+        print(
+            f"\n--- Scan Scalping | {pd.Timestamp.utcnow()} | "
+            f"PnL jour: {daily_realized_pnl_usdc:+.2f} USDC | Pertes: {daily_losses}/{MAX_DAILY_LOSSES} | "
+            f"Stop jour: {'OUI (' + stop_reason + ')' if stop_hit else 'NON'} ---",
+            flush=True
+        )
 
         for crypto in cryptos:
-            print(check_signal(crypto, allow_new_entries=allow_entries), flush=True)
+            print(check_signal(crypto, daily_stop_active=stop_hit), flush=True)
             time.sleep(1)
 
         time.sleep(LOOP_INTERVAL)
@@ -279,7 +367,7 @@ def bot_loop():
 
 @app.route('/')
 def home():
-    return "Bot Scalping Hyperliquid (Long/Short + ATR) actif !"
+    return "Bot Scalping Hyperliquid (Levier + Volume + Stop-Loss Journalier) actif !"
 
 
 if __name__ == "__main__":
