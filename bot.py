@@ -65,6 +65,7 @@ MIN_ATR_PCT = 0.0010
 
 VOL_SMA_PERIOD = 20
 MIN_VOL_MULT = 0.85
+SPOT_MIN_VOL_MULT = float(os.environ.get("SPOT_MIN_VOL_MULT", "0.01"))
 MIN_ADX = 14.0
 
 MAX_DAILY_LOSSES = 3
@@ -195,6 +196,17 @@ def ensure_markets_loaded():
         markets_loaded = True
 
 
+def is_spot_symbol(symbol):
+    try:
+        ensure_markets_loaded()
+        market = (exchange.markets or {}).get(symbol) or {}
+        if market.get("spot") is True:
+            return True
+    except Exception:
+        pass
+    return ":" not in symbol
+
+
 def resolve_nvda_symbol():
     """Trouve le symbole CCXT exact de NVDA sur Hyperliquid si disponible."""
     try:
@@ -283,6 +295,11 @@ def set_initial_leverage(symbol, leverage):
     try:
         ensure_markets_loaded()
         market = exchange.market(symbol)
+        if market.get("spot") is True or ":" not in symbol:
+            msg = f"ℹ️ Marché SPOT détecté sur {symbol} ({market.get('id', symbol)}) : levier non applicable (1x)"
+            print(msg, flush=True)
+            log_event(msg, is_trade=False)
+            return True
         try:
             exchange.set_leverage(leverage, symbol)
         except TypeError:
@@ -367,7 +384,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_open_position(symbol):
-    if DRY_RUN:
+    if DRY_RUN or is_spot_symbol(symbol):
         return None
     try:
         ensure_markets_loaded()
@@ -391,9 +408,12 @@ def get_open_position(symbol):
 def count_all_open_positions():
     if DRY_RUN:
         return 0
+    perp_symbols = [s for s in cryptos if not is_spot_symbol(s)]
+    if not perp_symbols:
+        return 0
     try:
         ensure_markets_loaded()
-        positions = exchange.fetch_positions(cryptos)
+        positions = exchange.fetch_positions(perp_symbols)
         active = 0
         for pos in positions:
             if float(pos.get("contracts") or 0) > 0:
@@ -401,7 +421,7 @@ def count_all_open_positions():
         return active
     except Exception:
         count = 0
-        for sym in cryptos:
+        for sym in perp_symbols:
             if get_open_position(sym):
                 count += 1
         return count
@@ -412,6 +432,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
 
     side = pos["side"]
     contracts = pos["contracts"]
+    spot_mode = is_spot_symbol(symbol)
 
     try:
         try:
@@ -425,7 +446,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
             print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
 
         if side == "long":
-            params = {"slippage": 0.01, "reduceOnly": True}
+            params = {"slippage": 0.01} if spot_mode else {"slippage": 0.01, "reduceOnly": True}
             exchange.create_order(symbol, "market", "sell", contracts, price, params=params)
             direction_label = "LONG"
         else:
@@ -507,6 +528,10 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["status"] = "Marché absent"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
+
+        spot_mode = is_spot_symbol(symbol)
+        eff_leverage = 1 if spot_mode else max(LEVERAGE, 1)
+        min_vol_req = SPOT_MIN_VOL_MULT if spot_mode else MIN_VOL_MULT
 
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=250)
         if not ohlcv or len(ohlcv) < 200:
@@ -704,7 +729,8 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
         )
 
         short_setup = (
-            htf_trend_down
+            (not spot_mode)
+            and htf_trend_down
             and ema_align_short
             and bool(closed["NEAR_EMA21"])
             and (closed_price < ema21)
@@ -738,13 +764,13 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        if vol_sma <= 0 or vol_ratio < MIN_VOL_MULT:
-            line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {MIN_VOL_MULT}x) sur {symbol}"
+        if vol_sma <= 0 or vol_ratio < min_vol_req:
+            line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {min_vol_req}x) sur {symbol}"
             analysis["status"] = "Volume faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        required_margin = ORDER_SIZE_USDC / max(LEVERAGE, 1)
+        required_margin = ORDER_SIZE_USDC / eff_leverage
         if free_usdc < required_margin:
             line = f"⚠️ Solde insuffisant ({free_usdc:.2f} USDC < {required_margin:.2f}) pour {symbol}"
             analysis["status"] = "Solde insuffisant"
@@ -766,19 +792,27 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
 
             if DRY_RUN:
                 msg = f"🧪 [DRY_RUN] ENTRÉE LONG sur {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$"
+            elif spot_mode:
+                exchange.create_order(symbol, "limit", "buy", amount, limit_price)
+                msg = (
+                    f"⚡ ENTRÉE SPOT BUY (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
+                    f"Taille: {amount} ({ORDER_SIZE_USDC} USDC SPOT) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
+                    f"Cible TP réf: {tp_val}$ | SL réf: {sl_val}$"
+                )
             else:
                 params = {"stopLossPrice": sl_val, "takeProfitPrice": tp_val}
                 exchange.create_order(symbol, "limit", "buy", amount, limit_price, params=params)
                 msg = (
                     f"⚡ ENTRÉE LONG (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
-                    f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
+                    f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
                     f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
                 )
 
             with state_lock:
                 last_trade_ts[symbol] = time.time()
             free_usdc = max(0.0, free_usdc - required_margin)
-            total_open_positions += 1
+            if not spot_mode:
+                total_open_positions += 1
 
             log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
@@ -798,7 +832,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 exchange.create_order(symbol, "limit", "sell", amount, limit_price, params=params)
                 msg = (
                     f"⚡ ENTRÉE SHORT (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
-                    f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {LEVERAGE}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
+                    f"Taille: {amount} ({ORDER_SIZE_USDC} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f}\n"
                     f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
                 )
 
