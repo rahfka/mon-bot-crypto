@@ -74,7 +74,6 @@ cryptos = [
     "BTC/USDC:USDC",
     "ETH/USDC:USDC",
     "SOL/USDC:USDC",
-    "NVDA/USDC:USDC",
 ]
 
 daily_losses = 0
