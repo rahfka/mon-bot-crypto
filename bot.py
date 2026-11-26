@@ -574,33 +574,54 @@ def parse_raw_position(pos):
     }
 
 
+def _dex_key_for_symbol(symbol: str) -> str:
+    # Ex: "XYZ-NVDA/USDC:USDC" -> base "XYZ-NVDA" -> préfixe DEX "xyz"
+    base = symbol.split("/")[0].upper()
+    if "-" in base:
+        return base.split("-", 1)[0].lower()
+    return ""
+
+
 def fetch_positions_snapshot():
-    """Récupère une seule fois les positions ouvertes pour limiter les appels POST /info."""
+    """Récupère les positions ouvertes groupées par DEX (requis pour les marchés HIP-3)."""
     if DRY_RUN:
-        snap = {}
-        for sym, p in dry_run_positions.items():
-            snap[sym] = {**p}
-        return snap
+        return {sym: {**p} for sym, p in dry_run_positions.items()}
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         return {}
     perp_symbols = [s for s in cryptos if not is_spot_symbol(s)]
     if not perp_symbols:
         return {}
+
+    groups = {}
+    for sym in perp_symbols:
+        groups.setdefault(_dex_key_for_symbol(sym), []).append(sym)
+
+    snap = {}
     try:
         ensure_markets_loaded()
-        positions = call_with_429_retry(exchange.fetch_positions, perp_symbols, max_retries=2, base_delay=4.0)
-        snap = {}
-        for pos in positions:
-            sym = pos.get("symbol")
-            parsed = parse_raw_position(pos)
-            if sym and parsed:
-                snap[sym] = parsed
+        for idx, (dex_key, syms) in enumerate(groups.items()):
+            if idx > 0:
+                time.sleep(0.5)
+            params = {"dex": dex_key} if dex_key else {}
+            positions = call_with_429_retry(
+                exchange.fetch_positions,
+                syms,
+                params=params,
+                max_retries=2,
+                base_delay=4.0,
+            )
+            for pos in positions:
+                sym = pos.get("symbol")
+                parsed = parse_raw_position(pos)
+                if sym and parsed:
+                    snap[sym] = parsed
         return snap
     except Exception as e:
         msg = f"Erreur récupération positions (snapshot): {e}"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
-        return {}
+        return snap
+
 
 
 def get_open_position(symbol, current_price=None, snapshot=None):
