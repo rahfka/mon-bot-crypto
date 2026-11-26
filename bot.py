@@ -56,7 +56,7 @@ DEFAULT_PULLBACK_THRESHOLD = 0.015
 REQUIRE_EMA_ALIGNMENT = os.environ.get("REQUIRE_EMA_ALIGNMENT", "true").lower() == "true"
 REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "false").lower() == "true"
 
-# Paramètres ATR, Stops & Filtres par défaut (durcis)
+# Paramètres ATR, Stops & Filtres par défaut
 ATR_SL_MULT = 1.5
 ATR_TP_MULT = 2.0
 TRAILING_ATR_MULT = 0.75
@@ -73,14 +73,8 @@ MAX_DAILY_LOSS_PCT = 2.0
 CLOSE_POSITIONS_ON_DAILY_SL = True
 
 NVDA_PLACEHOLDER = "NVDA/USDC:USDC"
-cryptos = [
-    "BTC/USDC:USDC",
-    "ETH/USDC:USDC",
-    "SOL/USDC:USDC",
-    NVDA_PLACEHOLDER,
-]
 
-# Profils spécifiques par paire (filtres ADX & volume durcis + clé NVDA alignée)
+# 10 paires majeures : stratégie conservée, paramètres adaptés à chaque paire
 PAIR_CONFIG = {
     "BTC/USDC:USDC": {
         "min_vol": 0.85,
@@ -106,7 +100,45 @@ PAIR_CONFIG = {
         "pullback_pct": 0.015,
         "require_rsi_extreme": False,
     },
+    "HYPE/USDC:USDC": {
+        "min_vol": 0.95,
+        "min_adx": 20.0,
+        "pullback_pct": 0.016,
+        "require_rsi_extreme": False,
+    },
+    "SUI/USDC:USDC": {
+        "min_vol": 0.95,
+        "min_adx": 20.5,
+        "pullback_pct": 0.017,
+        "require_rsi_extreme": False,
+    },
+    "LINK/USDC:USDC": {
+        "min_vol": 0.85,
+        "min_adx": 19.0,
+        "pullback_pct": 0.015,
+        "require_rsi_extreme": False,
+    },
+    "AVAX/USDC:USDC": {
+        "min_vol": 0.90,
+        "min_adx": 19.5,
+        "pullback_pct": 0.016,
+        "require_rsi_extreme": False,
+    },
+    "XRP/USDC:USDC": {
+        "min_vol": 0.90,
+        "min_adx": 19.0,
+        "pullback_pct": 0.015,
+        "require_rsi_extreme": False,
+    },
+    "DOGE/USDC:USDC": {
+        "min_vol": 1.00,
+        "min_adx": 21.0,
+        "pullback_pct": 0.018,
+        "require_rsi_extreme": False,
+    },
 }
+
+cryptos = list(PAIR_CONFIG.keys())
 
 daily_losses = 0
 daily_realized_pnl_usdc = 0.0
@@ -379,6 +411,8 @@ def set_initial_leverage(symbol, leverage):
         return True
     try:
         ensure_markets_loaded()
+        if symbol not in exchange.markets:
+            return False
         market = exchange.market(symbol)
         if market.get("spot") is True or ":" not in symbol:
             msg = f"ℹ️ Marché SPOT détecté sur {symbol} ({market.get('id', symbol)}) : levier non applicable (1x)"
@@ -469,7 +503,6 @@ def compute_indicators(df: pd.DataFrame, pullback_threshold: float) -> pd.DataFr
 
 
 def compute_real_pnl_usdc(pos, current_price):
-    """Calcule le PnL réel (ou simulé en DRY_RUN) à partir de la taille réelle en contrats."""
     contracts = float(pos.get("contracts") or 0.0)
     entry = float(pos.get("entry_price") or 0.0)
     side = pos.get("side", "long")
@@ -596,8 +629,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc):
             time.sleep(0.5)
             remaining = get_open_position(symbol, current_price=price)
             if remaining is not None and remaining["contracts"] > 0:
-                msg_part = f"Position résiduelle détectée sur {symbol} ({remaining['contracts']})"
-                print(msg_part, flush=True)
+                print(f"Position résiduelle détectée sur {symbol} ({remaining['contracts']})", flush=True)
 
         direction_label = "LONG" if side == "long" else "SHORT"
         position_highs.pop(symbol, None)
@@ -669,7 +701,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
     try:
         ensure_markets_loaded()
         if not DRY_RUN and symbol not in exchange.markets:
-            line = f"⚠️ Marché {symbol} absent sur Hyperliquid (vérifier symbole NVDA)"
+            line = f"⚠️ Marché {symbol} absent sur Hyperliquid"
             analysis["status"] = "Marché absent"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
@@ -1058,7 +1090,7 @@ def bot_loop():
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
-    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (filtres ADX/Vol durcis)", is_trade=False)
+    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (10 paires, profils adaptés)", is_trade=False)
 
     resolve_nvda_symbol()
 
