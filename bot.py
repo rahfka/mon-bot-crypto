@@ -1,8 +1,9 @@
-import ccxt
 import os
 import threading
 import time
 from collections import deque
+
+import ccxt
 import numpy as np
 import pandas as pd
 import requests
@@ -57,14 +58,14 @@ DEFAULT_PULLBACK_THRESHOLD = 0.015
 REQUIRE_EMA_ALIGNMENT = os.environ.get("REQUIRE_EMA_ALIGNMENT", "true").lower() == "true"
 REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "false").lower() == "true"
 
-# Paramètres ATR, Stops & Trailing (calibrés pour éviter les micro-pertes sur repli)
+# Paramètres ATR, Stops & Trailing
 ATR_SL_MULT = 1.6
 ATR_TP_MULT = 2.4
 TRAILING_ATR_MULT = 1.25
 TRAILING_ACTIVATION_ATR_MULT = 1.0
-TRAILING_MIN_PROFIT_PCT = 0.0035  # +0.35% minimum avant d'activer le trailing
-FEE_BREAKEVEN_PCT = 0.0015        # +0.15% plancher de breakeven net (couvre les frais aller-retour)
-HTF_EXIT_MIN_PNL_PCT = 0.0030     # +0.30% minimum pour sortir sur retournement 1h
+TRAILING_MIN_PROFIT_PCT = 0.0035
+FEE_BREAKEVEN_PCT = 0.0015
+HTF_EXIT_MIN_PNL_PCT = 0.0030
 MIN_SL_PCT = 0.005
 MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.0010"))
 
@@ -143,8 +144,12 @@ PAIR_CONFIG = {
     },
 }
 
-cryptos = list(PAIR_CONFIG.keys())
+state_lock = threading.Lock()
+bot_thread_lock = threading.Lock()
+bot_started = False
+markets_loaded = False
 
+cryptos = list(PAIR_CONFIG.keys())
 daily_losses = 0
 daily_realized_pnl_usdc = 0.0
 daily_start_equity = None
@@ -154,9 +159,11 @@ scan_phase = "Initialisation..."
 last_free_usdc = 0.0
 last_trade_ts = {sym: 0.0 for sym in cryptos}
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
-last_pair_analysis = {
-    sym: {
-        "symbol": sym,
+
+
+def _empty_analysis(symbol):
+    return {
+        "symbol": symbol,
         "status": "En attente",
         "price": None,
         "rsi": None,
@@ -170,17 +177,14 @@ last_pair_analysis = {
         "setup": "Aucun",
         "detail": "En attente...",
     }
-    for sym in cryptos
-}
 
+
+last_pair_analysis = {sym: _empty_analysis(sym) for sym in cryptos}
 position_highs = {}
 position_lows = {}
 dry_run_positions = {}
-
 recent_events = deque(maxlen=40)
 recent_trades = deque(maxlen=25)
-state_lock = threading.Lock()
-markets_loaded = False
 
 
 # --- GESTION DES RATE LIMITS (429) ---
@@ -290,8 +294,11 @@ def send_telegram_message(message):
 
 def ensure_markets_loaded():
     global markets_loaded
-    if not markets_loaded:
-        call_with_429_retry(exchange.load_markets)
+    with state_lock:
+        if markets_loaded:
+            return
+    call_with_429_retry(exchange.load_markets)
+    with state_lock:
         markets_loaded = True
 
 
@@ -307,7 +314,8 @@ def is_spot_symbol(symbol):
 
 
 def get_pair_settings(symbol, spot_mode):
-    cfg = PAIR_CONFIG.get(symbol) or PAIR_CONFIG.get(NVDA_PLACEHOLDER) or {}
+    with state_lock:
+        cfg = dict(PAIR_CONFIG.get(symbol) or PAIR_CONFIG.get(NVDA_PLACEHOLDER) or {})
     default_vol = SPOT_MIN_VOL_MULT if spot_mode else DEFAULT_MIN_VOL_MULT
     return {
         "min_vol": float(cfg.get("min_vol", default_vol)),
@@ -318,12 +326,10 @@ def get_pair_settings(symbol, spot_mode):
 
 
 def resolve_nvda_symbol():
-    """Résout le symbole NVDA sur Hyperliquid et migre la configuration associée."""
     try:
         ensure_markets_loaded()
         markets = exchange.markets or {}
-        symbols = list(markets.keys())
-        nvda_candidates = [s for s in symbols if "NVDA" in s.upper()]
+        nvda_candidates = [s for s in markets.keys() if "NVDA" in s.upper()]
         if not nvda_candidates:
             return None
 
@@ -366,24 +372,8 @@ def resolve_nvda_symbol():
 
             last_trade_ts.setdefault(chosen, 0.0)
             last_pair_lines.setdefault(chosen, "En attente du premier scan...")
-            last_pair_analysis.setdefault(
-                chosen,
-                {
-                    "symbol": chosen,
-                    "status": "En attente",
-                    "price": None,
-                    "rsi": None,
-                    "vol_ratio": None,
-                    "atr_pct": None,
-                    "adx": None,
-                    "ema9": None,
-                    "ema21": None,
-                    "ema50": None,
-                    "ema200": None,
-                    "setup": "Aucun",
-                    "detail": "En attente...",
-                },
-            )
+            last_pair_analysis.setdefault(chosen, _empty_analysis(chosen))
+
             if chosen != NVDA_PLACEHOLDER:
                 last_trade_ts.pop(NVDA_PLACEHOLDER, None)
                 last_pair_lines.pop(NVDA_PLACEHOLDER, None)
@@ -402,14 +392,17 @@ def resolve_nvda_symbol():
 
 def get_free_and_total_usdc():
     if DRY_RUN:
-        used_dry = sum(p.get("margin_used", 0.0) for p in dry_run_positions.values())
+        with state_lock:
+            used_dry = sum(float(p.get("margin_used", 0.0)) for p in dry_run_positions.values())
         free_dry = max(0.0, 500.0 - used_dry)
         return free_dry, 500.0
+
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         msg = "⚠️ HYPERLIQUID_PRIVATE_KEY ou HYPERLIQUID_WALLET_ADDRESS manquant dans les variables d'environnement."
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return 0.0, None
+
     try:
         ensure_markets_loaded()
         balance = call_with_429_retry(exchange.fetch_balance)
@@ -435,9 +428,10 @@ def set_initial_leverage(symbol, leverage):
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return True
+
     try:
         ensure_markets_loaded()
-        if symbol not in exchange.markets:
+        if symbol not in (exchange.markets or {}):
             return False
         market = exchange.market(symbol)
         if market.get("spot") is True or ":" not in symbol:
@@ -445,10 +439,12 @@ def set_initial_leverage(symbol, leverage):
             print(msg, flush=True)
             log_event(msg, is_trade=False)
             return True
+
         try:
             call_with_429_retry(exchange.set_leverage, leverage, symbol)
         except TypeError:
             call_with_429_retry(exchange.set_leverage, symbol, leverage)
+
         msg = f"⚙️ Levier réglé à {leverage}x sur {symbol} ({market.get('id', symbol)})"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
@@ -462,7 +458,7 @@ def set_initial_leverage(symbol, leverage):
 
 
 def get_current_price(symbol, fallback_price, fetch_ticker_allowed=True):
-    if not fetch_ticker_allowed:
+    if not fetch_ticker_allowed or DRY_RUN:
         return float(fallback_price)
     try:
         ticker = call_with_429_retry(exchange.fetch_ticker, symbol, max_retries=2, base_delay=3.0)
@@ -579,7 +575,6 @@ def parse_raw_position(pos):
 
 
 def _dex_key_for_symbol(symbol: str) -> str:
-    # Ex: "XYZ-NVDA/USDC:USDC" -> préfixe DEX "xyz", "BTC/USDC:USDC" -> ""
     base = symbol.split("/")[0].upper()
     if "-" in base:
         return base.split("-", 1)[0].lower()
@@ -587,12 +582,14 @@ def _dex_key_for_symbol(symbol: str) -> str:
 
 
 def fetch_positions_snapshot():
-    """Récupère les positions ouvertes groupées par DEX (requis pour les marchés HIP-3)."""
     if DRY_RUN:
-        return {sym: {**p} for sym, p in dry_run_positions.items()}
+        with state_lock:
+            return {sym: dict(p) for sym, p in dry_run_positions.items()}
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         return {}
-    perp_symbols = [s for s in cryptos if not is_spot_symbol(s)]
+
+    with state_lock:
+        perp_symbols = [s for s in cryptos if not is_spot_symbol(s)]
     if not perp_symbols:
         return {}
 
@@ -629,16 +626,13 @@ def fetch_positions_snapshot():
 
 def get_open_position(symbol, current_price=None, snapshot=None):
     if DRY_RUN:
-        dry_pos = dry_run_positions.get(symbol)
+        with state_lock:
+            dry_pos = dict(dry_run_positions[symbol]) if symbol in dry_run_positions else None
         if not dry_pos:
             return None
         px = float(current_price) if current_price else float(dry_pos["entry_price"])
         pnl_pct, pnl_usdc = compute_real_pnl_usdc(dry_pos, px)
-        return {
-            **dry_pos,
-            "pnl_pct": pnl_pct,
-            "pnl_usdc": pnl_usdc,
-        }
+        return {**dry_pos, "pnl_pct": pnl_pct, "pnl_usdc": pnl_usdc}
 
     if is_spot_symbol(symbol):
         return None
@@ -649,11 +643,7 @@ def get_open_position(symbol, current_price=None, snapshot=None):
             return None
         px = float(current_price) if current_price else float(base_pos["entry_price"])
         pnl_pct, pnl_usdc = compute_real_pnl_usdc(base_pos, px)
-        return {
-            **base_pos,
-            "pnl_pct": pnl_pct,
-            "pnl_usdc": pnl_usdc,
-        }
+        return {**base_pos, "pnl_pct": pnl_pct, "pnl_usdc": pnl_usdc}
 
     try:
         ensure_markets_loaded()
@@ -690,7 +680,8 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc):
 
     try:
         if DRY_RUN:
-            dry_run_positions.pop(symbol, None)
+            with state_lock:
+                dry_run_positions.pop(symbol, None)
         else:
             try:
                 open_orders = call_with_429_retry(exchange.fetch_open_orders, symbol, max_retries=2, base_delay=3.0)
@@ -704,16 +695,15 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc):
 
             if side == "long":
                 params = {"slippage": 0.01} if spot_mode else {"slippage": 0.01, "reduceOnly": True}
-                call_with_429_retry(exchange.create_order, symbol, "market", "sell", contracts, price, params=params)
+                call_with_429_retry(exchange.create_order, symbol, "market", "sell", contracts, None, params=params)
             else:
                 params = {"slippage": 0.01, "reduceOnly": True}
-                call_with_429_retry(exchange.create_order, symbol, "market", "buy", contracts, price, params=params)
+                call_with_429_retry(exchange.create_order, symbol, "market", "buy", contracts, None, params=params)
 
         direction_label = "LONG" if side == "long" else "SHORT"
-        position_highs.pop(symbol, None)
-        position_lows.pop(symbol, None)
-
         with state_lock:
+            position_highs.pop(symbol, None)
+            position_lows.pop(symbol, None)
             daily_realized_pnl_usdc += real_pnl_usdc
             if real_pnl_usdc < 0:
                 daily_losses += 1
@@ -761,24 +751,12 @@ def is_daily_stop_hit():
 
 
 def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_positions=0, positions_snapshot=None):
-    analysis = {
-        "symbol": symbol,
-        "status": "Erreur",
-        "price": None,
-        "rsi": None,
-        "vol_ratio": None,
-        "atr_pct": None,
-        "adx": None,
-        "ema9": None,
-        "ema21": None,
-        "ema50": None,
-        "ema200": None,
-        "setup": "Aucun",
-        "detail": "",
-    }
+    analysis = _empty_analysis(symbol)
+    analysis["status"] = "Erreur"
+
     try:
         ensure_markets_loaded()
-        if not DRY_RUN and symbol not in exchange.markets:
+        if not DRY_RUN and symbol not in (exchange.markets or {}):
             line = f"⚠️ Marché {symbol} absent sur Hyperliquid"
             analysis["status"] = "Marché absent"
             analysis["detail"] = line
@@ -821,10 +799,12 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
 
         closed = df.iloc[-2]
         forming_close = float(df.iloc[-1]["close"])
-
         closed_price = float(closed["close"])
-        has_open_pos = bool((positions_snapshot or {}).get(symbol)) or bool(dry_run_positions.get(symbol))
+
+        with state_lock:
+            has_open_pos = bool((positions_snapshot or {}).get(symbol)) or bool(dry_run_positions.get(symbol))
         live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=has_open_pos)
+
         atr = float(closed["ATR_14"])
         rsi7 = float(closed["RSI_7"])
         vol = float(closed["volume"])
@@ -861,7 +841,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
 
         pos = get_open_position(symbol, current_price=live_price, snapshot=positions_snapshot)
 
-        # --- GESTION D'UNE POSITION OUVERTE SUR CETTE PAIRE ---
+        # --- GESTION D'UNE POSITION OUVERTE ---
         if pos:
             entry = float(pos["entry_price"])
             side = pos["side"]
@@ -878,15 +858,14 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 return line, free_usdc, max(0, total_open_positions - 1), analysis
 
             if side == "long":
-                current_high = position_highs.get(symbol, entry)
-                new_high = max(current_high, live_price)
-                position_highs[symbol] = new_high
+                with state_lock:
+                    new_high = max(position_highs.get(symbol, entry), live_price)
+                    position_highs[symbol] = new_high
 
                 tp_price = entry * (1 + tp_dist_ratio)
                 sl_price = entry * (1 - sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                # Activation du trailing uniquement après un gain suffisant pour couvrir les frais
                 activation_price = max(
                     entry + (TRAILING_ACTIVATION_ATR_MULT * atr),
                     entry * (1 + TRAILING_MIN_PROFIT_PCT),
@@ -924,15 +903,14 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 return line, free_usdc, total_open_positions, analysis
 
             else:  # SHORT
-                current_low = position_lows.get(symbol, entry)
-                new_low = min(current_low, live_price)
-                position_lows[symbol] = new_low
+                with state_lock:
+                    new_low = min(position_lows.get(symbol, entry), live_price)
+                    position_lows[symbol] = new_low
 
                 tp_price = entry * (1 - tp_dist_ratio)
                 sl_price = entry * (1 + sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                # Activation du trailing uniquement après un gain suffisant pour couvrir les frais
                 activation_price = min(
                     entry - (TRAILING_ACTIVATION_ATR_MULT * atr),
                     entry * (1 - TRAILING_MIN_PROFIT_PCT),
@@ -1024,7 +1002,9 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        elapsed_since_trade = time.time() - last_trade_ts.get(symbol, 0.0)
+        with state_lock:
+            last_ts = last_trade_ts.get(symbol, 0.0)
+        elapsed_since_trade = time.time() - last_ts
         if elapsed_since_trade < COOLDOWN_SECONDS:
             rem = int(COOLDOWN_SECONDS - elapsed_since_trade)
             line = f"⏳ Cooldown ({rem}s restantes) sur {symbol} | Setup: {setup_label}"
@@ -1057,7 +1037,6 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        # Récupération d'un prix ticker frais uniquement si un setup d'entrée est prêt à passer
         if (long_setup or short_setup) and not DRY_RUN:
             live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=True)
             analysis["price"] = round(live_price, 4)
@@ -1076,18 +1055,18 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 + tp_dist_ratio))) if not DRY_RUN else round(limit_price * (1 + tp_dist_ratio), 6)
 
             if DRY_RUN:
-                dry_run_positions[symbol] = {
-                    "side": "long",
-                    "contracts": amount,
-                    "entry_price": limit_price,
-                    "margin_used": required_margin,
-                }
-                msg = f"🧪 [DRY_RUN] ENTRÉE LONG sur {symbol} @ {limit_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
                 with state_lock:
+                    dry_run_positions[symbol] = {
+                        "side": "long",
+                        "contracts": amount,
+                        "entry_price": limit_price,
+                        "margin_used": required_margin,
+                    }
                     last_trade_ts[symbol] = time.time()
                 free_usdc = max(0.0, free_usdc - required_margin)
                 if not spot_mode:
                     total_open_positions += 1
+                msg = f"🧪 [DRY_RUN] ENTRÉE LONG sur {symbol} @ {limit_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
             else:
                 if spot_mode:
                     order_resp = call_with_429_retry(exchange.create_order, symbol, "limit", "buy", amount, limit_price)
@@ -1101,16 +1080,17 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                     analysis["detail"] = line
                     return line, free_usdc, total_open_positions, analysis
 
+                with state_lock:
+                    last_trade_ts[symbol] = time.time()
+                free_usdc = max(0.0, free_usdc - required_margin)
+                if not spot_mode:
+                    total_open_positions += 1
+
                 msg = (
                     f"⚡ ORDRE LONG ENVOYÉ (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
                     f"Taille: {amount} (~{ORDER_SIZE_USDC} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x\n"
                     f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%)"
                 )
-                with state_lock:
-                    last_trade_ts[symbol] = time.time()
-                if not spot_mode:
-                    total_open_positions += 1
-                    free_usdc = max(0.0, free_usdc - required_margin)
 
             log_event(f"OUVERTURE LONG (Limit) {symbol} @ {limit_price}$ | Taille {amount} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
@@ -1124,17 +1104,17 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             tp_val = float(exchange.price_to_precision(symbol, limit_price * (1 - tp_dist_ratio))) if not DRY_RUN else round(limit_price * (1 - tp_dist_ratio), 6)
 
             if DRY_RUN:
-                dry_run_positions[symbol] = {
-                    "side": "short",
-                    "contracts": amount,
-                    "entry_price": limit_price,
-                    "margin_used": required_margin,
-                }
-                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT sur {symbol} @ {limit_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
                 with state_lock:
+                    dry_run_positions[symbol] = {
+                        "side": "short",
+                        "contracts": amount,
+                        "entry_price": limit_price,
+                        "margin_used": required_margin,
+                    }
                     last_trade_ts[symbol] = time.time()
                 free_usdc = max(0.0, free_usdc - required_margin)
                 total_open_positions += 1
+                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT sur {symbol} @ {limit_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
             else:
                 params = {"stopLossPrice": sl_val, "takeProfitPrice": tp_val}
                 order_resp = call_with_429_retry(exchange.create_order, symbol, "limit", "sell", amount, limit_price, params=params)
@@ -1145,15 +1125,16 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                     analysis["detail"] = line
                     return line, free_usdc, total_open_positions, analysis
 
+                with state_lock:
+                    last_trade_ts[symbol] = time.time()
+                total_open_positions += 1
+                free_usdc = max(0.0, free_usdc - required_margin)
+
                 msg = (
                     f"⚡ ORDRE SHORT ENVOYÉ (Pullback 15m/1h) sur {symbol} à {limit_price}$\n"
                     f"Taille: {amount} (~{ORDER_SIZE_USDC} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x\n"
                     f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%)"
                 )
-                with state_lock:
-                    last_trade_ts[symbol] = time.time()
-                total_open_positions += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
 
             log_event(f"OUVERTURE SHORT (Limit) {symbol} @ {limit_price}$ | Taille {amount} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
@@ -1186,7 +1167,9 @@ def bot_loop():
 
     resolve_nvda_symbol()
 
-    for crypto in list(cryptos):
+    with state_lock:
+        initial_symbols = list(cryptos)
+    for crypto in initial_symbols:
         set_initial_leverage(crypto, LEVERAGE)
         time.sleep(1.2)
 
@@ -1195,11 +1178,6 @@ def bot_loop():
         daily_start_equity = initial_eq
 
     while True:
-        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        with state_lock:
-            last_scan_utc = now_str
-            scan_phase = "Scan en cours..."
-
         today = pd.Timestamp.now("UTC").date()
         with state_lock:
             if today != current_day:
@@ -1207,8 +1185,10 @@ def bot_loop():
                 daily_losses = 0
                 daily_realized_pnl_usdc = 0.0
                 daily_start_equity = None
+            start_eq = daily_start_equity
+            scan_phase = "Scan en cours..."
 
-        if daily_start_equity is None:
+        if start_eq is None:
             _, eq_now = get_free_and_total_usdc()
             with state_lock:
                 daily_start_equity = eq_now
@@ -1225,6 +1205,7 @@ def bot_loop():
             last_free_usdc = free_usdc
             losses_now = daily_losses
             pnl_day_now = daily_realized_pnl_usdc
+            scan_symbols = list(cryptos)
 
         print(
             f"\n--- Scan Scalping ({TIMEFRAME}/{TIMEFRAME_HTF}) [{mode_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
@@ -1233,7 +1214,7 @@ def bot_loop():
             flush=True,
         )
 
-        for crypto in list(cryptos):
+        for crypto in scan_symbols:
             with state_lock:
                 scan_phase = f"Analyse {crypto}..."
             line, free_usdc, total_open_positions, analysis = check_signal(
@@ -1254,6 +1235,14 @@ def bot_loop():
         with state_lock:
             scan_phase = f"Pause {LOOP_INTERVAL}s..."
         time.sleep(LOOP_INTERVAL)
+
+
+def start_bot_once():
+    global bot_started
+    with bot_thread_lock:
+        if not bot_started:
+            threading.Thread(target=bot_loop, daemon=True).start()
+            bot_started = True
 
 
 def is_authorized():
@@ -1431,6 +1420,7 @@ DASHBOARD_HTML = """
 
 @app.route("/")
 def home():
+    start_bot_once()
     if not is_authorized():
         return "Accès refusé", 401
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
@@ -1438,6 +1428,7 @@ def home():
 
 @app.route("/dashboard")
 def dashboard():
+    start_bot_once()
     if not is_authorized():
         return "Accès refusé", 401
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
@@ -1445,6 +1436,7 @@ def dashboard():
 
 @app.route("/status")
 def status():
+    start_bot_once()
     if not is_authorized():
         return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
@@ -1471,7 +1463,8 @@ def status():
     return jsonify(payload), 200, {"Cache-Control": "no-store"}
 
 
+start_bot_once()
+
 if __name__ == "__main__":
-    threading.Thread(target=bot_loop, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
