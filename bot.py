@@ -544,7 +544,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
             is_trade=True,
         )
         send_telegram_message(msg)
-        return msg
+        return f"🔒 Position {direction_label} clôturée ({reason}) sur {symbol}"
 
     except Exception as e:
         error_msg = f"🚨 ÉCHEC CRITIQUE DE CLÔTURE sur {symbol} ({side}) : {e}. VÉRIFIEZ MANUELLEMENT SUR HYPERLIQUID !"
@@ -552,6 +552,7 @@ def close_position(symbol, pos, reason, price, pnl_pct):
         log_event(error_msg, is_trade=True)
         send_telegram_message(error_msg)
         return error_msg
+
 
 
 def is_daily_stop_hit():
