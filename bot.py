@@ -247,15 +247,34 @@ def get_pair_settings(symbol, spot_mode):
 
 
 def resolve_nvda_symbol():
-    """Trouve le symbole CCXT exact de NVDA sur Hyperliquid si disponible."""
+    """Privilégie un contrat perpétuel NVDA sur Hyperliquid, sinon un marché Spot NVDA."""
     try:
         ensure_markets_loaded()
-        symbols = list((exchange.markets or {}).keys())
+        markets = exchange.markets or {}
+        symbols = list(markets.keys())
         nvda_candidates = [s for s in symbols if "NVDA" in s.upper()]
         if not nvda_candidates:
             return None
-        usdc_candidates = [s for s in nvda_candidates if "USDC" in s.upper()]
-        chosen = usdc_candidates[0] if usdc_candidates else nvda_candidates[0]
+
+        perp_candidates = [
+            s for s in nvda_candidates
+            if (markets.get(s) or {}).get("swap") is True or ":" in s
+        ]
+        perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
+        spot_usdc = [s for s in nvda_candidates if "USDC" in s.upper() and s not in perp_candidates]
+
+        if perp_usdc:
+            chosen = perp_usdc[0]
+            mode_txt = "PERP"
+        elif perp_candidates:
+            chosen = perp_candidates[0]
+            mode_txt = "PERP"
+        elif spot_usdc:
+            chosen = spot_usdc[0]
+            mode_txt = "SPOT"
+        else:
+            chosen = nvda_candidates[0]
+            mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
 
         with state_lock:
             if NVDA_PLACEHOLDER in cryptos:
@@ -266,8 +285,8 @@ def resolve_nvda_symbol():
 
             if chosen not in PAIR_CONFIG:
                 PAIR_CONFIG[chosen] = {
-                    "min_vol": 0.0,
-                    "min_adx": 10.0,
+                    "min_vol": 0.05 if mode_txt == "PERP" else 0.0,
+                    "min_adx": 10.5,
                     "pullback_pct": 0.020,
                     "require_rsi_extreme": False,
                 }
@@ -295,7 +314,7 @@ def resolve_nvda_symbol():
             last_pair_lines.pop(NVDA_PLACEHOLDER, None)
             last_pair_analysis.pop(NVDA_PLACEHOLDER, None)
 
-        msg = f"📌 Symbole NVDA détecté sur Hyperliquid : {chosen}"
+        msg = f"📌 Symbole NVDA détecté sur Hyperliquid : {chosen} ({mode_txt})"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return chosen
