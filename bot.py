@@ -113,6 +113,7 @@ daily_realized_pnl_usdc = 0.0
 daily_start_equity = None
 current_day = pd.Timestamp.now("UTC").date()
 last_scan_utc = None
+scan_phase = "Initialisation..."
 last_free_usdc = 0.0
 last_trade_ts = {sym: 0.0 for sym in cryptos}
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
@@ -171,13 +172,24 @@ def manifest():
 def service_worker():
     js = """
     self.addEventListener('install', (e) => {
-      e.waitUntil(caches.open('v1').then((cache) => cache.addAll(['/'])));
+      self.skipWaiting();
+    });
+    self.addEventListener('activate', (e) => {
+      e.waitUntil(
+        caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          .then(() => self.clients.claim())
+      );
     });
     self.addEventListener('fetch', (e) => {
-      e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request)));
+      const url = new URL(e.request.url);
+      if (url.pathname === '/' || url.pathname === '/dashboard' || url.pathname === '/status') {
+        e.respondWith(fetch(e.request, { cache: 'no-store' }));
+        return;
+      }
+      e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
     });
     """
-    return Response(js, mimetype="application/javascript")
+    return Response(js, mimetype="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/icon.svg")
@@ -464,7 +476,6 @@ def compute_real_pnl_usdc(pos, current_price):
     if contracts <= 0 or entry <= 0:
         return 0.0, 0.0
 
-    # Si l'exchange fournit déjà un unrealizedPnl exploitable, on l'utilise en priorité
     exchange_upnl = pos.get("unrealized_pnl")
     if exchange_upnl is not None:
         pnl_usdc = float(exchange_upnl)
@@ -582,7 +593,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc):
                 params = {"slippage": 0.01, "reduceOnly": True}
                 exchange.create_order(symbol, "market", "buy", contracts, price, params=params)
 
-            # Vérifie que la position est bien réduite/fermée côté exchange
             time.sleep(0.5)
             remaining = get_open_position(symbol, current_price=price)
             if remaining is not None and remaining["contracts"] > 0:
@@ -1043,9 +1053,11 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
 
 
 def bot_loop():
-    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc, last_free_usdc
+    global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc, scan_phase, last_free_usdc
 
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
+    with state_lock:
+        scan_phase = "Résolution symboles & leviers..."
     log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (filtres ADX/Vol durcis)", is_trade=False)
 
     resolve_nvda_symbol()
@@ -1059,6 +1071,11 @@ def bot_loop():
         daily_start_equity = initial_eq
 
     while True:
+        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+        with state_lock:
+            last_scan_utc = now_str
+            scan_phase = "Scan en cours..."
+
         today = pd.Timestamp.now("UTC").date()
         with state_lock:
             if today != current_day:
@@ -1091,6 +1108,8 @@ def bot_loop():
         )
 
         for crypto in list(cryptos):
+            with state_lock:
+                scan_phase = f"Analyse {crypto}..."
             line, free_usdc, total_open_positions, analysis = check_signal(
                 crypto,
                 free_usdc=free_usdc,
@@ -1099,11 +1118,14 @@ def bot_loop():
             )
             print(line, flush=True)
             with state_lock:
+                last_scan_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
                 last_pair_lines[crypto] = line
                 last_pair_analysis[crypto] = analysis
                 last_free_usdc = free_usdc
             time.sleep(1)
 
+        with state_lock:
+            scan_phase = f"Pause {LOOP_INTERVAL}s..."
         time.sleep(LOOP_INTERVAL)
 
 
@@ -1136,7 +1158,8 @@ DASHBOARD_HTML = """
     .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
     h1 { font-size: 1.2rem; margin: 0; }
     .live-badge { display: inline-flex; align-items: center; gap: 6px; background: #064e3b; color: #34d399; padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: bold; }
-    .live-dot { width: 8px; height: 8px; background-color: #34d399; border-radius: 50%; animation: pulse 1.5s infinite; }
+    .live-badge.warn { background: #78350f; color: #fbbf24; }
+    .live-dot { width: 8px; height: 8px; background-color: currentColor; border-radius: 50%; animation: pulse 1.5s infinite; }
     @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
@@ -1160,8 +1183,9 @@ DASHBOARD_HTML = """
       <div>
         <h1>Hyperliquid Scalper</h1>
         <div class="muted" id="scanTime">Dernier scan : chargement...</div>
+        <div class="muted" id="syncInfo">Synchro web : en attente...</div>
       </div>
-      <div class="live-badge"><div class="live-dot"></div> LIVE</div>
+      <div class="live-badge" id="liveBadge"><div class="live-dot"></div> <span id="liveText">LIVE</span></div>
     </div>
 
     <div class="grid">
@@ -1189,26 +1213,44 @@ DASHBOARD_HTML = """
 
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').then(() => {
-        console.log('Service Worker enregistré');
-      }).catch((err) => {
-        console.log('Erreur Service Worker:', err);
-      });
+      navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
+        reg.update().catch(() => {});
+      }).catch(() => {});
     }
 
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token') || '';
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const qs = token ? `token=${encodeURIComponent(token)}` : '';
 
     function fmt(v, suffix = '') {
       return (v === null || v === undefined) ? '-' : `${v}${suffix}`;
     }
 
+    function setSyncState(ok, text) {
+      const badge = document.getElementById('liveBadge');
+      const liveText = document.getElementById('liveText');
+      const syncInfo = document.getElementById('syncInfo');
+      if (ok) {
+        badge.classList.remove('warn');
+        liveText.textContent = 'LIVE';
+      } else {
+        badge.classList.add('warn');
+        liveText.textContent = 'ALERTE';
+      }
+      syncInfo.textContent = text;
+    }
+
     async function loadStatus() {
+      const bust = `${qs ? qs + '&' : '?'}_t=${Date.now()}`;
       try {
-        const res = await fetch(`/status${qs}`);
-        if (!res.ok) return;
+        const res = await fetch(`/status${bust}`, { cache: 'no-store' });
+        if (!res.ok) {
+          setSyncState(false, `Erreur HTTP ${res.status} sur /status (vérifier token)`);
+          return;
+        }
         const d = await res.json();
+        const nowLocal = new Date().toLocaleTimeString('fr-FR');
+        setSyncState(true, `Synchro web OK à ${nowLocal} | Phase : ${d.scan_phase || 'Actif'}`);
 
         document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | TF : ${d.timeframe} | Mise : ${d.order_size_usdc} USDC @ ${d.leverage}x`;
         document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
@@ -1248,7 +1290,7 @@ DASHBOARD_HTML = """
           ? events.map(ev => `<div class="row">${ev}</div>`).join('')
           : '<div class="row muted">Aucun événement enregistré.</div>';
       } catch (e) {
-        console.error(e);
+        setSyncState(false, `Erreur réseau /status : ${e.message || e}`);
       }
     }
 
@@ -1264,14 +1306,14 @@ DASHBOARD_HTML = """
 def home():
     if not is_authorized():
         return "Accès refusé", 401
-    return render_template_string(DASHBOARD_HTML)
+    return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/dashboard")
 def dashboard():
     if not is_authorized():
         return "Accès refusé", 401
-    return render_template_string(DASHBOARD_HTML)
+    return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/status")
@@ -1280,13 +1322,14 @@ def status():
         return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
     with state_lock:
-        return jsonify({
+        payload = {
             "pairs": list(cryptos),
             "timeframe": TIMEFRAME,
             "leverage": LEVERAGE,
             "order_size_usdc": ORDER_SIZE_USDC,
             "free_usdc": round(last_free_usdc, 2),
             "last_scan_utc": last_scan_utc,
+            "scan_phase": scan_phase,
             "daily_losses": daily_losses,
             "max_daily_losses": MAX_DAILY_LOSSES,
             "daily_realized_pnl_usdc": round(daily_realized_pnl_usdc, 4),
@@ -1297,7 +1340,8 @@ def status():
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
             "recent_trades": list(recent_trades),
             "recent_events": list(recent_events),
-        })
+        }
+    return jsonify(payload), 200, {"Cache-Control": "no-store"}
 
 
 if __name__ == "__main__":
