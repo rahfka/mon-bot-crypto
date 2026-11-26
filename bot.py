@@ -57,11 +57,15 @@ DEFAULT_PULLBACK_THRESHOLD = 0.015
 REQUIRE_EMA_ALIGNMENT = os.environ.get("REQUIRE_EMA_ALIGNMENT", "true").lower() == "true"
 REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "false").lower() == "true"
 
-# Paramètres ATR, Stops & Filtres par défaut
-ATR_SL_MULT = 1.5
-ATR_TP_MULT = 2.0
-TRAILING_ATR_MULT = 0.75
-MIN_SL_PCT = 0.004
+# Paramètres ATR, Stops & Trailing (calibrés pour éviter les micro-pertes sur repli)
+ATR_SL_MULT = 1.6
+ATR_TP_MULT = 2.4
+TRAILING_ATR_MULT = 1.25
+TRAILING_ACTIVATION_ATR_MULT = 1.0
+TRAILING_MIN_PROFIT_PCT = 0.0035  # +0.35% minimum avant d'activer le trailing
+FEE_BREAKEVEN_PCT = 0.0015        # +0.15% plancher de breakeven net (couvre les frais aller-retour)
+HTF_EXIT_MIN_PNL_PCT = 0.0030     # +0.30% minimum pour sortir sur retournement 1h
+MIN_SL_PCT = 0.005
 MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.0010"))
 
 VOL_SMA_PERIOD = 20
@@ -575,7 +579,7 @@ def parse_raw_position(pos):
 
 
 def _dex_key_for_symbol(symbol: str) -> str:
-    # Ex: "XYZ-NVDA/USDC:USDC" -> base "XYZ-NVDA" -> préfixe DEX "xyz"
+    # Ex: "XYZ-NVDA/USDC:USDC" -> préfixe DEX "xyz", "BTC/USDC:USDC" -> ""
     base = symbol.split("/")[0].upper()
     if "-" in base:
         return base.split("-", 1)[0].lower()
@@ -623,7 +627,6 @@ def fetch_positions_snapshot():
         return snap
 
 
-
 def get_open_position(symbol, current_price=None, snapshot=None):
     if DRY_RUN:
         dry_pos = dry_run_positions.get(symbol)
@@ -654,7 +657,15 @@ def get_open_position(symbol, current_price=None, snapshot=None):
 
     try:
         ensure_markets_loaded()
-        positions = call_with_429_retry(exchange.fetch_positions, [symbol], max_retries=2, base_delay=4.0)
+        dex_key = _dex_key_for_symbol(symbol)
+        params = {"dex": dex_key} if dex_key else {}
+        positions = call_with_429_retry(
+            exchange.fetch_positions,
+            [symbol],
+            params=params,
+            max_retries=2,
+            base_delay=4.0,
+        )
         for pos in positions:
             parsed = parse_raw_position(pos)
             if parsed:
@@ -846,7 +857,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
         })
 
         sl_dist_ratio = max(ATR_SL_MULT * atr_ratio, MIN_SL_PCT)
-        tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.3)
+        tp_dist_ratio = max(ATR_TP_MULT * atr_ratio, sl_dist_ratio * 1.4)
 
         pos = get_open_position(symbol, current_price=live_price, snapshot=positions_snapshot)
 
@@ -875,12 +886,17 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 sl_price = entry * (1 - sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                trailing_sl = new_high - (TRAILING_ATR_MULT * atr)
-                if trailing_sl > sl_price:
-                    sl_price = trailing_sl
-                    sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
-                if sl_price >= entry:
-                    sl_label = "Breakeven+/Trailing"
+                # Activation du trailing uniquement après un gain suffisant pour couvrir les frais
+                activation_price = max(
+                    entry + (TRAILING_ACTIVATION_ATR_MULT * atr),
+                    entry * (1 + TRAILING_MIN_PROFIT_PCT),
+                )
+                if new_high >= activation_price:
+                    be_floor = entry * (1 + FEE_BREAKEVEN_PCT)
+                    trailing_sl = max(new_high - (TRAILING_ATR_MULT * atr), be_floor)
+                    if trailing_sl > sl_price:
+                        sl_price = trailing_sl
+                        sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR | BE+)"
 
                 if live_price >= tp_price:
                     line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct, real_pnl_usdc)
@@ -894,7 +910,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), analysis
 
-                if (not htf_trend_up) and pnl_pct > 0:
+                if (not htf_trend_up) and pnl_pct >= HTF_EXIT_MIN_PNL_PCT:
                     line = close_position(symbol, pos, "Retournement 1h", live_price, pnl_pct, real_pnl_usdc)
                     analysis["status"] = "Clôturée (Tendance 1h)"
                     analysis["detail"] = line
@@ -916,12 +932,17 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 sl_price = entry * (1 + sl_dist_ratio)
                 sl_label = "SL Initial"
 
-                trailing_sl = new_low + (TRAILING_ATR_MULT * atr)
-                if trailing_sl < sl_price:
-                    sl_price = trailing_sl
-                    sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR)"
-                if sl_price <= entry:
-                    sl_label = "Breakeven+/Trailing"
+                # Activation du trailing uniquement après un gain suffisant pour couvrir les frais
+                activation_price = min(
+                    entry - (TRAILING_ACTIVATION_ATR_MULT * atr),
+                    entry * (1 - TRAILING_MIN_PROFIT_PCT),
+                )
+                if new_low <= activation_price:
+                    be_ceiling = entry * (1 - FEE_BREAKEVEN_PCT)
+                    trailing_sl = min(new_low + (TRAILING_ATR_MULT * atr), be_ceiling)
+                    if trailing_sl < sl_price:
+                        sl_price = trailing_sl
+                        sl_label = f"Trailing SL ({TRAILING_ATR_MULT}x ATR | BE+)"
 
                 if live_price <= tp_price:
                     line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct, real_pnl_usdc)
@@ -935,7 +956,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), analysis
 
-                if (not htf_trend_down) and pnl_pct > 0:
+                if (not htf_trend_down) and pnl_pct >= HTF_EXIT_MIN_PNL_PCT:
                     line = close_position(symbol, pos, "Retournement 1h", live_price, pnl_pct, real_pnl_usdc)
                     analysis["status"] = "Clôturée (Tendance 1h)"
                     analysis["detail"] = line
@@ -1161,7 +1182,7 @@ def bot_loop():
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
-    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (10 paires, anti-429)", is_trade=False)
+    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (10 paires, multi-DEX & BE+)", is_trade=False)
 
     resolve_nvda_symbol()
 
