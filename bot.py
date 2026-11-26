@@ -86,7 +86,7 @@ class ScalpingPairConfig:
     cooldown_bars: int
     max_hold_bars: int
     utc_start_hour: int
-    utc_end_hour: int  # inclusif sur l'heure de début, exclusif ou borne haute selon fenêtre
+    utc_end_hour: int
     taker_fee: float = 0.00035
     slippage_pct: float = 0.0002
 
@@ -326,9 +326,8 @@ last_scan_utc = None
 scan_phase = "Initialisation..."
 last_free_usdc = 0.0
 
-# Suivi par paire : timestamp de bougie base clôturée du dernier trade & état position
 last_trade_bar_ts = {sym: None for sym in cryptos}
-active_position_meta = {}  # sym -> {"side", "entry_price", "contracts", "entry_bar_ts", "peak_price", "trough_price", "sl_price", "tp_price"}
+active_position_meta = {}
 dry_run_positions = {}
 
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
@@ -660,7 +659,7 @@ def get_current_price(symbol, fallback_price, fetch_ticker_allowed=True):
     return float(fallback_price)
 
 
-# --- NOUVELLE STRATÉGIE : INDICATEURS & ALIGNEMENT HTF SANS LOOKAHEAD ---
+# --- STRATÉGIE SCALPING : INDICATEURS & ALIGNEMENT HTF SANS LOOKAHEAD ---
 
 def wilders_rsi(close: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
     delta = close.diff()
@@ -702,12 +701,14 @@ def align_htf_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_perio
     htf["HTF_EMA"] = htf["close"].ewm(span=htf_ema_period, adjust=False).mean()
     htf["HTF_BULL"] = (htf["close"] > htf["HTF_EMA"]).astype(float)
 
-    base_idx = pd.to_datetime(df_base["timestamp"], unit="ms", utc=True)
-    htf_idx = pd.to_datetime(htf["timestamp"], unit="ms", utc=True)
+    base_idx = pd.DatetimeIndex(pd.to_datetime(df_base["timestamp"], unit="ms", utc=True))
+    htf_idx = pd.DatetimeIndex(pd.to_datetime(htf["timestamp"], unit="ms", utc=True))
 
     htf_series = pd.Series(htf["HTF_BULL"].values, index=htf_idx)
-    aligned = htf_series.reindex(base_idx.union(htf_idx)).sort_index().ffill().reindex(base_idx)
-    # Décalage d'une barre base pour garantir que seule une information clôturée est utilisée
+    htf_series = htf_series[~htf_series.index.duplicated(keep="last")].sort_index()
+    combined_idx = base_idx.union(htf_idx).sort_values()
+
+    aligned = htf_series.reindex(combined_idx).ffill().reindex(base_idx)
     return aligned.shift(1).reset_index(drop=True)
 
 
@@ -726,11 +727,9 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
 
     df["PULLBACK_PCT"] = (df["close"] - df["EMA_21"]).abs() / df["EMA_21"].replace(0, np.nan)
 
-    # Rebond haussier : RSI(7) passé <= 30 dans les dernières barres puis repassé > 30
     was_oversold = df["RSI_7"].rolling(RSI_LOOKBACK).min() <= RSI_OVERSOLD
     rebound_long = was_oversold & (df["RSI_7"] > RSI_OVERSOLD) & (df["RSI_7"].shift(1) <= RSI_OVERSOLD)
 
-    # Rejet baissier : RSI(7) passé >= 70 dans les dernières barres puis repassé < 70
     was_overbought = df["RSI_7"].rolling(RSI_LOOKBACK).max() >= RSI_OVERBOUGHT
     rebound_short = was_overbought & (df["RSI_7"] < RSI_OVERBOUGHT) & (df["RSI_7"].shift(1) >= RSI_OVERBOUGHT)
 
@@ -1054,7 +1053,6 @@ def is_daily_stop_hit():
 
 
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, equity_ref: float, sl_dist_ratio: float, cfg: ScalpingPairConfig, spot_mode: bool):
-    """Calcule la taille d'ordre selon le risque % et la distance SL, bornée par min_notional, target_notional et marge disponible."""
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
     max_affordable_notional = free_usdc * eff_lev * 0.98
     if max_affordable_notional < cfg.min_notional:
@@ -1138,7 +1136,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         df_htf = pd.DataFrame(ohlcv_htf, columns=["timestamp", "open", "high", "low", "close", "volume"])
         df = compute_scalping_indicators(df_base, df_htf, cfg)
 
-        # Dernière bougie clôturée (-2) : zéro lookahead
         closed = df.iloc[-2]
         closed_bar_ts = int(closed["timestamp"])
         forming_close = float(df.iloc[-1]["close"])
@@ -1242,7 +1239,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), analysis
 
-                # Sortie tendance / HTF si gain net positif ou retournement clair
                 trend_broken = (ema9 < ema21) or (not htf_bull)
                 if trend_broken and net_pnl_pct > 0:
                     line = close_position(symbol, pos, "Sortie Tendance/HTF", live_price, pnl_pct, real_pnl_usdc, closed_bar_ts)
