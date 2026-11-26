@@ -32,7 +32,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
-# --- PARAMÈTRES STRATÉGIE (15m + FILTRE 1h + 1 POSITION PAR PAIRE) ---
+# --- PARAMÈTRES GLOBAUX STRATÉGIE ---
 TIMEFRAME = "15m"
 TIMEFRAME_HTF = "1h"
 LOOP_INTERVAL = 45
@@ -52,11 +52,11 @@ RSI_PERIOD = 7
 RSI_OVERSOLD = float(os.environ.get("RSI_OVERSOLD", "38.0"))
 RSI_OVERBOUGHT = float(os.environ.get("RSI_OVERBOUGHT", "62.0"))
 RSI_PULLBACK_LOOKBACK = 6
-PULLBACK_THRESHOLD = 0.015
+DEFAULT_PULLBACK_THRESHOLD = 0.015
 REQUIRE_EMA_ALIGNMENT = os.environ.get("REQUIRE_EMA_ALIGNMENT", "true").lower() == "true"
-REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "true").lower() == "true"
+REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "false").lower() == "true"
 
-# Paramètres ATR, Stops & Filtres marché (assouplis pour éviter les blocages)
+# Paramètres ATR, Stops & Filtres par défaut
 ATR_SL_MULT = 1.5
 ATR_TP_MULT = 2.0
 TRAILING_ATR_MULT = 0.75
@@ -64,9 +64,9 @@ MIN_SL_PCT = 0.004
 MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.0008"))
 
 VOL_SMA_PERIOD = 20
-MIN_VOL_MULT = float(os.environ.get("MIN_VOL_MULT", "0.35"))
-SPOT_MIN_VOL_MULT = float(os.environ.get("SPOT_MIN_VOL_MULT", "0.01"))
-MIN_ADX = float(os.environ.get("MIN_ADX", "11.5"))
+DEFAULT_MIN_VOL_MULT = float(os.environ.get("MIN_VOL_MULT", "0.20"))
+SPOT_MIN_VOL_MULT = float(os.environ.get("SPOT_MIN_VOL_MULT", "0.0"))
+DEFAULT_MIN_ADX = float(os.environ.get("MIN_ADX", "11.5"))
 
 MAX_DAILY_LOSSES = 3
 MAX_DAILY_LOSS_PCT = 2.0
@@ -79,6 +79,34 @@ cryptos = [
     "SOL/USDC:USDC",
     NVDA_PLACEHOLDER,
 ]
+
+# Profils spécifiques par paire (adaptés à la liquidité et volatilité de chacune)
+PAIR_CONFIG = {
+    "BTC/USDC:USDC": {
+        "min_vol": 0.15,
+        "min_adx": 11.0,
+        "pullback_pct": 0.012,
+        "require_rsi_extreme": False,
+    },
+    "ETH/USDC:USDC": {
+        "min_vol": 0.25,
+        "min_adx": 12.0,
+        "pullback_pct": 0.015,
+        "require_rsi_extreme": False,
+    },
+    "SOL/USDC:USDC": {
+        "min_vol": 0.30,
+        "min_adx": 12.5,
+        "pullback_pct": 0.018,
+        "require_rsi_extreme": False,
+    },
+    "NVDAX/USDC": {
+        "min_vol": 0.0,
+        "min_adx": 10.0,
+        "pullback_pct": 0.020,
+        "require_rsi_extreme": False,
+    },
+}
 
 daily_losses = 0
 daily_realized_pnl_usdc = 0.0
@@ -207,6 +235,17 @@ def is_spot_symbol(symbol):
     return ":" not in symbol
 
 
+def get_pair_settings(symbol, spot_mode):
+    cfg = PAIR_CONFIG.get(symbol, {})
+    default_vol = SPOT_MIN_VOL_MULT if spot_mode else DEFAULT_MIN_VOL_MULT
+    return {
+        "min_vol": float(cfg.get("min_vol", default_vol)),
+        "min_adx": float(cfg.get("min_adx", DEFAULT_MIN_ADX)),
+        "pullback_pct": float(cfg.get("pullback_pct", DEFAULT_PULLBACK_THRESHOLD)),
+        "require_rsi_extreme": bool(cfg.get("require_rsi_extreme", REQUIRE_RSI_EXTREME)),
+    }
+
+
 def resolve_nvda_symbol():
     """Trouve le symbole CCXT exact de NVDA sur Hyperliquid si disponible."""
     try:
@@ -224,6 +263,14 @@ def resolve_nvda_symbol():
                 cryptos[idx] = chosen
             elif chosen not in cryptos:
                 cryptos.append(chosen)
+
+            if chosen not in PAIR_CONFIG:
+                PAIR_CONFIG[chosen] = {
+                    "min_vol": 0.0,
+                    "min_adx": 10.0,
+                    "pullback_pct": 0.020,
+                    "require_rsi_extreme": False,
+                }
 
             last_trade_ts.setdefault(chosen, 0.0)
             last_pair_lines.setdefault(chosen, "En attente du premier scan...")
@@ -336,7 +383,7 @@ def wilders_rsi(close: pd.Series, period: int) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+def compute_indicators(df: pd.DataFrame, pullback_threshold: float) -> pd.DataFrame:
     df = df.copy()
     df["EMA_9"] = df["close"].ewm(span=EMA_FAST, adjust=False).mean()
     df["EMA_21"] = df["close"].ewm(span=EMA_MEDIUM, adjust=False).mean()
@@ -355,7 +402,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ) & (df["RSI_7"] < RSI_OVERBOUGHT)
 
     df["DIST_TO_EMA21"] = (df["close"] - df["EMA_21"]) / df["EMA_21"].replace(0, np.nan)
-    df["NEAR_EMA21"] = df["DIST_TO_EMA21"].abs() <= PULLBACK_THRESHOLD
+    df["NEAR_EMA21"] = df["DIST_TO_EMA21"].abs() <= pullback_threshold
 
     high_low = df["high"] - df["low"]
     high_close = (df["high"] - df["close"].shift()).abs()
@@ -531,7 +578,11 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
 
         spot_mode = is_spot_symbol(symbol)
         eff_leverage = 1 if spot_mode else max(LEVERAGE, 1)
-        min_vol_req = SPOT_MIN_VOL_MULT if spot_mode else MIN_VOL_MULT
+        pair_cfg = get_pair_settings(symbol, spot_mode)
+        min_vol_req = pair_cfg["min_vol"]
+        min_adx_req = pair_cfg["min_adx"]
+        pullback_req = pair_cfg["pullback_pct"]
+        req_rsi_ext = pair_cfg["require_rsi_extreme"]
 
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=250)
         if not ohlcv or len(ohlcv) < 200:
@@ -541,7 +592,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             return line, free_usdc, total_open_positions, analysis
 
         df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
-        df = compute_indicators(df)
+        df = compute_indicators(df, pullback_req)
 
         ohlcv_htf = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME_HTF, limit=HTF_EMA_PERIOD + 20)
         if not ohlcv_htf or len(ohlcv_htf) < 3:
@@ -695,12 +746,12 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 analysis["detail"] = line
                 return line, free_usdc, total_open_positions, analysis
 
-        # --- ÉVALUATION DU SETUP TECHNIQUE EN PREMIER (pour visibilité) ---
+        # --- ÉVALUATION DU SETUP TECHNIQUE (SPÉCIFIQUE À LA PAIRE) ---
         ema_align_long = ((ema9 > ema21) and (ema21 > ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 > ema21)
         ema_align_short = ((ema9 < ema21) and (ema21 < ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 < ema21)
 
-        rsi_long_ok = bool(closed["RSI_WAS_OVERSOLD"]) if REQUIRE_RSI_EXTREME else (rsi7 < 52.0)
-        rsi_short_ok = bool(closed["RSI_WAS_OVERBOUGHT"]) if REQUIRE_RSI_EXTREME else (rsi7 > 48.0)
+        rsi_long_ok = bool(closed["RSI_WAS_OVERSOLD"]) if req_rsi_ext else (rsi7 < 65.0)
+        rsi_short_ok = bool(closed["RSI_WAS_OVERBOUGHT"]) if req_rsi_ext else (rsi7 > 35.0)
 
         long_setup = (
             htf_trend_up
@@ -758,8 +809,8 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        if adx < MIN_ADX:
-            line = f"😴 Marché en range (ADX: {adx:.1f} < {MIN_ADX}) sur {symbol} | Setup: {setup_label}"
+        if adx < min_adx_req:
+            line = f"😴 Marché en range (ADX: {adx:.1f} < {min_adx_req}) sur {symbol} | Setup: {setup_label}"
             analysis["status"] = "Marché en range"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
@@ -770,7 +821,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
-        if vol_sma <= 0 or vol_ratio < min_vol_req:
+        if min_vol_req > 0 and (vol_sma <= 0 or vol_ratio < min_vol_req):
             line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {min_vol_req}x) sur {symbol} | Setup: {setup_label}"
             analysis["status"] = "Volume faible"
             analysis["detail"] = line
@@ -870,7 +921,7 @@ def bot_loop():
     global daily_losses, daily_realized_pnl_usdc, daily_start_equity, current_day, last_scan_utc, last_free_usdc
 
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
-    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (1 position max / paire)", is_trade=False)
+    log_event(f"Démarrage du bot ({mode_label}) sur {TIMEFRAME}/{TIMEFRAME_HTF} (profils multi-paires)", is_trade=False)
 
     resolve_nvda_symbol()
 
