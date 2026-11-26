@@ -49,24 +49,24 @@ EMA_SLOW = 50
 HTF_EMA_PERIOD = 50
 
 RSI_PERIOD = 7
-RSI_OVERSOLD = 30.0
-RSI_OVERBOUGHT = 70.0
+RSI_OVERSOLD = float(os.environ.get("RSI_OVERSOLD", "38.0"))
+RSI_OVERBOUGHT = float(os.environ.get("RSI_OVERBOUGHT", "62.0"))
 RSI_PULLBACK_LOOKBACK = 6
-PULLBACK_THRESHOLD = 0.012
+PULLBACK_THRESHOLD = 0.015
 REQUIRE_EMA_ALIGNMENT = os.environ.get("REQUIRE_EMA_ALIGNMENT", "true").lower() == "true"
 REQUIRE_RSI_EXTREME = os.environ.get("REQUIRE_RSI_EXTREME", "true").lower() == "true"
 
-# Paramètres ATR, Stops & Filtres marché
+# Paramètres ATR, Stops & Filtres marché (assouplis pour éviter les blocages)
 ATR_SL_MULT = 1.5
 ATR_TP_MULT = 2.0
 TRAILING_ATR_MULT = 0.75
 MIN_SL_PCT = 0.004
-MIN_ATR_PCT = 0.0010
+MIN_ATR_PCT = float(os.environ.get("MIN_ATR_PCT", "0.0008"))
 
 VOL_SMA_PERIOD = 20
-MIN_VOL_MULT = 0.85
+MIN_VOL_MULT = float(os.environ.get("MIN_VOL_MULT", "0.35"))
 SPOT_MIN_VOL_MULT = float(os.environ.get("SPOT_MIN_VOL_MULT", "0.01"))
-MIN_ADX = 14.0
+MIN_ADX = float(os.environ.get("MIN_ADX", "11.5"))
 
 MAX_DAILY_LOSSES = 3
 MAX_DAILY_LOSS_PCT = 2.0
@@ -695,30 +695,12 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
                 analysis["detail"] = line
                 return line, free_usdc, total_open_positions, analysis
 
-        # --- RECHERCHE DE NOUVELLE ENTRÉE (1 POSITION PAR PAIRE) ---
-        if MAX_POSITIONS_PER_SYMBOL <= 0:
-            line = f"🛑 Positions désactivées sur {symbol}"
-            analysis["status"] = "Désactivé"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, analysis
-
-        if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
-            line = f"🛑 Plafond global de {MAX_TOTAL_POSITIONS} positions atteint sur {symbol}."
-            analysis["status"] = "Plafond global"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, analysis
-
-        if adx < MIN_ADX:
-            line = f"😴 Marché en range (ADX: {adx:.1f} < {MIN_ADX}) sur {symbol}"
-            analysis["status"] = "Marché en range"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, analysis
-
+        # --- ÉVALUATION DU SETUP TECHNIQUE EN PREMIER (pour visibilité) ---
         ema_align_long = ((ema9 > ema21) and (ema21 > ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 > ema21)
         ema_align_short = ((ema9 < ema21) and (ema21 < ema50)) if REQUIRE_EMA_ALIGNMENT else (ema9 < ema21)
 
-        rsi_long_ok = bool(closed["RSI_WAS_OVERSOLD"]) if REQUIRE_RSI_EXTREME else (rsi7 < 50.0)
-        rsi_short_ok = bool(closed["RSI_WAS_OVERBOUGHT"]) if REQUIRE_RSI_EXTREME else (rsi7 > 50.0)
+        rsi_long_ok = bool(closed["RSI_WAS_OVERSOLD"]) if REQUIRE_RSI_EXTREME else (rsi7 < 52.0)
+        rsi_short_ok = bool(closed["RSI_WAS_OVERBOUGHT"]) if REQUIRE_RSI_EXTREME else (rsi7 > 48.0)
 
         long_setup = (
             htf_trend_up
@@ -738,11 +720,29 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
         )
 
         if long_setup:
-            analysis["setup"] = "Pullback LONG (15m + 1h)"
+            setup_label = "Pullback LONG (15m + 1h)"
         elif short_setup:
-            analysis["setup"] = "Pullback SHORT (15m + 1h)"
+            setup_label = "Pullback SHORT (15m + 1h)"
         else:
-            analysis["setup"] = "Pas de setup valide"
+            htf_dir = "1h HAUSSE" if htf_trend_up else "1h BAISSE"
+            ema_dir = "EMA OK" if (ema_align_long or ema_align_short) else "EMA non alignées"
+            near_str = "Proche EMA21" if bool(closed["NEAR_EMA21"]) else "Loin EMA21"
+            setup_label = f"Aucun ({htf_dir} | {ema_dir} | {near_str})"
+
+        analysis["setup"] = setup_label
+
+        # --- FILTRES DE SÉCURITÉ & MARCHÉ ---
+        if MAX_POSITIONS_PER_SYMBOL <= 0:
+            line = f"🛑 Positions désactivées sur {symbol}"
+            analysis["status"] = "Désactivé"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, analysis
+
+        if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
+            line = f"🛑 Plafond global de {MAX_TOTAL_POSITIONS} positions atteint sur {symbol}."
+            analysis["status"] = "Plafond global"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, analysis
 
         if daily_stop_active:
             line = f"⛔ Stop-loss journalier actif : pas de nouvelle entrée sur {symbol}"
@@ -753,19 +753,25 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
         elapsed_since_trade = time.time() - last_trade_ts.get(symbol, 0.0)
         if elapsed_since_trade < COOLDOWN_SECONDS:
             rem = int(COOLDOWN_SECONDS - elapsed_since_trade)
-            line = f"⏳ Cooldown ({rem}s restantes) sur {symbol}"
+            line = f"⏳ Cooldown ({rem}s restantes) sur {symbol} | Setup: {setup_label}"
             analysis["status"] = f"Cooldown ({rem}s)"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
+        if adx < MIN_ADX:
+            line = f"😴 Marché en range (ADX: {adx:.1f} < {MIN_ADX}) sur {symbol} | Setup: {setup_label}"
+            analysis["status"] = "Marché en range"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, analysis
+
         if atr_ratio < MIN_ATR_PCT:
-            line = f"😴 Volatilité trop faible ({atr_ratio*100:.2f}%) sur {symbol}"
+            line = f"😴 Volatilité trop faible ({atr_ratio*100:.2f}% < {MIN_ATR_PCT*100:.2f}%) sur {symbol} | Setup: {setup_label}"
             analysis["status"] = "Volatilité faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
 
         if vol_sma <= 0 or vol_ratio < min_vol_req:
-            line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {min_vol_req}x) sur {symbol}"
+            line = f"🔇 Volume insuffisant ({vol_ratio:.2f}x < {min_vol_req}x) sur {symbol} | Setup: {setup_label}"
             analysis["status"] = "Volume faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, analysis
@@ -847,7 +853,7 @@ def check_signal(symbol, free_usdc, daily_stop_active=False, total_open_position
             analysis["detail"] = msg
             return msg, free_usdc, total_open_positions, analysis
 
-        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x"
+        line = f"⚪ Veille {symbol} | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label}"
         analysis["status"] = "Veille (aucun trade)"
         analysis["detail"] = line
         return line, free_usdc, total_open_positions, analysis
