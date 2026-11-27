@@ -50,14 +50,14 @@ MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
 MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "3.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = True
 
-# Périodes indicateurs & seuils communs
+# Périodes indicateurs & seuils moins restrictifs
 EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
 RSI_PERIOD = 7
-RSI_OVERSOLD = float(os.environ.get("RSI_OVERSOLD", "30.0"))
-RSI_OVERBOUGHT = float(os.environ.get("RSI_OVERBOUGHT", "70.0"))
-RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "5"))
+RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "48.0"))
+RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "52.0"))
+RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "4"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
@@ -92,8 +92,8 @@ class ScalpingPairConfig:
     slippage_pct: float = 0.0002
     min_hold_bars: int = 0
     min_atr_abs: float = 0.0
-    rsi_oversold: float | None = None
-    rsi_overbought: float | None = None
+    rsi_long_max: float | None = None
+    rsi_short_min: float | None = None
     rsi_lookback: int | None = None
     require_ema_slope: bool = False
     early_exit_on_trend_break: bool = True
@@ -114,10 +114,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.1,
         trailing_dist_mult=0.8,
         fee_buffer_pct=0.0020,
-        min_adx=20.0,
-        max_pullback_pct=0.0040,
-        vol_mult=0.75,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0080,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -136,10 +136,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.1,
         trailing_dist_mult=0.85,
         fee_buffer_pct=0.0020,
-        min_adx=20.0,
-        max_pullback_pct=0.0045,
-        vol_mult=0.75,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0090,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -158,10 +158,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.2,
         trailing_dist_mult=0.9,
         fee_buffer_pct=0.0022,
-        min_adx=22.0,
-        max_pullback_pct=0.0060,
-        vol_mult=0.85,
-        cooldown_bars=5,
+        min_adx=16.0,
+        max_pullback_pct=0.0120,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -180,13 +180,13 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.3,
         trailing_dist_mult=1.0,
         fee_buffer_pct=0.0025,
-        min_adx=25.0,
-        max_pullback_pct=0.0090,
-        vol_mult=1.00,
-        cooldown_bars=10,
+        min_adx=18.0,
+        max_pullback_pct=0.0150,
+        vol_mult=0.65,
+        cooldown_bars=4,
         max_hold_bars=48,
-        utc_start_hour=13,
-        utc_end_hour=21,
+        utc_start_hour=0,
+        utc_end_hour=24,
     ),
     GOLD_PLACEHOLDER: ScalpingPairConfig(
         symbol=GOLD_PLACEHOLDER,
@@ -202,21 +202,21 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=0.35,
         trailing_dist_mult=1.0,
         fee_buffer_pct=0.0005,
-        min_adx=20.0,
-        max_pullback_pct=0.0035,
-        vol_mult=0.90,
-        cooldown_bars=6,
+        min_adx=15.0,
+        max_pullback_pct=0.0080,
+        vol_mult=0.60,
+        cooldown_bars=3,
         max_hold_bars=48,
         utc_start_hour=0,
         utc_end_hour=24,
         taker_fee=0.00035,
         slippage_pct=0.0002,
-        min_hold_bars=3,
-        min_atr_abs=0.10,
-        rsi_oversold=30.0,
-        rsi_overbought=70.0,
-        rsi_lookback=5,
-        require_ema_slope=True,
+        min_hold_bars=2,
+        min_atr_abs=0.0,
+        rsi_long_max=48.0,
+        rsi_short_min=52.0,
+        rsi_lookback=4,
+        require_ema_slope=False,
         early_exit_on_trend_break=True,
     ),
     "HYPE/USDC:USDC": ScalpingPairConfig(
@@ -233,10 +233,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.15,
         trailing_dist_mult=0.9,
         fee_buffer_pct=0.0022,
-        min_adx=20.0,
-        max_pullback_pct=0.0050,
-        vol_mult=0.80,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0100,
+        vol_mult=0.60,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -255,10 +255,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.15,
         trailing_dist_mult=0.9,
         fee_buffer_pct=0.0022,
-        min_adx=20.0,
-        max_pullback_pct=0.0060,
-        vol_mult=0.80,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0120,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -277,10 +277,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.1,
         trailing_dist_mult=0.85,
         fee_buffer_pct=0.0020,
-        min_adx=18.0,
-        max_pullback_pct=0.0045,
-        vol_mult=0.75,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0090,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -299,10 +299,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.15,
         trailing_dist_mult=0.9,
         fee_buffer_pct=0.0022,
-        min_adx=20.0,
-        max_pullback_pct=0.0060,
-        vol_mult=0.80,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0120,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -321,10 +321,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.05,
         trailing_dist_mult=0.8,
         fee_buffer_pct=0.0020,
-        min_adx=18.0,
-        max_pullback_pct=0.0040,
-        vol_mult=0.75,
-        cooldown_bars=5,
+        min_adx=15.0,
+        max_pullback_pct=0.0090,
+        vol_mult=0.55,
+        cooldown_bars=3,
         max_hold_bars=36,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -343,10 +343,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_activate_mult=1.2,
         trailing_dist_mult=0.95,
         fee_buffer_pct=0.0025,
-        min_adx=22.0,
-        max_pullback_pct=0.0070,
-        vol_mult=0.85,
-        cooldown_bars=8,
+        min_adx=16.0,
+        max_pullback_pct=0.0120,
+        vol_mult=0.60,
+        cooldown_bars=4,
         max_hold_bars=45,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -782,15 +782,22 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
 
     df["PULLBACK_PCT"] = (df["close"] - df["EMA_21"]).abs() / df["EMA_21"].replace(0, np.nan)
 
-    rsi_os = cfg.rsi_oversold if cfg.rsi_oversold is not None else RSI_OVERSOLD
-    rsi_ob = cfg.rsi_overbought if cfg.rsi_overbought is not None else RSI_OVERBOUGHT
-    rsi_lb = cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK
+    rsi_long_cap = cfg.rsi_long_max if cfg.rsi_long_max is not None else RSI_LONG_MAX
+    rsi_short_floor = cfg.rsi_short_min if cfg.rsi_short_min is not None else RSI_SHORT_MIN
+    rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
-    was_oversold = df["RSI_7"].rolling(rsi_lb).min() <= rsi_os
-    rebound_long = was_oversold & (df["RSI_7"] > rsi_os) & (df["RSI_7"].shift(1) <= rsi_os)
+    # Rebond assoupli : RSI7 récemment en zone de repli/rebond et tournant dans le sens de la tendance
+    rebound_long = (
+        (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
+        & (df["RSI_7"] <= rsi_long_cap + 8.0)
+        & (df["RSI_7"] > df["RSI_7"].shift(1))
+    )
 
-    was_overbought = df["RSI_7"].rolling(rsi_lb).max() >= rsi_ob
-    rebound_short = was_overbought & (df["RSI_7"] < rsi_ob) & (df["RSI_7"].shift(1) >= rsi_ob)
+    rebound_short = (
+        (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
+        & (df["RSI_7"] >= rsi_short_floor - 8.0)
+        & (df["RSI_7"] < df["RSI_7"].shift(1))
+    )
 
     df["HTF_BULL_SAFE"] = align_htf_to_base(df, df_htf, cfg.htf_ema_period)
     df["HTF_BEAR_SAFE"] = 1.0 - df["HTF_BULL_SAFE"]
@@ -811,7 +818,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
         (df["HTF_BULL_SAFE"] == 1.0)
         & ema_bull
         & near_ema21
-        & (df["close"] >= df["EMA_21"])
         & rebound_long
         & adx_ok
         & vol_ok
@@ -822,7 +828,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
         (df["HTF_BEAR_SAFE"] == 1.0)
         & ema_bear
         & near_ema21
-        & (df["close"] <= df["EMA_21"])
         & rebound_short
         & adx_ok
         & vol_ok
