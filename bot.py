@@ -40,6 +40,7 @@ PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.8"))
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.01"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "20.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "0"))  # 0 = illimité (1 par paire)
 
@@ -99,16 +100,62 @@ class ScalpingPairConfig:
     early_exit_on_trend_break: bool = True
 
 
-PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
-    "BTC/USDC:USDC": ScalpingPairConfig(
-        symbol="BTC/USDC:USDC",
-        base_tf="5m",
-        htf_tf="15m",
+def _make_pair_cfg(
+    symbol: str,
+    htf_tf: str,
+    atr_sl_mult: float,
+    atr_tp_mult: float,
+    trailing_activate_mult: float,
+    trailing_dist_mult: float,
+    fee_buffer_pct: float,
+    min_adx: float,
+    max_pullback_pct: float,
+    vol_mult: float,
+    cooldown_bars: int,
+    max_hold_bars: int,
+    base_tf: str = "5m",
+    min_hold_bars: int = 0,
+    min_atr_abs: float = 0.0,
+    rsi_long_max: float | None = None,
+    rsi_short_min: float | None = None,
+    rsi_lookback: int | None = None,
+    require_ema_slope: bool = False,
+) -> ScalpingPairConfig:
+    return ScalpingPairConfig(
+        symbol=symbol,
+        base_tf=base_tf,
+        htf_tf=htf_tf,
         htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
+        leverage=LEVERAGE,
+        target_notional=UNIFORM_NOTIONAL,
+        min_notional=UNIFORM_NOTIONAL,
+        risk_per_trade_pct=3.0,
+        atr_sl_mult=atr_sl_mult,
+        atr_tp_mult=atr_tp_mult,
+        trailing_activate_mult=trailing_activate_mult,
+        trailing_dist_mult=trailing_dist_mult,
+        fee_buffer_pct=fee_buffer_pct,
+        min_adx=min_adx,
+        max_pullback_pct=max_pullback_pct,
+        vol_mult=vol_mult,
+        cooldown_bars=cooldown_bars,
+        max_hold_bars=max_hold_bars,
+        utc_start_hour=0,
+        utc_end_hour=24,
+        min_hold_bars=min_hold_bars,
+        min_atr_abs=min_atr_abs,
+        rsi_long_max=rsi_long_max,
+        rsi_short_min=rsi_short_min,
+        rsi_lookback=rsi_lookback,
+        require_ema_slope=require_ema_slope,
+        early_exit_on_trend_break=True,
+    )
+
+
+PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
+    "BTC/USDC:USDC": _make_pair_cfg(
+        symbol="BTC/USDC:USDC",
+        htf_tf="15m",
         atr_sl_mult=1.5,
         atr_tp_mult=2.0,
         trailing_activate_mult=1.1,
@@ -119,18 +166,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "ETH/USDC:USDC": ScalpingPairConfig(
+    "ETH/USDC:USDC": _make_pair_cfg(
         symbol="ETH/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.6,
         atr_tp_mult=2.1,
         trailing_activate_mult=1.1,
@@ -141,18 +180,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "SOL/USDC:USDC": ScalpingPairConfig(
+    "SOL/USDC:USDC": _make_pair_cfg(
         symbol="SOL/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=12.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.8,
         atr_tp_mult=2.2,
         trailing_activate_mult=1.2,
@@ -163,18 +194,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    NVDA_PLACEHOLDER: ScalpingPairConfig(
+    NVDA_PLACEHOLDER: _make_pair_cfg(
         symbol=NVDA_PLACEHOLDER,
-        base_tf="5m",
         htf_tf="1h",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=10.5,
-        min_notional=10.5,
-        risk_per_trade_pct=0.8,
         atr_sl_mult=2.2,
         atr_tp_mult=2.5,
         trailing_activate_mult=1.3,
@@ -185,18 +208,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.65,
         cooldown_bars=4,
         max_hold_bars=48,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    GOLD_PLACEHOLDER: ScalpingPairConfig(
+    GOLD_PLACEHOLDER: _make_pair_cfg(
         symbol=GOLD_PLACEHOLDER,
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.6,
         atr_tp_mult=2.2,
         trailing_activate_mult=0.35,
@@ -207,27 +222,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.60,
         cooldown_bars=3,
         max_hold_bars=48,
-        utc_start_hour=0,
-        utc_end_hour=24,
-        taker_fee=0.00035,
-        slippage_pct=0.0002,
         min_hold_bars=2,
         min_atr_abs=0.0,
         rsi_long_max=48.0,
         rsi_short_min=52.0,
         rsi_lookback=4,
         require_ema_slope=False,
-        early_exit_on_trend_break=True,
     ),
-    "HYPE/USDC:USDC": ScalpingPairConfig(
+    "HYPE/USDC:USDC": _make_pair_cfg(
         symbol="HYPE/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.7,
         atr_tp_mult=2.1,
         trailing_activate_mult=1.15,
@@ -238,18 +242,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.60,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "SUI/USDC:USDC": ScalpingPairConfig(
+    "SUI/USDC:USDC": _make_pair_cfg(
         symbol="SUI/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=12.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.7,
         atr_tp_mult=2.1,
         trailing_activate_mult=1.15,
@@ -260,18 +256,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "LINK/USDC:USDC": ScalpingPairConfig(
+    "LINK/USDC:USDC": _make_pair_cfg(
         symbol="LINK/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.5,
         atr_tp_mult=2.0,
         trailing_activate_mult=1.1,
@@ -282,18 +270,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "AVAX/USDC:USDC": ScalpingPairConfig(
+    "AVAX/USDC:USDC": _make_pair_cfg(
         symbol="AVAX/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=12.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.7,
         atr_tp_mult=2.1,
         trailing_activate_mult=1.15,
@@ -304,18 +284,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "XRP/USDC:USDC": ScalpingPairConfig(
+    "XRP/USDC:USDC": _make_pair_cfg(
         symbol="XRP/USDC:USDC",
-        base_tf="5m",
         htf_tf="15m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=15.0,
-        min_notional=10.5,
-        risk_per_trade_pct=1.0,
         atr_sl_mult=1.4,
         atr_tp_mult=1.9,
         trailing_activate_mult=1.05,
@@ -326,18 +298,11 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.55,
         cooldown_bars=3,
         max_hold_bars=36,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
-    "DOGE/USDC:USDC": ScalpingPairConfig(
+    "DOGE/USDC:USDC": _make_pair_cfg(
         symbol="DOGE/USDC:USDC",
         base_tf="1m",
         htf_tf="5m",
-        htf_ema_period=50,
-        leverage=2,
-        target_notional=10.5,
-        min_notional=10.5,
-        risk_per_trade_pct=0.8,
         atr_sl_mult=2.0,
         atr_tp_mult=2.3,
         trailing_activate_mult=1.2,
@@ -348,8 +313,6 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.60,
         cooldown_bars=4,
         max_hold_bars=45,
-        utc_start_hour=0,
-        utc_end_hour=24,
     ),
 }
 
@@ -786,7 +749,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     rsi_short_floor = cfg.rsi_short_min if cfg.rsi_short_min is not None else RSI_SHORT_MIN
     rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
-    # Rebond assoupli : RSI7 récemment en zone de repli/rebond et tournant dans le sens de la tendance
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
         & (df["RSI_7"] <= rsi_long_cap + 8.0)
