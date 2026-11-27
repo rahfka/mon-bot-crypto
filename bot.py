@@ -497,6 +497,14 @@ def tf_to_seconds(tf: str) -> int:
     return 300
 
 
+def elapsed_bars_between(start_ts: int, end_ts: int, tf_sec: int) -> int:
+    """Calcule le nombre de bougies écoulées en gérant les timestamps en ms ou en s."""
+    diff = max(0, int(end_ts) - int(start_ts))
+    if int(end_ts) > 10**11 or int(start_ts) > 10**11:
+        diff //= 1000
+    return int(diff // max(int(tf_sec), 60))
+
+
 def is_within_utc_window(utc_hour: int, start_h: int, end_h: int) -> bool:
     if start_h <= 0 and end_h >= 24:
         return True
@@ -1199,7 +1207,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 entry_bar_ts = meta.get("entry_bar_ts", closed_bar_ts)
 
             tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
-            bars_elapsed = max(0, int((closed_bar_ts - entry_bar_ts) // tf_sec))
+            bars_elapsed = elapsed_bars_between(entry_bar_ts, closed_bar_ts, tf_sec)
 
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | PnL {pnl_pct*100:+.2f}%"
@@ -1354,7 +1362,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             last_ts = last_trade_bar_ts.get(symbol)
         if last_ts is not None:
             tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
-            bars_since = int((closed_bar_ts - last_ts) // tf_sec)
+            bars_since = elapsed_bars_between(last_ts, closed_bar_ts, tf_sec)
             if bars_since < cfg.cooldown_bars:
                 rem_bars = cfg.cooldown_bars - bars_since
                 line = f"⏳ Cooldown ({rem_bars} bougies {cfg.base_tf}) sur {symbol} | {setup_label}"
