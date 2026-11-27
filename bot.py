@@ -1,3 +1,4 @@
+import html
 import os
 import threading
 import time
@@ -35,21 +36,27 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
-PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.8"))
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "35"))
+PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.6"))
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.01"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "20.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "3"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "60.0"))
 
-# Limites journalières globales
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "24"))
+# Ajustements fréquence & sécurisation gains/capital
+VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.80"))
+COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
+TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
+TRAILING_DIST_MULT_OVERRIDE = os.environ.get("TRAILING_DIST_MULT", "").strip()
+
+# Limites journalières globales (sécurisation capital)
+MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "30"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "4"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "3.0"))
+MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "2.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = True
 
 # Périodes indicateurs & seuils communs
@@ -57,8 +64,8 @@ EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
 RSI_PERIOD = 7
-RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "48.0"))
-RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "52.0"))
+RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "50.0"))
+RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "50.0"))
 RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "4"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
@@ -127,6 +134,11 @@ def _make_pair_cfg(
     require_ema_slope: bool = False,
     early_exit_on_trend_break: bool = True,
 ) -> ScalpingPairConfig:
+    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(0.65, trailing_activate_mult * 0.85)
+    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(0.55, trailing_dist_mult * 0.85)
+    tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
+    tuned_cooldown = max(2, cooldown_bars - COOLDOWN_REDUCTION)
+
     return ScalpingPairConfig(
         symbol=symbol,
         asset_class=asset_class,
@@ -136,16 +148,16 @@ def _make_pair_cfg(
         leverage=LEVERAGE,
         target_notional=UNIFORM_NOTIONAL,
         min_notional=UNIFORM_NOTIONAL,
-        risk_per_trade_pct=3.0,
+        risk_per_trade_pct=2.0,
         atr_sl_mult=atr_sl_mult,
         atr_tp_mult=atr_tp_mult,
-        trailing_activate_mult=trailing_activate_mult,
-        trailing_dist_mult=trailing_dist_mult,
-        fee_buffer_pct=fee_buffer_pct,
-        min_adx=min_adx,
-        max_pullback_pct=max_pullback_pct,
-        vol_mult=vol_mult,
-        cooldown_bars=cooldown_bars,
+        trailing_activate_mult=act_mult,
+        trailing_dist_mult=dist_mult,
+        fee_buffer_pct=max(0.0015, fee_buffer_pct),
+        min_adx=max(13.0, min_adx - 1.5),
+        max_pullback_pct=max_pullback_pct * 1.15,
+        vol_mult=tuned_vol_mult,
+        cooldown_bars=tuned_cooldown,
         max_hold_bars=max_hold_bars,
         utc_start_hour=utc_start_hour,
         utc_end_hour=utc_end_hour,
@@ -164,8 +176,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         symbol="BTC/USDC:USDC",
         asset_class="major",
         htf_tf="15m",
-        atr_sl_mult=1.6,
-        atr_tp_mult=2.2,
+        atr_sl_mult=1.5,
+        atr_tp_mult=2.0,
         trailing_activate_mult=1.25,
         trailing_dist_mult=0.90,
         fee_buffer_pct=0.0022,
@@ -173,16 +185,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0075,
         vol_mult=0.58,
         cooldown_bars=4,
-        max_hold_bars=36,
+        max_hold_bars=30,
         min_hold_bars=2,
-        require_ema_slope=True,
+        require_ema_slope=False,
     ),
     "ETH/USDC:USDC": _make_pair_cfg(
         symbol="ETH/USDC:USDC",
         asset_class="major",
         htf_tf="15m",
-        atr_sl_mult=1.7,
-        atr_tp_mult=2.3,
+        atr_sl_mult=1.6,
+        atr_tp_mult=2.1,
         trailing_activate_mult=1.30,
         trailing_dist_mult=0.95,
         fee_buffer_pct=0.0022,
@@ -190,16 +202,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0085,
         vol_mult=0.58,
         cooldown_bars=4,
-        max_hold_bars=36,
+        max_hold_bars=30,
         min_hold_bars=2,
-        require_ema_slope=True,
+        require_ema_slope=False,
     ),
     "SOL/USDC:USDC": _make_pair_cfg(
         symbol="SOL/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.9,
-        atr_tp_mult=2.4,
+        atr_sl_mult=1.8,
+        atr_tp_mult=2.2,
         trailing_activate_mult=1.35,
         trailing_dist_mult=1.05,
         fee_buffer_pct=0.0025,
@@ -207,16 +219,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0125,
         vol_mult=0.60,
         cooldown_bars=5,
-        max_hold_bars=36,
-        min_hold_bars=3,
-        early_exit_on_trend_break=False,
+        max_hold_bars=32,
+        min_hold_bars=2,
+        early_exit_on_trend_break=True,
     ),
     "HYPE/USDC:USDC": _make_pair_cfg(
         symbol="HYPE/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.8,
-        atr_tp_mult=2.3,
+        atr_sl_mult=1.7,
+        atr_tp_mult=2.1,
         trailing_activate_mult=1.30,
         trailing_dist_mult=1.00,
         fee_buffer_pct=0.0025,
@@ -224,16 +236,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0110,
         vol_mult=0.62,
         cooldown_bars=4,
-        max_hold_bars=36,
+        max_hold_bars=32,
         min_hold_bars=2,
-        early_exit_on_trend_break=False,
+        early_exit_on_trend_break=True,
     ),
     "SUI/USDC:USDC": _make_pair_cfg(
         symbol="SUI/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.9,
-        atr_tp_mult=2.4,
+        atr_sl_mult=1.8,
+        atr_tp_mult=2.2,
         trailing_activate_mult=1.35,
         trailing_dist_mult=1.05,
         fee_buffer_pct=0.0025,
@@ -241,16 +253,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0130,
         vol_mult=0.60,
         cooldown_bars=5,
-        max_hold_bars=36,
-        min_hold_bars=3,
-        early_exit_on_trend_break=False,
+        max_hold_bars=32,
+        min_hold_bars=2,
+        early_exit_on_trend_break=True,
     ),
     "LINK/USDC:USDC": _make_pair_cfg(
         symbol="LINK/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.7,
-        atr_tp_mult=2.2,
+        atr_sl_mult=1.6,
+        atr_tp_mult=2.0,
         trailing_activate_mult=1.25,
         trailing_dist_mult=0.95,
         fee_buffer_pct=0.0022,
@@ -258,7 +270,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0100,
         vol_mult=0.58,
         cooldown_bars=4,
-        max_hold_bars=36,
+        max_hold_bars=30,
         min_hold_bars=2,
         early_exit_on_trend_break=True,
     ),
@@ -266,8 +278,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         symbol="AVAX/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.9,
-        atr_tp_mult=2.4,
+        atr_sl_mult=1.8,
+        atr_tp_mult=2.2,
         trailing_activate_mult=1.35,
         trailing_dist_mult=1.05,
         fee_buffer_pct=0.0025,
@@ -275,16 +287,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0125,
         vol_mult=0.60,
         cooldown_bars=5,
-        max_hold_bars=36,
-        min_hold_bars=3,
-        early_exit_on_trend_break=False,
+        max_hold_bars=32,
+        min_hold_bars=2,
+        early_exit_on_trend_break=True,
     ),
     "XRP/USDC:USDC": _make_pair_cfg(
         symbol="XRP/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.6,
-        atr_tp_mult=2.1,
+        atr_sl_mult=1.5,
+        atr_tp_mult=1.9,
         trailing_activate_mult=1.20,
         trailing_dist_mult=0.90,
         fee_buffer_pct=0.0022,
@@ -292,7 +304,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0095,
         vol_mult=0.58,
         cooldown_bars=4,
-        max_hold_bars=36,
+        max_hold_bars=30,
         min_hold_bars=2,
         early_exit_on_trend_break=True,
     ),
@@ -301,8 +313,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         asset_class="alt",
         base_tf="5m",
         htf_tf="15m",
-        atr_sl_mult=2.0,
-        atr_tp_mult=2.5,
+        atr_sl_mult=1.8,
+        atr_tp_mult=2.2,
         trailing_activate_mult=1.35,
         trailing_dist_mult=1.10,
         fee_buffer_pct=0.0028,
@@ -310,16 +322,16 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0130,
         vol_mult=0.62,
         cooldown_bars=5,
-        max_hold_bars=36,
-        min_hold_bars=3,
-        early_exit_on_trend_break=False,
+        max_hold_bars=32,
+        min_hold_bars=2,
+        early_exit_on_trend_break=True,
     ),
     NVDA_PLACEHOLDER: _make_pair_cfg(
         symbol=NVDA_PLACEHOLDER,
         asset_class="equity",
         htf_tf="1h",
-        atr_sl_mult=2.1,
-        atr_tp_mult=2.6,
+        atr_sl_mult=1.9,
+        atr_tp_mult=2.3,
         trailing_activate_mult=1.35,
         trailing_dist_mult=1.05,
         fee_buffer_pct=0.0025,
@@ -327,32 +339,32 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_pullback_pct=0.0150,
         vol_mult=0.65,
         cooldown_bars=4,
-        max_hold_bars=48,
+        max_hold_bars=40,
         utc_start_hour=13,
         utc_end_hour=22,
         min_hold_bars=2,
-        early_exit_on_trend_break=False,
+        early_exit_on_trend_break=True,
     ),
     GOLD_PLACEHOLDER: _make_pair_cfg(
         symbol=GOLD_PLACEHOLDER,
         asset_class="metal",
         htf_tf="15m",
-        atr_sl_mult=1.7,
-        atr_tp_mult=2.3,
+        atr_sl_mult=1.6,
+        atr_tp_mult=2.1,
         trailing_activate_mult=1.15,
         trailing_dist_mult=0.95,
-        fee_buffer_pct=0.0012,
+        fee_buffer_pct=0.0015,
         min_adx=15.0,
         max_pullback_pct=0.0075,
         vol_mult=0.60,
         cooldown_bars=4,
-        max_hold_bars=48,
+        max_hold_bars=40,
         min_hold_bars=2,
         min_atr_abs=0.0,
-        rsi_long_max=48.0,
-        rsi_short_min=52.0,
+        rsi_long_max=50.0,
+        rsi_short_min=50.0,
         rsi_lookback=4,
-        require_ema_slope=True,
+        require_ema_slope=False,
         early_exit_on_trend_break=True,
     ),
 }
@@ -783,13 +795,13 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
 
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
-        & (df["RSI_7"] <= rsi_long_cap + 8.0)
+        & (df["RSI_7"] <= rsi_long_cap + 10.0)
         & (df["RSI_7"] > df["RSI_7"].shift(1))
     )
 
     rebound_short = (
         (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
-        & (df["RSI_7"] >= rsi_short_floor - 8.0)
+        & (df["RSI_7"] >= rsi_short_floor - 10.0)
         & (df["RSI_7"] < df["RSI_7"].shift(1))
     )
 
@@ -884,7 +896,11 @@ def parse_raw_position(pos):
 def fetch_positions_snapshot():
     if DRY_RUN:
         with state_lock:
-            return {sym: {**p} for sym, p in dry_run_positions.items()}
+            snap = {sym: {**p} for sym, p in dry_run_positions.items()}
+            for sym in list(active_position_meta.keys()):
+                if sym not in snap:
+                    active_position_meta.pop(sym, None)
+            return snap
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         return {}
     with state_lock:
@@ -916,6 +932,10 @@ def fetch_positions_snapshot():
                 parsed = parse_raw_position(pos)
                 if sym and parsed:
                     snap[sym] = parsed
+        with state_lock:
+            for sym in list(active_position_meta.keys()):
+                if sym not in snap:
+                    active_position_meta.pop(sym, None)
         return snap
     except Exception as e:
         msg = f"Erreur récupération positions (snapshot): {e}"
@@ -1807,7 +1827,7 @@ DASHBOARD_HTML = """
     .pair-card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
     .pair-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; margin-bottom: 6px; }
     .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: #334155; color: #e2e8f0; }
-    .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
+    .metrics { display: flex; flex-wrap: gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
     .detail { font-size: 0.84rem; color: #94a3b8; }
     .row { padding: 7px 0; border-bottom: 1px solid #334155; font-size: 0.84rem; word-break: break-word; }
     .row:last-child { border-bottom: 0; }
@@ -1859,8 +1879,17 @@ DASHBOARD_HTML = """
     const token = params.get('token') || '';
     const qs = token ? `token=${encodeURIComponent(token)}` : '';
 
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     function fmt(v, suffix = '') {
-      return (v === null || v === undefined) ? '-' : `${v}${suffix}`;
+      return (v === null || v === undefined) ? '-' : `${escapeHtml(v)}${escapeHtml(suffix)}`;
     }
 
     function setSyncState(ok, text) {
@@ -1899,14 +1928,14 @@ DASHBOARD_HTML = """
 
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
-          ? trades.map(t => `<div class="row">${t}</div>`).join('')
+          ? trades.map(t => `<div class="row">${escapeHtml(t)}</div>`).join('')
           : '<div class="row muted">Aucun trade pris ou clôturé pour le moment.</div>';
 
         const analysisMap = d.pairs_analysis || {};
         const pairsHtml = Object.values(analysisMap).map(a => `
           <div class="pair-card">
             <div class="pair-head">
-              <span>${a.symbol} — ${fmt(a.price, '$')}</span>
+              <span>${escapeHtml(a.symbol)} — ${fmt(a.price, '$')}</span>
               <span class="badge">${fmt(a.status)}</span>
             </div>
             <div class="metrics">
@@ -1924,7 +1953,7 @@ DASHBOARD_HTML = """
 
         const events = d.recent_events || [];
         document.getElementById('eventsList').innerHTML = events.length
-          ? events.map(ev => `<div class="row">${ev}</div>`).join('')
+          ? events.map(ev => `<div class="row">${escapeHtml(ev)}</div>`).join('')
           : '<div class="row muted">Aucun événement enregistré.</div>';
       } catch (e) {
         setSyncState(false, `Erreur réseau /status : ${e.message || e}`);
