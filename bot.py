@@ -36,28 +36,28 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "35"))
-PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.6"))
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
+PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.01"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "20.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "30.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "3"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "60.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "95.0"))
 
 # Ajustements fréquence & sécurisation gains/capital
-VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.80"))
+VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.75"))
 COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
 TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
 TRAILING_DIST_MULT_OVERRIDE = os.environ.get("TRAILING_DIST_MULT", "").strip()
 
-# Limites journalières globales (sécurisation capital)
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "30"))
-MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "4"))
-MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "2.0"))
-CLOSE_POSITIONS_ON_DAILY_SL = True
+# Suivi des pertes conservé, sans blocage actif
+MAX_DAILY_TRADES = 0
+MAX_DAILY_LOSSES = 0
+MAX_CONSECUTIVE_LOSSES = 0
+MAX_DAILY_LOSS_PCT = 0.0
+CLOSE_POSITIONS_ON_DAILY_SL = False
 
 # Périodes indicateurs & seuils communs
 EMA_FAST = 9
@@ -136,8 +136,8 @@ def _make_pair_cfg(
 ) -> ScalpingPairConfig:
     act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(0.65, trailing_activate_mult * 0.85)
     dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(0.55, trailing_dist_mult * 0.85)
-    tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
-    tuned_cooldown = max(2, cooldown_bars - COOLDOWN_REDUCTION)
+    tuned_vol_mult = round(max(0.20, vol_mult * VOL_MULT_SCALE), 3)
+    tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
 
     return ScalpingPairConfig(
         symbol=symbol,
@@ -159,8 +159,8 @@ def _make_pair_cfg(
         vol_mult=tuned_vol_mult,
         cooldown_bars=tuned_cooldown,
         max_hold_bars=max_hold_bars,
-        utc_start_hour=utc_start_hour,
-        utc_end_hour=utc_end_hour,
+        utc_start_hour=0,
+        utc_end_hour=24,
         min_hold_bars=min_hold_bars,
         min_atr_abs=min_atr_abs,
         rsi_long_max=rsi_long_max,
@@ -340,8 +340,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.65,
         cooldown_bars=4,
         max_hold_bars=40,
-        utc_start_hour=13,
-        utc_end_hour=22,
+        utc_start_hour=0,
+        utc_end_hour=24,
         min_hold_bars=2,
         early_exit_on_trend_break=True,
     ),
@@ -556,11 +556,7 @@ def elapsed_bars_between(start_ts: int, end_ts: int, tf_sec: int) -> int:
 
 
 def is_within_utc_window(utc_hour: int, start_h: int, end_h: int) -> bool:
-    if start_h <= 0 and end_h >= 24:
-        return True
-    if start_h < end_h:
-        return start_h <= utc_hour < end_h
-    return utc_hour >= start_h or utc_hour < end_h
+    return True
 
 
 def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: str):
@@ -1128,7 +1124,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         msg = (
             f"{prefix}🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
             f"Taille: {contracts} | Prix estimé: {price}$ | PnL réel: {pnl_pct * 100:+.2f}% ({real_pnl_usdc:+.4f} USDC)\n"
-            f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes: {losses_now}/{MAX_DAILY_LOSSES}"
+            f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes enregistrées jour: {losses_now}"
         )
         print(msg, flush=True)
         log_event(
@@ -1147,24 +1143,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
 
 
 def is_daily_stop_hit():
-    with state_lock:
-        trades_now = daily_trades
-        losses_now = daily_losses
-        consec_now = consecutive_losses
-        pnl_day_now = daily_realized_pnl_usdc
-        start_eq = daily_start_equity
-
-    if trades_now >= MAX_DAILY_TRADES:
-        return True, f"Limite de {MAX_DAILY_TRADES} trades journaliers atteinte"
-    if losses_now >= MAX_DAILY_LOSSES:
-        return True, f"Limite de {MAX_DAILY_LOSSES} pertes atteinte"
-    if consec_now >= MAX_CONSECUTIVE_LOSSES:
-        return True, f"{MAX_CONSECUTIVE_LOSSES} pertes consécutives atteintes"
-    if start_eq and start_eq > 0:
-        loss_pct = (-pnl_day_now / start_eq) * 100
-        if loss_pct >= MAX_DAILY_LOSS_PCT:
-            return True, f"Stop-loss journalier atteint (-{loss_pct:.2f}% / -{MAX_DAILY_LOSS_PCT}%)"
-
     return False, ""
 
 
@@ -1174,12 +1152,7 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     if max_affordable_notional < cfg.min_notional:
         return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {cfg.min_notional:.2f} USDC)"
 
-    eq = equity_ref if (equity_ref and equity_ref > 0) else max(free_usdc, cfg.min_notional)
-    risk_budget_usdc = eq * (cfg.risk_per_trade_pct / 100.0)
-    safe_sl_dist = max(sl_dist_ratio, 0.002)
-    risk_based_notional = risk_budget_usdc / safe_sl_dist
-
-    desired_notional = min(cfg.target_notional, risk_based_notional)
+    desired_notional = min(cfg.target_notional, max_affordable_notional)
     desired_notional = max(desired_notional, cfg.min_notional)
     final_notional = min(desired_notional, max_affordable_notional)
 
@@ -1320,12 +1293,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | PnL {pnl_pct*100:+.2f}%"
 
-            if daily_stop_active and CLOSE_POSITIONS_ON_DAILY_SL:
-                line = close_position(symbol, pos, "Stop-Loss Journalier", live_price, pnl_pct, real_pnl_usdc, closed_bar_ts)
-                analysis["status"] = "Clôturée"
-                analysis["detail"] = line
-                return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
-
             if side == "long":
                 with state_lock:
                     peak = max(float(meta.get("peak_price", entry)), live_price)
@@ -1448,21 +1415,8 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
-            line = f"🛑 Plafond global de {MAX_TOTAL_POSITIONS} positions atteint sur {symbol}"
-            analysis["status"] = "Plafond global"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        if daily_stop_active:
-            line = f"⛔ Limite journalière active : pas de nouvelle entrée sur {symbol}"
-            analysis["status"] = "Bloqué (Limite jour)"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        utc_hour_now = pd.Timestamp.now("UTC").hour
-        if not is_within_utc_window(utc_hour_now, cfg.utc_start_hour, cfg.utc_end_hour):
-            line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour}h-{cfg.utc_end_hour}h) sur {symbol} | {setup_label}"
-            analysis["status"] = "Hors fenêtre UTC"
+            line = f"⏸️ Plafond {MAX_TOTAL_POSITIONS} trades simultanés atteint sur {symbol} (recherche active dès clôture)"
+            analysis["status"] = f"Max {MAX_TOTAL_POSITIONS} trades actifs"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -1561,7 +1515,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 used_margin_usdc += required_margin
                 if not spot_mode:
                     total_open_positions += 1
-                msg = f"🧪 [DRY_RUN] ENTRÉE LONG [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
+                msg = f"🧪 [DRY_RUN] ENTRÉE LONG [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
             else:
                 params = {"slippage": MARKET_SLIPPAGE}
                 if dex_key:
@@ -1600,7 +1554,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%){prot_txt}"
                 )
 
-            log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
+            log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
@@ -1632,7 +1586,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 free_usdc = max(0.0, free_usdc - required_margin)
                 used_margin_usdc += required_margin
                 total_open_positions += 1
-                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
+                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
             else:
                 params = {"slippage": MARKET_SLIPPAGE}
                 if dex_key:
@@ -1670,7 +1624,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%){prot_txt}"
                 )
 
-            log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
+            log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
             analysis["status"] = "Trade SHORT ouvert"
             analysis["detail"] = msg
@@ -1698,7 +1652,7 @@ def bot_loop():
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
-    log_event(f"Démarrage du bot ({mode_label}) - Scalping multi-TF sécurisé", is_trade=False)
+    log_event(f"Démarrage du bot ({mode_label}) - Scalping 24/24 sans blocage (max {MAX_TOTAL_POSITIONS} trades / {UNIFORM_NOTIONAL}$)", is_trade=False)
 
     resolve_nvda_symbol()
     resolve_gold_symbol()
@@ -1755,9 +1709,9 @@ def bot_loop():
 
         print(
             f"\n--- Scan Scalping [{mode_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
-            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/{MAX_TOTAL_POSITIONS or '∞'} | "
-            f"Trades jour: {trades_now}/{MAX_DAILY_TRADES} | PnL jour: {pnl_day_now:+.2f} USDC | "
-            f"Pertes: {losses_now}/{MAX_DAILY_LOSSES} | Stop jour: {'OUI (' + stop_reason + ')' if stop_hit else 'NON'} ---",
+            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/{MAX_TOTAL_POSITIONS} | "
+            f"Mise: {UNIFORM_NOTIONAL:.0f} | Trades jour: {trades_now} | PnL jour: {pnl_day_now:+.2f} USDC | "
+            f"Pertes jour: {losses_now} (sans blocage) ---",
             flush=True,
         )
 
@@ -1827,7 +1781,7 @@ DASHBOARD_HTML = """
     .pair-card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
     .pair-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; margin-bottom: 6px; }
     .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: #334155; color: #e2e8f0; }
-    .metrics { display: flex; flex-wrap: gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
+    .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
     .detail { font-size: 0.84rem; color: #94a3b8; }
     .row { padding: 7px 0; border-bottom: 1px solid #334155; font-size: 0.84rem; word-break: break-word; }
     .row:last-child { border-bottom: 0; }
@@ -1849,7 +1803,7 @@ DASHBOARD_HTML = """
       <div class="card"><div class="label">Solde libre</div><div class="val" id="freeUsdc">-</div></div>
       <div class="card"><div class="label">PnL jour</div><div class="val" id="pnlDay">-</div></div>
       <div class="card"><div class="label">Pertes jour</div><div class="val" id="losses">-</div></div>
-      <div class="card"><div class="label">Stop jour</div><div class="val" id="stopStatus">-</div></div>
+      <div class="card"><div class="label">Mode blocage</div><div class="val" id="stopStatus">-</div></div>
     </div>
 
     <div class="panel">
@@ -1918,13 +1872,13 @@ DASHBOARD_HTML = """
         const nowLocal = new Date().toLocaleTimeString('fr-FR');
         setSyncState(true, `Synchro web OK à ${nowLocal} | Phase : ${d.scan_phase || 'Actif'}`);
 
-        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Trades : ${d.daily_trades}/${d.max_daily_trades} | Levier : ${d.leverage}x`;
+        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Trades jour : ${d.daily_trades} | Max pos : ${d.max_total_positions} | Mise : ${d.uniform_notional} | Levier : ${d.leverage}x`;
         document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
 
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
         document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
-        document.getElementById('losses').textContent = `${d.daily_losses}/${d.max_daily_losses}`;
-        document.getElementById('stopStatus').textContent = d.daily_stop_active ? `ACTIF (${d.daily_stop_reason})` : 'NON';
+        document.getElementById('losses').textContent = `${d.daily_losses}`;
+        document.getElementById('stopStatus').textContent = 'AUCUN BLOCAGE (24/24)';
 
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
@@ -1991,6 +1945,8 @@ def status():
         payload = {
             "pairs": list(cryptos),
             "leverage": LEVERAGE,
+            "max_total_positions": MAX_TOTAL_POSITIONS,
+            "uniform_notional": UNIFORM_NOTIONAL,
             "free_usdc": round(last_free_usdc, 2),
             "last_scan_utc": last_scan_utc,
             "scan_phase": scan_phase,
