@@ -429,13 +429,48 @@ def envoyer_au_cerveau(action, coin, reason, balance):
         "action": action,
         "coin": coin,
         "reason": reason,
-        "balance": balance
+        "balance": balance,
     }
     try:
-        # Timeout court pour ne pas bloquer le bot si le Cerveau est en veille
         requests.post(BRAIN_URL, json=payload, timeout=3)
     except Exception as e:
         print(f"⚠️ Impossible d'envoyer au cerveau : {e}", flush=True)
+
+
+def envoyer_scan_au_cerveau(
+    now_str,
+    free_usdc,
+    used_margin_usdc,
+    total_open_positions,
+    trades_now,
+    pnl_day_now,
+    losses_now,
+    pair_results,
+):
+    """
+    Envoie l'état du scan complet (solde + paires analysées) au Cerveau.
+    """
+    if not BRAIN_URL:
+        return
+    scan_url = BRAIN_URL.replace("/webhook", "/scan") if BRAIN_URL.endswith("/webhook") else BRAIN_URL
+    payload = {
+        "type": "scan",
+        "time": now_str,
+        "balance": round(float(free_usdc or 0.0), 2),
+        "free_usdc": round(float(free_usdc or 0.0), 2),
+        "margin_used": round(float(used_margin_usdc or 0.0), 2),
+        "positions_open": int(total_open_positions or 0),
+        "max_positions": int(MAX_TOTAL_POSITIONS),
+        "stake": float(UNIFORM_NOTIONAL),
+        "trades": int(trades_now or 0),
+        "pnl_day": round(float(pnl_day_now or 0.0), 2),
+        "losses": int(losses_now or 0),
+        "pairs": pair_results,
+    }
+    try:
+        requests.post(scan_url, json=payload, timeout=3)
+    except Exception as e:
+        print(f"⚠️ Impossible d'envoyer le scan au cerveau : {e}", flush=True)
 
 
 def ensure_markets_loaded():
@@ -1094,7 +1129,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             is_trade=True,
         )
         send_telegram_message(msg)
-        
+
         # --- ENVOI AU CERVEAU ---
         try:
             free_now, total_now = get_free_and_total_usdc()
@@ -1583,7 +1618,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
-            
+
             # --- ENVOI AU CERVEAU ---
             try:
                 free_now, total_now = get_free_and_total_usdc()
@@ -1592,7 +1627,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             except Exception as e:
                 print(f"⚠️ Erreur d'envoi au cerveau (Long) : {e}", flush=True)
             # ------------------------
-            
+
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
             return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1663,7 +1698,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
-            
+
             # --- ENVOI AU CERVEAU ---
             try:
                 free_now, total_now = get_free_and_total_usdc()
@@ -1781,6 +1816,28 @@ def bot_loop():
                 last_pair_analysis[crypto] = analysis
                 last_free_usdc = free_usdc
             time.sleep(PAIR_SLEEP_SECONDS)
+
+        with state_lock:
+            scan_time_done = last_scan_utc or now_str
+            trades_done = daily_trades
+            pnl_done = daily_realized_pnl_usdc
+            losses_done = daily_losses
+            scan_pairs_payload = []
+            for sym in scan_symbols:
+                item = dict(last_pair_analysis.get(sym) or {"symbol": sym})
+                item["line"] = last_pair_lines.get(sym, "")
+                scan_pairs_payload.append(item)
+
+        envoyer_scan_au_cerveau(
+            now_str=scan_time_done,
+            free_usdc=free_usdc,
+            used_margin_usdc=used_margin_usdc,
+            total_open_positions=total_open_positions,
+            trades_now=trades_done,
+            pnl_day_now=pnl_done,
+            losses_now=losses_done,
+            pair_results=scan_pairs_payload,
+        )
 
         with state_lock:
             scan_phase = f"Pause {LOOP_INTERVAL}s..."
