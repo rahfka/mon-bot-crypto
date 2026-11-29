@@ -1109,18 +1109,43 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             with state_lock:
                 dry_run_positions.pop(symbol, None)
         else:
+            live_pos = get_open_position(symbol, current_price=price, snapshot=None)
+            if not live_pos or float(live_pos.get("contracts") or 0.0) <= 0:
+                cancel_open_orders_for_symbol(symbol)
+                with state_lock:
+                    active_position_meta.pop(symbol, None)
+                    if closed_bar_ts is not None:
+                        last_trade_bar_ts[symbol] = closed_bar_ts
+                info_msg = f"ℹ️ Position {symbol} déjà clôturée sur Hyperliquid (synchronisation état effectuée)."
+                print(info_msg, flush=True)
+                log_event(info_msg, is_trade=False)
+                return info_msg
+
+            contracts = float(live_pos["contracts"])
             cancel_open_orders_for_symbol(symbol)
             dex_key = _dex_key_for_symbol(symbol)
-            if side == "long":
-                params = {"slippage": MARKET_SLIPPAGE} if spot_mode else {"slippage": MARKET_SLIPPAGE, "reduceOnly": True}
-                if dex_key:
-                    params["dex"] = dex_key
-                call_with_429_retry(exchange.create_order, symbol, "market", "sell", contracts, price, params=params)
-            else:
-                params = {"slippage": MARKET_SLIPPAGE, "reduceOnly": True}
-                if dex_key:
-                    params["dex"] = dex_key
-                call_with_429_retry(exchange.create_order, symbol, "market", "buy", contracts, price, params=params)
+            try:
+                if side == "long":
+                    params = {"slippage": MARKET_SLIPPAGE} if spot_mode else {"slippage": MARKET_SLIPPAGE, "reduceOnly": True}
+                    if dex_key:
+                        params["dex"] = dex_key
+                    call_with_429_retry(exchange.create_order, symbol, "market", "sell", contracts, price, params=params)
+                else:
+                    params = {"slippage": MARKET_SLIPPAGE, "reduceOnly": True}
+                    if dex_key:
+                        params["dex"] = dex_key
+                    call_with_429_retry(exchange.create_order, symbol, "market", "buy", contracts, price, params=params)
+            except Exception as order_err:
+                if "reduce only order would increase position" in str(order_err).lower():
+                    with state_lock:
+                        active_position_meta.pop(symbol, None)
+                        if closed_bar_ts is not None:
+                            last_trade_bar_ts[symbol] = closed_bar_ts
+                    info_msg = f"ℹ️ Position {symbol} déjà fermée à l'instant sur Hyperliquid (reduceOnly ignoré)."
+                    print(info_msg, flush=True)
+                    log_event(info_msg, is_trade=False)
+                    return info_msg
+                raise
 
         direction_label = "LONG" if side == "long" else "SHORT"
         with state_lock:
