@@ -311,6 +311,7 @@ recent_events = deque(maxlen=40)
 recent_trades = deque(maxlen=25)
 state_lock = threading.Lock()
 markets_loaded = False
+bot_thread_started = False
 
 
 def is_429_error(exc: Exception) -> bool:
@@ -723,6 +724,12 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     vol_ok = df["VOL_RATIO"] >= cfg.vol_mult
     atr_ok = (df["ATR_14"] >= cfg.min_atr_abs) if cfg.min_atr_abs > 0 else True
 
+    df["DIAG_EMA_BULL"] = ema_bull
+    df["DIAG_EMA_BEAR"] = ema_bear
+    df["DIAG_NEAR_EMA21"] = near_ema21
+    df["DIAG_REB_LONG"] = rebound_long
+    df["DIAG_REB_SHORT"] = rebound_short
+
     df["LONG_SETUP"] = (
         (df["HTF_BULL_SAFE"] == 1.0)
         & ema_bull
@@ -1108,6 +1115,47 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     return amount, required_margin, ""
 
 
+def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bool, htf_bear: bool, adx: float, vol_ratio: float, atr: float) -> str:
+    ema_bull = bool(closed.get("DIAG_EMA_BULL", False))
+    ema_bear = bool(closed.get("DIAG_EMA_BEAR", False))
+    near_ema21 = bool(closed.get("DIAG_NEAR_EMA21", False))
+    reb_long = bool(closed.get("DIAG_REB_LONG", False))
+    reb_short = bool(closed.get("DIAG_REB_SHORT", False))
+
+    missing_long = []
+    if not htf_bull:
+        missing_long.append("HTF!=BULL")
+    if not ema_bull:
+        missing_long.append("EMA_BULL")
+    if not near_ema21:
+        missing_long.append("PB")
+    if not reb_long:
+        missing_long.append("RSI_LONG")
+
+    missing_short = []
+    if not htf_bear:
+        missing_short.append("HTF!=BEAR")
+    if not ema_bear:
+        missing_short.append("EMA_BEAR")
+    if not near_ema21:
+        missing_short.append("PB")
+    if not reb_short:
+        missing_short.append("RSI_SHORT")
+
+    common_missing = []
+    if adx < cfg.min_adx:
+        common_missing.append(f"ADX<{cfg.min_adx:.0f}")
+    if vol_ratio < cfg.vol_mult:
+        common_missing.append(f"VOL<{cfg.vol_mult:.2f}x")
+    if cfg.min_atr_abs > 0 and atr < cfg.min_atr_abs:
+        common_missing.append("ATR")
+
+    l_txt = "OK" if not missing_long else ",".join(missing_long)
+    s_txt = "OK" if not missing_short else ",".join(missing_short)
+    c_txt = f" | Commun:[{','.join(common_missing)}]" if common_missing else ""
+    return f"Blocage L:[{l_txt}] | S:[{s_txt}]{c_txt}"
+
+
 def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, total_open_positions=0, positions_snapshot=None, used_margin_usdc=0.0):
     analysis = {
         "symbol": symbol,
@@ -1340,6 +1388,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         long_setup = bool(closed["LONG_SETUP"])
         short_setup = (not spot_mode) and bool(closed["SHORT_SETUP"])
+        diag_summary = _build_missing_filters_summary(closed, cfg, htf_bull, htf_bear, adx, vol_ratio, atr)
 
         if long_setup:
             setup_label = f"Scalp LONG ({cfg.base_tf}/{cfg.htf_tf} | {cfg.asset_class})"
@@ -1378,30 +1427,29 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if cfg.min_atr_abs > 0 and atr < cfg.min_atr_abs:
-            line = f"🧊 ATR trop faible ({atr:.4f}$ < {cfg.min_atr_abs:.4f}$) sur {symbol} | {setup_label}"
+            line = f"🧊 ATR trop faible ({atr:.4f}$ < {cfg.min_atr_abs:.4f}$) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "ATR faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if adx < cfg.min_adx:
-            line = f"😴 ADX faible ({adx:.1f} < {cfg.min_adx}) sur {symbol} | {setup_label}"
+            line = f"😴 ADX faible ({adx:.1f} < {cfg.min_adx}) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "ADX insuffisant"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if vol_ratio < cfg.vol_mult:
-            line = f"🔇 Volume faible ({vol_ratio:.2f}x < {cfg.vol_mult}x) sur {symbol} | {setup_label}"
+            line = f"🔇 Volume faible ({vol_ratio:.2f}x < {cfg.vol_mult}x) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "Volume faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if not (long_setup or short_setup):
-            line = f"⚪ Veille {symbol} [{cfg.base_tf}] | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label}"
+            line = f"⚪ Veille {symbol} [{cfg.base_tf}] | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label} | {diag_summary}"
             analysis["status"] = "Veille (aucun trade)"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=True)
         analysis["price"] = round(live_price, 4)
 
         amount, required_margin, size_err = calculate_position_notional_and_size(
@@ -1575,7 +1623,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = msg
             return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        line = f"⚪ Veille {symbol} [{cfg.base_tf}] | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label}"
+        line = f"⚪ Veille {symbol} [{cfg.base_tf}] | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label} | {diag_summary}"
         analysis["status"] = "Veille (aucun trade)"
         analysis["detail"] = line
         return line, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1683,6 +1731,15 @@ def bot_loop():
         with state_lock:
             scan_phase = f"Pause {LOOP_INTERVAL}s..."
         time.sleep(LOOP_INTERVAL)
+
+
+def start_bot_thread_once():
+    global bot_thread_started
+    with state_lock:
+        if bot_thread_started:
+            return
+        bot_thread_started = True
+    threading.Thread(target=bot_loop, daemon=True).start()
 
 
 def is_authorized():
@@ -1869,6 +1926,7 @@ DASHBOARD_HTML = """
 
 @app.route("/")
 def home():
+    start_bot_thread_once()
     if not is_authorized():
         return "Accès refusé", 401
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
@@ -1876,6 +1934,7 @@ def home():
 
 @app.route("/dashboard")
 def dashboard():
+    start_bot_thread_once()
     if not is_authorized():
         return "Accès refusé", 401
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
@@ -1883,6 +1942,7 @@ def dashboard():
 
 @app.route("/status")
 def status():
+    start_bot_thread_once()
     if not is_authorized():
         return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
@@ -1911,7 +1971,8 @@ def status():
     return jsonify(payload), 200, {"Cache-Control": "no-store"}
 
 
+start_bot_thread_once()
+
 if __name__ == "__main__":
-    threading.Thread(target=bot_loop, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
