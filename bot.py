@@ -35,6 +35,9 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
+# --- CONFIGURATION DU CERVEAU (BRAINBOT) ---
+BRAIN_URL = os.environ.get("BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook")
+
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
@@ -413,6 +416,26 @@ def send_telegram_message(message):
             requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
         except Exception as e:
             print(f"Erreur Telegram: {e}", flush=True)
+
+
+def envoyer_au_cerveau(action, coin, reason, balance):
+    """
+    Envoie un événement au dashboard central BrainBot.
+    action : "BUY", "SELL" ou "STOP"
+    """
+    if not BRAIN_URL:
+        return
+    payload = {
+        "action": action,
+        "coin": coin,
+        "reason": reason,
+        "balance": balance
+    }
+    try:
+        # Timeout court pour ne pas bloquer le bot si le Cerveau est en veille
+        requests.post(BRAIN_URL, json=payload, timeout=3)
+    except Exception as e:
+        print(f"⚠️ Impossible d'envoyer au cerveau : {e}", flush=True)
 
 
 def ensure_markets_loaded():
@@ -1071,6 +1094,17 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             is_trade=True,
         )
         send_telegram_message(msg)
+        
+        # --- ENVOI AU CERVEAU ---
+        try:
+            free_now, total_now = get_free_and_total_usdc()
+            balance_to_send = total_now if total_now else free_now
+            action_cerveau = "STOP" if ("SL" in reason or "Stop" in reason) else "SELL"
+            envoyer_au_cerveau(action_cerveau, symbol, reason, balance_to_send)
+        except Exception as e:
+            print(f"⚠️ Erreur d'envoi au cerveau (clôture) : {e}", flush=True)
+        # ------------------------
+
         return f"🔒 Position {direction_label} clôturée ({reason}) sur {symbol}"
 
     except Exception as e:
@@ -1549,6 +1583,16 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
+            
+            # --- ENVOI AU CERVEAU ---
+            try:
+                free_now, total_now = get_free_and_total_usdc()
+                balance_to_send = total_now if total_now else free_now
+                envoyer_au_cerveau("BUY", symbol, f"Scalp LONG @ {live_price}$", balance_to_send)
+            except Exception as e:
+                print(f"⚠️ Erreur d'envoi au cerveau (Long) : {e}", flush=True)
+            # ------------------------
+            
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
             return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1619,6 +1663,16 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {live_price}$ | Taille {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
+            
+            # --- ENVOI AU CERVEAU ---
+            try:
+                free_now, total_now = get_free_and_total_usdc()
+                balance_to_send = total_now if total_now else free_now
+                envoyer_au_cerveau("SELL", symbol, f"Scalp SHORT @ {live_price}$", balance_to_send)
+            except Exception as e:
+                print(f"⚠️ Erreur d'envoi au cerveau (Short) : {e}", flush=True)
+            # ------------------------
+
             analysis["status"] = "Trade SHORT ouvert"
             analysis["detail"] = msg
             return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
