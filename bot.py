@@ -72,7 +72,7 @@ ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
 
 NVDA_PLACEHOLDER = "NVDA/USDC:USDC"
-GOLD_PLACEHOLDER = "XAU/USDC:USDC"
+PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
 
 
 @dataclass
@@ -192,98 +192,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         min_hold_bars=2,
         require_ema_slope=True,
     ),
-    "ETH/USDC:USDC": _make_pair_cfg(
-        symbol="ETH/USDC:USDC",
-        asset_class="major",
-        htf_tf="15m",
-        atr_sl_mult=1.30,
-        atr_tp_mult=2.3,
-        trailing_activate_mult=1.30,
-        trailing_dist_mult=0.85,
-        fee_buffer_pct=0.0022,
-        min_adx=17.0,
-        max_pullback_pct=0.0080,
-        vol_mult=0.70,
-        cooldown_bars=4,
-        max_hold_bars=30,
-        min_hold_bars=2,
-        require_ema_slope=True,
-    ),
     "SOL/USDC:USDC": _make_pair_cfg(
         symbol="SOL/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.4,
-        trailing_activate_mult=1.35,
-        trailing_dist_mult=0.90,
-        fee_buffer_pct=0.0025,
-        min_adx=18.0,
-        max_pullback_pct=0.0110,
-        vol_mult=0.75,
-        cooldown_bars=5,
-        max_hold_bars=32,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
-    ),
-    "HYPE/USDC:USDC": _make_pair_cfg(
-        symbol="HYPE/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.4,
-        trailing_activate_mult=1.35,
-        trailing_dist_mult=0.90,
-        fee_buffer_pct=0.0025,
-        min_adx=18.0,
-        max_pullback_pct=0.0100,
-        vol_mult=0.75,
-        cooldown_bars=5,
-        max_hold_bars=32,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
-        enabled=False,
-    ),
-    "SUI/USDC:USDC": _make_pair_cfg(
-        symbol="SUI/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.4,
-        trailing_activate_mult=1.35,
-        trailing_dist_mult=0.90,
-        fee_buffer_pct=0.0025,
-        min_adx=18.0,
-        max_pullback_pct=0.0115,
-        vol_mult=0.75,
-        cooldown_bars=5,
-        max_hold_bars=32,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
-    ),
-    "LINK/USDC:USDC": _make_pair_cfg(
-        symbol="LINK/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.30,
-        atr_tp_mult=2.3,
-        trailing_activate_mult=1.25,
-        trailing_dist_mult=0.85,
-        fee_buffer_pct=0.0022,
-        min_adx=17.0,
-        max_pullback_pct=0.0090,
-        vol_mult=0.70,
-        cooldown_bars=5,
-        max_hold_bars=30,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
-    ),
-    "AVAX/USDC:USDC": _make_pair_cfg(
-        symbol="AVAX/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
         atr_sl_mult=1.35,
@@ -318,25 +228,6 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         require_ema_slope=True,
         early_exit_on_trend_break=True,
     ),
-    "DOGE/USDC:USDC": _make_pair_cfg(
-        symbol="DOGE/USDC:USDC",
-        asset_class="alt",
-        base_tf="5m",
-        htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.4,
-        trailing_activate_mult=1.35,
-        trailing_dist_mult=0.95,
-        fee_buffer_pct=0.0028,
-        min_adx=18.0,
-        max_pullback_pct=0.0115,
-        vol_mult=0.75,
-        cooldown_bars=5,
-        max_hold_bars=32,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
-    ),
     NVDA_PLACEHOLDER: _make_pair_cfg(
         symbol=NVDA_PLACEHOLDER,
         asset_class="equity",
@@ -357,8 +248,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         require_ema_slope=True,
         early_exit_on_trend_break=True,
     ),
-    GOLD_PLACEHOLDER: _make_pair_cfg(
-        symbol=GOLD_PLACEHOLDER,
+    PAXG_PLACEHOLDER: _make_pair_cfg(
+        symbol=PAXG_PLACEHOLDER,
         asset_class="metal",
         htf_tf="15m",
         atr_sl_mult=1.30,
@@ -658,8 +549,8 @@ def resolve_nvda_symbol():
     return _resolve_dynamic_symbol(NVDA_PLACEHOLDER, ("NVDA",), "NVDA")
 
 
-def resolve_gold_symbol():
-    return _resolve_dynamic_symbol(GOLD_PLACEHOLDER, ("GOLD", "XAU", "PAXG"), "OR/XAU")
+def resolve_paxg_symbol():
+    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("PAXG", "GOLD", "XAU"), "PAXG/OR")
 
 
 def get_free_and_total_usdc():
@@ -1234,7 +1125,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
     }
     try:
         with state_lock:
-            cfg = PAIR_CONFIGS.get(symbol) or PAIR_CONFIGS[GOLD_PLACEHOLDER]
+            cfg = PAIR_CONFIGS.get(symbol) or next(iter(PAIR_CONFIGS.values()))
 
         if not cfg.enabled:
             line = f"⏸️ Paire désactivée ({symbol}) pour préserver le capital"
@@ -1709,7 +1600,7 @@ def bot_loop():
     log_event(f"Démarrage du bot ({mode_label}) - Scalping 24/24 sans blocage (max {MAX_TOTAL_POSITIONS} trades / {UNIFORM_NOTIONAL}$)", is_trade=False)
 
     resolve_nvda_symbol()
-    resolve_gold_symbol()
+    resolve_paxg_symbol()
 
     with state_lock:
         initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
