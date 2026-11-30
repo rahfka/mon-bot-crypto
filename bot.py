@@ -39,8 +39,9 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 BRAIN_URL = os.environ.get("BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook")
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
-PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
+PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.5"))
+USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "false").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0025"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
@@ -659,7 +660,7 @@ def set_initial_leverage(symbol, leverage):
 
 
 def get_current_price(symbol, fallback_price, fetch_ticker_allowed=True):
-    if not fetch_ticker_allowed or DRY_RUN:
+    if not fetch_ticker_allowed or not USE_TICKER_ON_OPEN_POS or DRY_RUN:
         return float(fallback_price)
     try:
         ticker = call_with_429_retry(exchange.fetch_ticker, symbol, max_retries=2, base_delay=3.0)
@@ -1338,6 +1339,8 @@ def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bo
 
 
 def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, total_open_positions=0, positions_snapshot=None, used_margin_usdc=0.0):
+    global daily_trades
+
     analysis = {
         "symbol": symbol,
         "status": "Erreur",
@@ -1442,6 +1445,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             real_pnl_usdc = float(pos["pnl_usdc"])
             _, net_notional_pnl_pct, net_pnl_usdc, roundtrip_cost = compute_notional_net_pnl(pos, real_pnl_usdc, cfg)
 
+            default_init_sl = entry * (1.0 - sl_dist_ratio) if side == "long" else entry * (1.0 + sl_dist_ratio)
             with state_lock:
                 meta = active_position_meta.setdefault(symbol, {
                     "side": side,
@@ -1449,8 +1453,10 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     "entry_bar_ts": closed_bar_ts,
                     "peak_price": entry,
                     "trough_price": entry,
+                    "initial_sl_price": default_init_sl,
                 })
                 entry_bar_ts = meta.get("entry_bar_ts", closed_bar_ts)
+                init_sl = float(meta.get("initial_sl_price") or default_init_sl)
 
             tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
             bars_elapsed = elapsed_bars_between(entry_bar_ts, closed_bar_ts, tf_sec)
@@ -1464,7 +1470,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     peak = max(float(meta.get("peak_price", entry)), live_price)
                     meta["peak_price"] = peak
 
-                sl_price = entry * (1.0 - sl_dist_ratio)
+                sl_price = init_sl
                 tp_price = entry * (1.0 + tp_dist_ratio)
                 sl_label = "SL ATR"
 
@@ -1514,7 +1520,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     trough = min(float(meta.get("trough_price", entry)), live_price)
                     meta["trough_price"] = trough
 
-                sl_price = entry * (1.0 + sl_dist_ratio)
+                sl_price = init_sl
                 tp_price = entry * (1.0 - tp_dist_ratio)
                 sl_label = "SL ATR"
 
@@ -1665,7 +1671,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         dex_key = _dex_key_for_symbol(symbol)
-        global daily_trades
 
         if long_setup:
             sl_raw = live_price * (1.0 - sl_dist_ratio)
@@ -1687,6 +1692,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "entry_bar_ts": closed_bar_ts,
                         "peak_price": live_price,
                         "trough_price": live_price,
+                        "initial_sl_price": sl_val,
                     }
                     last_trade_bar_ts[symbol] = closed_bar_ts
                     daily_trades += 1
@@ -1726,6 +1732,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "entry_bar_ts": closed_bar_ts,
                         "peak_price": max(avg_px, live_price),
                         "trough_price": min(avg_px, live_price),
+                        "initial_sl_price": sl_val,
                     }
                     last_trade_bar_ts[symbol] = closed_bar_ts
                     daily_trades += 1
@@ -1778,6 +1785,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "entry_bar_ts": closed_bar_ts,
                         "peak_price": live_price,
                         "trough_price": live_price,
+                        "initial_sl_price": sl_val,
                     }
                     last_trade_bar_ts[symbol] = closed_bar_ts
                     daily_trades += 1
@@ -1816,6 +1824,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "entry_bar_ts": closed_bar_ts,
                         "peak_price": max(avg_px, live_price),
                         "trough_price": min(avg_px, live_price),
+                        "initial_sl_price": sl_val,
                     }
                     last_trade_bar_ts[symbol] = closed_bar_ts
                     daily_trades += 1
