@@ -49,11 +49,14 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "3"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
 
-# Ajustements fréquence & sécurisation gains/capital
-VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.85"))
-COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "0"))
+# Ajustements fréquence (entrées assouplies) & sécurisation gains/capital (sorties plus patientes)
+VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.65"))
+COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
 TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
 TRAILING_DIST_MULT_OVERRIDE = os.environ.get("TRAILING_DIST_MULT", "").strip()
+REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "false").lower() == "true"
+EARLY_EXIT_ON_TREND_BREAK_DEFAULT = os.environ.get("EARLY_EXIT_ON_TREND_BREAK", "false").lower() == "true"
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "48"))
 
 # Suivi des pertes (0 / 0.0 = désactivé par défaut ; actif dès qu'une limite > 0 est définie)
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
@@ -62,14 +65,14 @@ MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
 MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "0.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "false").lower() == "true"
 
-# Périodes indicateurs & seuils communs
+# Périodes indicateurs & seuils communs (assouplis pour éviter de rater les setups)
 EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
 RSI_PERIOD = 7
-RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "45.0"))
-RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "55.0"))
-RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "4"))
+RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "50.0"))
+RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "50.0"))
+RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "6"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
@@ -109,7 +112,7 @@ class ScalpingPairConfig:
     rsi_short_min: float | None = None
     rsi_lookback: int | None = None
     require_ema_slope: bool = False
-    early_exit_on_trend_break: bool = True
+    early_exit_on_trend_break: bool = False
     enabled: bool = True
 
 
@@ -135,14 +138,21 @@ def _make_pair_cfg(
     rsi_long_max: float | None = None,
     rsi_short_min: float | None = None,
     rsi_lookback: int | None = None,
-    require_ema_slope: bool = True,
-    early_exit_on_trend_break: bool = True,
+    require_ema_slope: bool | None = None,
+    early_exit_on_trend_break: bool | None = None,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(0.80, trailing_activate_mult)
-    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(0.65, trailing_dist_mult)
-    tuned_vol_mult = round(max(0.35, vol_mult * VOL_MULT_SCALE), 3)
+    # Trailing plus large et activation plus tardive pour éviter les sorties prématurées sur le bruit
+    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(1.35, trailing_activate_mult)
+    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.10, trailing_dist_mult)
+
+    # Entrées moins restrictives : volume et cooldown plus souples, ADX minimum abaissé à 12
+    tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
     tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
+    tuned_max_hold = max(max_hold_bars, DEFAULT_MAX_HOLD_BARS)
+
+    slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
+    early_exit = EARLY_EXIT_ON_TREND_BREAK_DEFAULT if early_exit_on_trend_break is None else early_exit_on_trend_break
 
     return ScalpingPairConfig(
         symbol=symbol,
@@ -159,11 +169,11 @@ def _make_pair_cfg(
         trailing_activate_mult=act_mult,
         trailing_dist_mult=dist_mult,
         fee_buffer_pct=max(0.0018, fee_buffer_pct),
-        min_adx=max(15.0, min_adx),
+        min_adx=max(12.0, min_adx),
         max_pullback_pct=max_pullback_pct,
         vol_mult=tuned_vol_mult,
         cooldown_bars=tuned_cooldown,
-        max_hold_bars=max_hold_bars,
+        max_hold_bars=tuned_max_hold,
         utc_start_hour=utc_start_hour,
         utc_end_hour=utc_end_hour,
         min_hold_bars=min_hold_bars,
@@ -171,8 +181,8 @@ def _make_pair_cfg(
         rsi_long_max=rsi_long_max,
         rsi_short_min=rsi_short_min,
         rsi_lookback=rsi_lookback,
-        require_ema_slope=require_ema_slope,
-        early_exit_on_trend_break=early_exit_on_trend_break,
+        require_ema_slope=slope_req,
+        early_exit_on_trend_break=early_exit,
         enabled=enabled,
     )
 
@@ -182,96 +192,87 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         symbol="BTC/USDC:USDC",
         asset_class="major",
         htf_tf="15m",
-        atr_sl_mult=1.25,
-        atr_tp_mult=2.2,
-        trailing_activate_mult=1.25,
-        trailing_dist_mult=0.80,
+        atr_sl_mult=1.35,
+        atr_tp_mult=2.5,
+        trailing_activate_mult=1.50,
+        trailing_dist_mult=1.15,
         fee_buffer_pct=0.0022,
-        min_adx=17.0,
-        max_pullback_pct=0.0070,
-        vol_mult=0.70,
-        cooldown_bars=4,
-        max_hold_bars=30,
-        min_hold_bars=2,
-        require_ema_slope=True,
+        min_adx=13.5,
+        max_pullback_pct=0.0110,
+        vol_mult=0.65,
+        cooldown_bars=3,
+        max_hold_bars=48,
+        min_hold_bars=3,
     ),
     "SOL/USDC:USDC": _make_pair_cfg(
         symbol="SOL/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.4,
-        trailing_activate_mult=1.35,
-        trailing_dist_mult=0.90,
+        atr_sl_mult=1.45,
+        atr_tp_mult=2.7,
+        trailing_activate_mult=1.60,
+        trailing_dist_mult=1.25,
         fee_buffer_pct=0.0025,
-        min_adx=18.0,
-        max_pullback_pct=0.0110,
-        vol_mult=0.75,
-        cooldown_bars=5,
-        max_hold_bars=32,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
+        min_adx=14.0,
+        max_pullback_pct=0.0160,
+        vol_mult=0.70,
+        cooldown_bars=3,
+        max_hold_bars=48,
+        min_hold_bars=3,
     ),
     "XRP/USDC:USDC": _make_pair_cfg(
         symbol="XRP/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.30,
-        atr_tp_mult=2.2,
-        trailing_activate_mult=1.25,
-        trailing_dist_mult=0.80,
+        atr_sl_mult=1.40,
+        atr_tp_mult=2.5,
+        trailing_activate_mult=1.50,
+        trailing_dist_mult=1.15,
         fee_buffer_pct=0.0022,
-        min_adx=17.0,
-        max_pullback_pct=0.0085,
-        vol_mult=0.70,
-        cooldown_bars=4,
-        max_hold_bars=30,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
+        min_adx=13.5,
+        max_pullback_pct=0.0130,
+        vol_mult=0.65,
+        cooldown_bars=3,
+        max_hold_bars=48,
+        min_hold_bars=3,
     ),
     NVDA_PLACEHOLDER: _make_pair_cfg(
         symbol=NVDA_PLACEHOLDER,
         asset_class="equity",
         htf_tf="1h",
-        atr_sl_mult=1.40,
-        atr_tp_mult=2.5,
-        trailing_activate_mult=1.30,
-        trailing_dist_mult=0.90,
+        atr_sl_mult=1.50,
+        atr_tp_mult=2.8,
+        trailing_activate_mult=1.60,
+        trailing_dist_mult=1.25,
         fee_buffer_pct=0.0025,
-        min_adx=18.0,
-        max_pullback_pct=0.0140,
-        vol_mult=0.70,
-        cooldown_bars=4,
-        max_hold_bars=40,
+        min_adx=14.0,
+        max_pullback_pct=0.0200,
+        vol_mult=0.65,
+        cooldown_bars=3,
+        max_hold_bars=60,
         utc_start_hour=0,
         utc_end_hour=24,
-        min_hold_bars=2,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
+        min_hold_bars=3,
     ),
     PAXG_PLACEHOLDER: _make_pair_cfg(
         symbol=PAXG_PLACEHOLDER,
         asset_class="metal",
         htf_tf="15m",
-        atr_sl_mult=1.30,
-        atr_tp_mult=2.3,
-        trailing_activate_mult=1.15,
-        trailing_dist_mult=0.85,
+        atr_sl_mult=1.40,
+        atr_tp_mult=2.6,
+        trailing_activate_mult=1.45,
+        trailing_dist_mult=1.15,
         fee_buffer_pct=0.0018,
-        min_adx=16.0,
-        max_pullback_pct=0.0070,
-        vol_mult=0.65,
-        cooldown_bars=4,
-        max_hold_bars=40,
-        min_hold_bars=2,
+        min_adx=13.0,
+        max_pullback_pct=0.0110,
+        vol_mult=0.60,
+        cooldown_bars=3,
+        max_hold_bars=60,
+        min_hold_bars=3,
         min_atr_abs=0.0,
-        rsi_long_max=45.0,
-        rsi_short_min=55.0,
-        rsi_lookback=4,
-        require_ema_slope=True,
-        early_exit_on_trend_break=True,
+        rsi_long_max=52.0,
+        rsi_short_min=48.0,
+        rsi_lookback=6,
     ),
 }
 
@@ -336,6 +337,11 @@ def call_with_429_retry(fn, *args, max_retries=3, base_delay=4.0, **kwargs):
                 delay *= 1.8
                 continue
             raise
+
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "scan_phase": scan_phase, "last_scan_utc": last_scan_utc}), 200
 
 
 @app.route("/manifest.json")
@@ -757,16 +763,17 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     rsi_short_floor = cfg.rsi_short_min if cfg.rsi_short_min is not None else RSI_SHORT_MIN
     rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
+    # Rebond assoupli : prise en compte de la zone de repli récente ou d'un léger retournement RSI
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
-        & (df["RSI_7"] <= rsi_long_cap + 10.0)
-        & (df["RSI_7"] > df["RSI_7"].shift(1))
+        & (df["RSI_7"] <= rsi_long_cap + 15.0)
+        & ((df["RSI_7"] > df["RSI_7"].shift(1)) | (df["close"] > df["open"]))
     )
 
     rebound_short = (
         (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
-        & (df["RSI_7"] >= rsi_short_floor - 10.0)
-        & (df["RSI_7"] < df["RSI_7"].shift(1))
+        & (df["RSI_7"] >= rsi_short_floor - 15.0)
+        & ((df["RSI_7"] < df["RSI_7"].shift(1)) | (df["close"] < df["open"]))
     )
 
     df["HTF_BULL_SAFE"] = align_htf_to_base(df, df_htf, cfg.htf_ema_period)
@@ -1341,7 +1348,7 @@ def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bo
 
     common_missing = []
     if adx < cfg.min_adx:
-        common_missing.append(f"ADX<{cfg.min_adx:.0f}")
+        common_missing.append(f"ADX<{cfg.min_adx:.1f}")
     if vol_ratio < cfg.vol_mult:
         common_missing.append(f"VOL<{cfg.vol_mult:.2f}x")
     if cfg.min_atr_abs > 0 and atr < cfg.min_atr_abs:
@@ -1635,13 +1642,13 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if adx < cfg.min_adx:
-            line = f"😴 ADX faible ({adx:.1f} < {cfg.min_adx}) sur {symbol} | {setup_label} | {diag_summary}"
+            line = f"😴 ADX faible ({adx:.1f} < {cfg.min_adx:.1f}) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "ADX insuffisant"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if vol_ratio < cfg.vol_mult:
-            line = f"🔇 Volume faible ({vol_ratio:.2f}x < {cfg.vol_mult}x) sur {symbol} | {setup_label} | {diag_summary}"
+            line = f"🔇 Volume faible ({vol_ratio:.2f}x < {cfg.vol_mult:.2f}x) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "Volume faible"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
