@@ -44,9 +44,9 @@ PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0025"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "30.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "50.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
-MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "3"))
+MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
 
 # Ajustements fréquence (entrées assouplies) & sécurisation gains/capital (sorties plus patientes)
@@ -77,14 +77,13 @@ ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
 
-NVDA_PLACEHOLDER = "NVDA/USDC:USDC"
 PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
 
 
 @dataclass
 class ScalpingPairConfig:
     symbol: str
-    asset_class: str  # "major", "alt", "equity", "metal"
+    asset_class: str  # "major", "alt", "metal"
     base_tf: str
     htf_tf: str
     htf_ema_period: int
@@ -234,24 +233,6 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         vol_mult=0.65,
         cooldown_bars=3,
         max_hold_bars=48,
-        min_hold_bars=3,
-    ),
-    NVDA_PLACEHOLDER: _make_pair_cfg(
-        symbol=NVDA_PLACEHOLDER,
-        asset_class="equity",
-        htf_tf="1h",
-        atr_sl_mult=1.50,
-        atr_tp_mult=2.8,
-        trailing_activate_mult=1.60,
-        trailing_dist_mult=1.25,
-        fee_buffer_pct=0.0025,
-        min_adx=14.0,
-        max_pullback_pct=0.0200,
-        vol_mult=0.65,
-        cooldown_bars=3,
-        max_hold_bars=60,
-        utc_start_hour=0,
-        utc_end_hour=24,
         min_hold_bars=3,
     ),
     PAXG_PLACEHOLDER: _make_pair_cfg(
@@ -610,10 +591,6 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return None
-
-
-def resolve_nvda_symbol():
-    return _resolve_dynamic_symbol(NVDA_PLACEHOLDER, ("NVDA",), "NVDA")
 
 
 def resolve_paxg_symbol():
@@ -1894,7 +1871,6 @@ def bot_loop():
         scan_phase = "Résolution symboles & leviers..."
     log_event(f"Démarrage du bot ({mode_label}) - Scalping 24/24 (max {MAX_TOTAL_POSITIONS} trades / {UNIFORM_NOTIONAL}$ / marge max {MAX_MARGIN_USAGE_PCT:.0f}%)", is_trade=False)
 
-    resolve_nvda_symbol()
     resolve_paxg_symbol()
 
     with state_lock:
