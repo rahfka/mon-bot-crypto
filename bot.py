@@ -1,4 +1,5 @@
 import html
+import json
 import os
 import threading
 import time
@@ -42,7 +43,8 @@ BRAIN_URL = os.environ.get("BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "false").lower() == "true"
-MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0025"))
+# slippage réduit (0.10%) pour éviter les fills trop loin du prix
+MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "50.0"))
@@ -65,6 +67,9 @@ MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
 MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "0.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "false").lower() == "true"
+
+# Persistance locale de l'état journalier (survit aux redémarrages Render intra-jour)
+STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
 # Périodes indicateurs & seuils communs (assouplis pour éviter de rater les setups)
 EMA_FAST = 9
@@ -105,9 +110,10 @@ class ScalpingPairConfig:
     utc_start_hour: int
     utc_end_hour: int
     taker_fee: float = 0.00045
-    slippage_pct: float = 0.0002
+    slippage_pct: float = 0.0005  # aligné avec MARKET_SLIPPAGE réel (0.05%)
     min_hold_bars: int = 0
     min_atr_abs: float = 0.0
+    min_atr_pct: float = 0.0  # NOUVEAU : filtre ATR% minimum (anti fee-bleeding)
     rsi_long_max: float | None = None
     rsi_short_min: float | None = None
     rsi_lookback: int | None = None
@@ -135,6 +141,7 @@ def _make_pair_cfg(
     utc_end_hour: int = 24,
     min_hold_bars: int = 0,
     min_atr_abs: float = 0.0,
+    min_atr_pct: float = 0.0,
     rsi_long_max: float | None = None,
     rsi_short_min: float | None = None,
     rsi_lookback: int | None = None,
@@ -142,9 +149,9 @@ def _make_pair_cfg(
     early_exit_on_trend_break: bool | None = None,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    # Trailing plus large et activation plus tardive pour éviter les sorties prématurées sur le bruit
-    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(1.35, trailing_activate_mult)
-    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.10, trailing_dist_mult)
+    # Trailing patient : activation tardive, distance large pour éviter sorties sur bruit
+    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(1.60, trailing_activate_mult)
+    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.30, trailing_dist_mult)
 
     # Entrées moins restrictives : volume et cooldown plus souples, ADX minimum abaissé à 12
     tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
@@ -153,6 +160,9 @@ def _make_pair_cfg(
 
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
     early_exit = EARLY_EXIT_ON_TREND_BREAK_DEFAULT if early_exit_on_trend_break is None else early_exit_on_trend_break
+
+    # Buffer BE minimum 0.25% (roundtrip réel ≈ 0.19%) pour ne jamais sortir sous les frais
+    tuned_fee_buffer = max(0.0025, fee_buffer_pct)
 
     return ScalpingPairConfig(
         symbol=symbol,
@@ -168,7 +178,7 @@ def _make_pair_cfg(
         atr_tp_mult=atr_tp_mult,
         trailing_activate_mult=act_mult,
         trailing_dist_mult=dist_mult,
-        fee_buffer_pct=max(0.0018, fee_buffer_pct),
+        fee_buffer_pct=tuned_fee_buffer,
         min_adx=max(12.0, min_adx),
         max_pullback_pct=max_pullback_pct,
         vol_mult=tuned_vol_mult,
@@ -178,6 +188,7 @@ def _make_pair_cfg(
         utc_end_hour=utc_end_hour,
         min_hold_bars=min_hold_bars,
         min_atr_abs=min_atr_abs,
+        min_atr_pct=min_atr_pct,
         rsi_long_max=rsi_long_max,
         rsi_short_min=rsi_short_min,
         rsi_lookback=rsi_lookback,
@@ -192,59 +203,62 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         symbol="BTC/USDC:USDC",
         asset_class="major",
         htf_tf="15m",
-        atr_sl_mult=1.35,
-        atr_tp_mult=2.5,
-        trailing_activate_mult=1.50,
-        trailing_dist_mult=1.15,
-        fee_buffer_pct=0.0022,
+        atr_sl_mult=1.20,
+        atr_tp_mult=3.5,
+        trailing_activate_mult=1.80,
+        trailing_dist_mult=1.40,
+        fee_buffer_pct=0.0028,
         min_adx=13.5,
         max_pullback_pct=0.0110,
         vol_mult=0.65,
         cooldown_bars=3,
         max_hold_bars=48,
         min_hold_bars=3,
+        min_atr_pct=0.0015,  # 0.15% ATR min (évite marchés morts)
     ),
     "SOL/USDC:USDC": _make_pair_cfg(
         symbol="SOL/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.45,
-        atr_tp_mult=2.7,
-        trailing_activate_mult=1.60,
-        trailing_dist_mult=1.25,
-        fee_buffer_pct=0.0025,
+        atr_sl_mult=1.25,
+        atr_tp_mult=3.8,
+        trailing_activate_mult=1.90,
+        trailing_dist_mult=1.50,
+        fee_buffer_pct=0.0030,
         min_adx=14.0,
         max_pullback_pct=0.0160,
         vol_mult=0.70,
         cooldown_bars=3,
         max_hold_bars=48,
         min_hold_bars=3,
+        min_atr_pct=0.0025,  # 0.25% ATR min
     ),
     "XRP/USDC:USDC": _make_pair_cfg(
         symbol="XRP/USDC:USDC",
         asset_class="alt",
         htf_tf="15m",
-        atr_sl_mult=1.40,
-        atr_tp_mult=2.5,
-        trailing_activate_mult=1.50,
-        trailing_dist_mult=1.15,
-        fee_buffer_pct=0.0022,
+        atr_sl_mult=1.20,
+        atr_tp_mult=3.5,
+        trailing_activate_mult=1.80,
+        trailing_dist_mult=1.40,
+        fee_buffer_pct=0.0028,
         min_adx=13.5,
         max_pullback_pct=0.0130,
         vol_mult=0.65,
         cooldown_bars=3,
         max_hold_bars=48,
         min_hold_bars=3,
+        min_atr_pct=0.0020,  # 0.20% ATR min
     ),
     PAXG_PLACEHOLDER: _make_pair_cfg(
         symbol=PAXG_PLACEHOLDER,
         asset_class="metal",
         htf_tf="15m",
-        atr_sl_mult=1.40,
-        atr_tp_mult=2.6,
-        trailing_activate_mult=1.45,
-        trailing_dist_mult=1.15,
-        fee_buffer_pct=0.0018,
+        atr_sl_mult=1.20,
+        atr_tp_mult=3.5,
+        trailing_activate_mult=1.75,
+        trailing_dist_mult=1.35,
+        fee_buffer_pct=0.0028,
         min_adx=13.0,
         max_pullback_pct=0.0110,
         vol_mult=0.60,
@@ -252,6 +266,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         max_hold_bars=60,
         min_hold_bars=3,
         min_atr_abs=0.0,
+        min_atr_pct=0.0010,  # 0.10% ATR min (or peu volatil)
         rsi_long_max=52.0,
         rsi_short_min=48.0,
         rsi_lookback=6,
@@ -319,6 +334,68 @@ def call_with_429_retry(fn, *args, max_retries=3, base_delay=4.0, **kwargs):
                 delay *= 1.8
                 continue
             raise
+
+
+# --- PERSISTANCE ÉTAT JOURNALIER ---
+
+def save_daily_state():
+    """Sauvegarde l'état journalier sur disque pour survivre aux redémarrages Render."""
+    try:
+        state = {
+            "current_day": str(current_day),
+            "daily_trades": int(daily_trades),
+            "daily_losses": int(daily_losses),
+            "consecutive_losses": int(consecutive_losses),
+            "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
+            "daily_start_equity": daily_start_equity,
+            "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
+        }
+        tmp_path = STATE_FILE + ".tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        print(f"⚠️ Impossible de sauvegarder l'état journalier: {e}", flush=True)
+
+
+def load_daily_state():
+    """Restaure l'état journalier si le fichier existe et concerne le jour courant."""
+    global current_day, daily_trades, daily_losses, consecutive_losses
+    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts
+    try:
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+        today_str = str(pd.Timestamp.now("UTC").date())
+        saved_day = state.get("current_day")
+        if saved_day != today_str:
+            print(f"ℹ️ État sauvegardé ({saved_day}) ≠ aujourd'hui ({today_str}) → reset propre", flush=True)
+            return
+        with state_lock:
+            daily_trades = int(state.get("daily_trades", 0))
+            daily_losses = int(state.get("daily_losses", 0))
+            consecutive_losses = int(state.get("consecutive_losses", 0))
+            daily_realized_pnl_usdc = float(state.get("daily_realized_pnl_usdc", 0.0))
+            daily_start_equity = state.get("daily_start_equity")
+            saved_bar_ts = state.get("last_trade_bar_ts", {}) or {}
+            for k, v in saved_bar_ts.items():
+                if k in last_trade_bar_ts:
+                    try:
+                        last_trade_bar_ts[k] = int(v)
+                    except Exception:
+                        pass
+        print(
+            f"♻️ État journalier restauré : {daily_trades} trades | {daily_losses} pertes | "
+            f"PnL net jour {daily_realized_pnl_usdc:+.4f} USDC | Equity départ {daily_start_equity}",
+            flush=True,
+        )
+        log_event(
+            f"♻️ État restauré depuis disque : {daily_trades} trades, {daily_losses} pertes, PnL net {daily_realized_pnl_usdc:+.4f} USDC",
+            is_trade=False,
+        )
+    except Exception as e:
+        print(f"⚠️ Impossible de charger l'état journalier: {e}", flush=True)
 
 
 @app.route("/health")
@@ -837,6 +914,64 @@ def compute_notional_net_pnl(pos, pnl_usdc: float, cfg: ScalpingPairConfig):
     return notional_pnl_pct, net_notional_pnl_pct, net_pnl_usdc, roundtrip_cost_ratio
 
 
+def fetch_real_close_pnl(symbol, fallback_pnl):
+    """
+    Tente de récupérer le closedPnl réel + frais après une clôture.
+    Retourne (net_pnl_usdc, fee_cost_usdc).
+    Si aucun trade trouvé ou erreur → (fallback_pnl, 0.0) → la logique appelante déduira les frais estimés.
+    """
+    if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
+        return fallback_pnl, 0.0
+    try:
+        time.sleep(0.8)  # attente propagation fills
+        dex_key = _dex_key_for_symbol(symbol)
+        params = {"dex": dex_key} if dex_key else {}
+        try:
+            trades = call_with_429_retry(
+                exchange.fetch_my_trades,
+                symbol,
+                limit=5,
+                params=params,
+                max_retries=1,
+                base_delay=2.0,
+            )
+        except TypeError:
+            trades = call_with_429_retry(
+                exchange.fetch_my_trades,
+                symbol,
+                limit=5,
+                max_retries=1,
+                base_delay=2.0,
+            )
+        if not trades:
+            return fallback_pnl, 0.0
+
+        # Parcourir du plus récent au plus ancien, s'arrêter au premier "Close"
+        for tr in reversed(trades):
+            info = tr.get("info") or {}
+            direction = str(info.get("dir") or tr.get("dir") or "").lower()
+            if "open" in direction:
+                continue
+            closed_pnl_raw = tr.get("realizedPnl")
+            if closed_pnl_raw is None:
+                closed_pnl_raw = info.get("closedPnl")
+            if closed_pnl_raw is None:
+                closed_pnl_raw = info.get("realizedPnl")
+            if closed_pnl_raw is None:
+                continue
+            fee_cost = 0.0
+            fee_obj = tr.get("fee") or {}
+            if fee_obj.get("cost") is not None:
+                fee_cost = abs(float(fee_obj.get("cost") or 0.0))
+            net = float(closed_pnl_raw) - fee_cost
+            return net, fee_cost
+
+        return fallback_pnl, 0.0
+    except Exception as e:
+        print(f"⚠️ Impossible de récupérer closedPnl réel sur {symbol}: {e}", flush=True)
+        return fallback_pnl, 0.0
+
+
 def parse_raw_position(pos):
     contracts = abs(float(pos.get("contracts") or 0.0))
     if contracts <= 0:
@@ -866,6 +1001,7 @@ def sync_external_closures(missing_symbols: list[str]):
     """
     Synchronise le PnL journalier et les compteurs lorsqu'une position suivie
     disparaît hors de close_position (ex: TP/SL natif exécuté ou clôture manuelle).
+    CORRIGÉ : ne saute plus les closedPnl = 0.0, ignore explicitement les fills d'ouverture.
     """
     global daily_losses, consecutive_losses, daily_realized_pnl_usdc
 
@@ -909,19 +1045,32 @@ def sync_external_closures(missing_symbols: list[str]):
                     seen_trade_ids.add(tid)
 
                 info = tr.get("info") or {}
-                closed_pnl_raw = (
-                    tr.get("realizedPnl")
-                    or info.get("closedPnl")
-                    or info.get("realizedPnl")
-                )
+                direction = str(info.get("dir") or tr.get("dir") or "").lower()
+                # Ignorer explicitement les ouvertures
+                if "open" in direction:
+                    continue
+                # Ne traiter que les clôtures/liquidations
+                if "close" not in direction and "liquidation" not in direction and "settle" not in direction:
+                    # fallback : si dir absent, exiger un closedPnl explicite
+                    if "dir" in info or "dir" in tr:
+                        continue
+
+                # FIX : ne plus utiliser `or` (0.0 est falsy)
+                closed_pnl_raw = tr.get("realizedPnl")
+                if closed_pnl_raw is None:
+                    closed_pnl_raw = info.get("closedPnl")
+                if closed_pnl_raw is None:
+                    closed_pnl_raw = info.get("realizedPnl")
+                if closed_pnl_raw is None:
+                    continue
+
                 fee_cost = 0.0
                 fee_obj = tr.get("fee") or {}
                 if fee_obj.get("cost") is not None:
-                    fee_cost = float(fee_obj.get("cost") or 0.0)
+                    fee_cost = abs(float(fee_obj.get("cost") or 0.0))
 
-                if closed_pnl_raw is not None:
-                    realized_delta += float(closed_pnl_raw) - fee_cost
-                    new_trades_found += 1
+                realized_delta += float(closed_pnl_raw) - fee_cost
+                new_trades_found += 1
 
             if new_trades_found > 0:
                 with state_lock:
@@ -940,6 +1089,7 @@ def sync_external_closures(missing_symbols: list[str]):
                 )
                 print(sync_msg, flush=True)
                 log_event(sync_msg, is_trade=True)
+                save_daily_state()
         except Exception as e:
             print(f"⚠️ Note: sync clôture externe impossible sur {sym}: {e}", flush=True)
 
@@ -1148,11 +1298,15 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
 
 
 def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_bar_ts=None):
+    """
+    Ferme la position et met à jour les compteurs journaliers avec le PnL NET (frais réels déduits).
+    """
     global daily_losses, consecutive_losses, daily_realized_pnl_usdc
 
     side = pos["side"]
     contracts = float(pos["contracts"])
     spot_mode = is_spot_symbol(symbol)
+    cfg = PAIR_CONFIGS.get(symbol) or next(iter(PAIR_CONFIGS.values()))
 
     try:
         if DRY_RUN:
@@ -1170,6 +1324,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                 info_msg = f"ℹ️ Position {symbol} déjà clôturée sur Hyperliquid (synchronisation état effectuée)."
                 print(info_msg, flush=True)
                 log_event(info_msg, is_trade=False)
+                save_daily_state()
                 return info_msg
 
             contracts = float(live_pos["contracts"])
@@ -1196,16 +1351,38 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                     info_msg = f"ℹ️ Position {symbol} déjà fermée à l'instant sur Hyperliquid (reduceOnly ignoré)."
                     print(info_msg, flush=True)
                     log_event(info_msg, is_trade=False)
+                    save_daily_state()
                     return info_msg
                 raise
+
+        # --- CALCUL PnL NET RÉEL (frais déduits) ---
+        net_real_pnl = real_pnl_usdc
+        used_fee = 0.0
+        fee_source = "estimation"
+
+        if not DRY_RUN:
+            fetched_net, fetched_fee = fetch_real_close_pnl(symbol, fallback_pnl=real_pnl_usdc)
+            if fetched_fee > 0.0 or fetched_net != real_pnl_usdc:
+                net_real_pnl = fetched_net
+                used_fee = fetched_fee
+                fee_source = "réel"
+
+        if fee_source == "estimation":
+            notional_est = float(pos.get("notional") or 0.0)
+            if notional_est <= 0:
+                notional_est = contracts * price
+            roundtrip_cost_ratio = 2.0 * (float(cfg.taker_fee or 0.0) + float(cfg.slippage_pct or 0.0))
+            used_fee = notional_est * roundtrip_cost_ratio
+            net_real_pnl = real_pnl_usdc - used_fee
 
         direction_label = "LONG" if side == "long" else "SHORT"
         with state_lock:
             active_position_meta.pop(symbol, None)
             if closed_bar_ts is not None:
                 last_trade_bar_ts[symbol] = closed_bar_ts
-            daily_realized_pnl_usdc += real_pnl_usdc
-            if real_pnl_usdc < 0:
+            # FIX : on ajoute le NET au compteur journalier (pas le brut unrealized)
+            daily_realized_pnl_usdc += net_real_pnl
+            if net_real_pnl < 0:
                 daily_losses += 1
                 consecutive_losses += 1
             else:
@@ -1216,12 +1393,15 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         prefix = "🧪 [DRY_RUN] " if DRY_RUN else ""
         msg = (
             f"{prefix}🔒 CLÔTURE {direction_label} ({reason}) sur {symbol}\n"
-            f"Taille: {contracts} | Prix estimé: {price}$ | PnL réel: {pnl_pct * 100:+.2f}% ({real_pnl_usdc:+.4f} USDC)\n"
-            f"PnL jour: {pnl_day_now:+.2f} USDC | Pertes enregistrées jour: {losses_now}"
+            f"Taille: {contracts} | Prix estimé: {price}$ | "
+            f"PnL brut: {real_pnl_usdc:+.4f} USDC | Frais ({fee_source}): -{used_fee:.4f} USDC | "
+            f"PnL NET: {net_real_pnl:+.4f} USDC ({pnl_pct * 100:+.2f}%)\n"
+            f"PnL jour net: {pnl_day_now:+.2f} USDC | Pertes enregistrées jour: {losses_now}"
         )
         print(msg, flush=True)
         log_event(
-            f"{prefix}FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | PnL: {pnl_pct*100:+.2f}% ({real_pnl_usdc:+.4f} USDC)",
+            f"{prefix}FERMETURE {direction_label} ({reason}) {symbol} @ {price}$ | "
+            f"Brut {real_pnl_usdc:+.4f} → NET {net_real_pnl:+.4f} USDC (frais {used_fee:.4f}, {fee_source})",
             is_trade=True,
         )
         send_telegram_message(msg)
@@ -1236,6 +1416,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             print(f"⚠️ Erreur d'envoi au cerveau (clôture) : {e}", flush=True)
         # ------------------------
 
+        save_daily_state()
         return f"🔒 Position {direction_label} clôturée ({reason}) sur {symbol}"
 
     except Exception as e:
@@ -1624,6 +1805,16 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
+        # NOUVEAU : filtre ATR% minimum (anti fee-bleeding)
+        if cfg.min_atr_pct > 0 and atr_pct < cfg.min_atr_pct:
+            line = (
+                f"🧊 ATR% trop faible ({atr_pct*100:.3f}% < {cfg.min_atr_pct*100:.3f}%) sur {symbol} "
+                f"| {setup_label} | {diag_summary}"
+            )
+            analysis["status"] = "ATR% faible"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
         if adx < cfg.min_adx:
             line = f"😴 ADX faible ({adx:.1f} < {cfg.min_adx:.1f}) sur {symbol} | {setup_label} | {diag_summary}"
             analysis["status"] = "ADX insuffisant"
@@ -1701,6 +1892,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 if not spot_mode:
                     total_open_positions += 1
                 msg = f"🧪 [DRY_RUN] ENTRÉE LONG [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
+                save_daily_state()
             else:
                 params = {"slippage": MARKET_SLIPPAGE}
                 if dex_key:
@@ -1738,506 +1930,3 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     daily_trades += 1
                 if not spot_mode:
                     total_open_positions += 1
-                    free_usdc = max(0.0, free_usdc - required_margin)
-                    used_margin_usdc += required_margin
-
-                msg = (
-                    f"⚡ ORDRE LONG EXÉCUTÉ [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {avg_px}$\n"
-                    f"Taille: {active_amt} (~{active_amt * avg_px:.2f} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x\n"
-                    f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%){prot_txt}"
-                )
-
-            exec_px = live_price if DRY_RUN else avg_px
-            exec_amt = amount if DRY_RUN else active_amt
-            log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {exec_px}$ | Taille {exec_amt} (~{exec_amt * exec_px:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
-            send_telegram_message(msg)
-
-            # --- ENVOI AU CERVEAU ---
-            try:
-                free_now, total_now = get_free_and_total_usdc()
-                balance_to_send = total_now if total_now else free_now
-                envoyer_au_cerveau("BUY", symbol, f"Scalp LONG @ {exec_px}$", balance_to_send)
-            except Exception as e:
-                print(f"⚠️ Erreur d'envoi au cerveau (Long) : {e}", flush=True)
-            # ------------------------
-
-            analysis["status"] = "Trade LONG ouvert"
-            analysis["detail"] = msg
-            return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        if short_setup:
-            sl_raw = live_price * (1.0 + sl_dist_ratio)
-            tp_raw = live_price * (1.0 - tp_dist_ratio)
-            sl_val = float(exchange.price_to_precision(symbol, sl_raw)) if not DRY_RUN else round(sl_raw, 6)
-            tp_val = float(exchange.price_to_precision(symbol, tp_raw)) if not DRY_RUN else round(tp_raw, 6)
-
-            if DRY_RUN:
-                with state_lock:
-                    dry_run_positions[symbol] = {
-                        "side": "short",
-                        "contracts": amount,
-                        "entry_price": live_price,
-                        "margin_used": required_margin,
-                    }
-                    active_position_meta[symbol] = {
-                        "side": "short",
-                        "entry_price": live_price,
-                        "entry_bar_ts": closed_bar_ts,
-                        "peak_price": live_price,
-                        "trough_price": live_price,
-                        "initial_sl_price": sl_val,
-                    }
-                    last_trade_bar_ts[symbol] = closed_bar_ts
-                    daily_trades += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-                total_open_positions += 1
-                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
-            else:
-                params = {"slippage": MARKET_SLIPPAGE}
-                if dex_key:
-                    params["dex"] = dex_key
-                order_resp = call_with_429_retry(exchange.create_order, symbol, "market", "sell", amount, live_price, params=params)
-                if not order_resp or (not order_resp.get("id") and not order_resp.get("info")):
-                    line = f"⚠️ Ordre SHORT non confirmé sur {symbol}"
-                    analysis["status"] = "Ordre non confirmé"
-                    analysis["detail"] = line
-                    return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-                avg_px = float(order_resp.get("average") or order_resp.get("price") or live_price)
-                if avg_px <= 0:
-                    avg_px = live_price
-                filled_amt = float(order_resp.get("filled") or 0.0)
-                active_amt = filled_amt if filled_amt > 0 else amount
-
-                if abs(avg_px - live_price) / max(live_price, 1e-9) > 1e-6:
-                    sl_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 + sl_dist_ratio)))
-                    tp_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 - tp_dist_ratio)))
-
-                prot_tags = place_protection_orders(symbol, "short", active_amt, sl_val, tp_val, spot_mode)
-                prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
-
-                with state_lock:
-                    active_position_meta[symbol] = {
-                        "side": "short",
-                        "entry_price": avg_px,
-                        "entry_bar_ts": closed_bar_ts,
-                        "peak_price": max(avg_px, live_price),
-                        "trough_price": min(avg_px, live_price),
-                        "initial_sl_price": sl_val,
-                    }
-                    last_trade_bar_ts[symbol] = closed_bar_ts
-                    daily_trades += 1
-                total_open_positions += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-
-                msg = (
-                    f"⚡ ORDRE SHORT EXÉCUTÉ [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {avg_px}$\n"
-                    f"Taille: {active_amt} (~{active_amt * avg_px:.2f} USDC @ {eff_leverage}x) | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x\n"
-                    f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%){prot_txt}"
-                )
-
-            exec_px = live_price if DRY_RUN else avg_px
-            exec_amt = amount if DRY_RUN else active_amt
-            log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {exec_px}$ | Taille {exec_amt} (~{exec_amt * exec_px:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
-            send_telegram_message(msg)
-
-            # --- ENVOI AU CERVEAU ---
-            try:
-                free_now, total_now = get_free_and_total_usdc()
-                balance_to_send = total_now if total_now else free_now
-                envoyer_au_cerveau("SELL", symbol, f"Scalp SHORT @ {exec_px}$", balance_to_send)
-            except Exception as e:
-                print(f"⚠️ Erreur d'envoi au cerveau (Short) : {e}", flush=True)
-            # ------------------------
-
-            analysis["status"] = "Trade SHORT ouvert"
-            analysis["detail"] = msg
-            return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        line = f"⚪ Veille {symbol} [{cfg.base_tf}] | Prix: {live_price}$ | RSI7: {rsi7:.1f} | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x | {setup_label} | {diag_summary}"
-        analysis["status"] = "Veille (aucun trade)"
-        analysis["detail"] = line
-        return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-    except Exception as e:
-        line = f"❌ Erreur sur {symbol}: {e}"
-        analysis["detail"] = line
-        print(line, flush=True)
-        log_event(line, is_trade=False)
-        if is_429_error(e):
-            time.sleep(8.0)
-        return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-
-def bot_loop():
-    global daily_trades, daily_losses, consecutive_losses, daily_realized_pnl_usdc, daily_start_equity
-    global current_day, last_scan_utc, scan_phase, last_free_usdc
-
-    mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
-    with state_lock:
-        scan_phase = "Résolution symboles & leviers..."
-    log_event(f"Démarrage du bot ({mode_label}) - Scalping 24/24 (max {MAX_TOTAL_POSITIONS} trades / {UNIFORM_NOTIONAL}$ / marge max {MAX_MARGIN_USAGE_PCT:.0f}%)", is_trade=False)
-
-    resolve_paxg_symbol()
-
-    with state_lock:
-        initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
-    for crypto in initial_symbols:
-        cfg = PAIR_CONFIGS.get(crypto)
-        lev = cfg.leverage if cfg else LEVERAGE
-        set_initial_leverage(crypto, lev)
-        time.sleep(1.0)
-
-    _, initial_eq = get_free_and_total_usdc()
-    with state_lock:
-        daily_start_equity = initial_eq
-
-    while True:
-        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        with state_lock:
-            last_scan_utc = now_str
-            scan_phase = "Scan en cours..."
-
-        today = pd.Timestamp.now("UTC").date()
-        with state_lock:
-            if today != current_day:
-                current_day = today
-                daily_trades = 0
-                daily_losses = 0
-                consecutive_losses = 0
-                daily_realized_pnl_usdc = 0.0
-                daily_start_equity = None
-
-        if daily_start_equity is None:
-            _, eq_now = get_free_and_total_usdc()
-            with state_lock:
-                daily_start_equity = eq_now
-
-        free_usdc, total_eq = get_free_and_total_usdc()
-        equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
-        time.sleep(0.5)
-        positions_snapshot = fetch_positions_snapshot()
-        total_open_positions = len(positions_snapshot)
-        used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
-        stop_hit, stop_reason = is_daily_stop_hit()
-        if stop_hit and CLOSE_POSITIONS_ON_DAILY_SL and positions_snapshot:
-            for sym, p in list(positions_snapshot.items()):
-                cfg_p = PAIR_CONFIGS.get(sym) or next(iter(PAIR_CONFIGS.values()))
-                lev_p = 1 if is_spot_symbol(sym) else max(cfg_p.leverage, LEVERAGE, 1)
-                px_p = get_current_price(sym, p.get("entry_price"), fetch_ticker_allowed=True)
-                pnl_pct_p, pnl_usdc_p = compute_real_pnl_usdc(p, px_p, leverage=lev_p)
-                close_position(sym, {**p, "pnl_pct": pnl_pct_p, "pnl_usdc": pnl_usdc_p}, stop_reason, px_p, pnl_pct_p, pnl_usdc_p)
-            positions_snapshot = fetch_positions_snapshot()
-            total_open_positions = len(positions_snapshot)
-            used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
-
-        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-
-        with state_lock:
-            last_scan_utc = now_str
-            last_free_usdc = free_usdc
-            losses_now = daily_losses
-            trades_now = daily_trades
-            pnl_day_now = daily_realized_pnl_usdc
-            scan_symbols = list(cryptos)
-
-        print(
-            f"\n--- Scan Scalping [{mode_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
-            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/{MAX_TOTAL_POSITIONS} | "
-            f"Mise: {UNIFORM_NOTIONAL:.0f} | Trades jour: {trades_now} | PnL jour: {pnl_day_now:+.2f} USDC | "
-            f"Pertes jour: {losses_now} ({stop_reason if stop_hit else 'sans blocage'}) ---",
-            flush=True,
-        )
-
-        for crypto in scan_symbols:
-            with state_lock:
-                scan_phase = f"Analyse {crypto}..."
-            line, free_usdc, total_open_positions, used_margin_usdc, analysis = check_signal(
-                crypto,
-                free_usdc=free_usdc,
-                equity_ref=equity_ref,
-                daily_stop_active=stop_hit,
-                total_open_positions=total_open_positions,
-                positions_snapshot=positions_snapshot,
-                used_margin_usdc=used_margin_usdc,
-            )
-            print(line, flush=True)
-            with state_lock:
-                last_scan_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-                last_pair_lines[crypto] = line
-                last_pair_analysis[crypto] = analysis
-                last_free_usdc = free_usdc
-            time.sleep(PAIR_SLEEP_SECONDS)
-
-        with state_lock:
-            scan_time_done = last_scan_utc or now_str
-            trades_done = daily_trades
-            pnl_done = daily_realized_pnl_usdc
-            losses_done = daily_losses
-            scan_pairs_payload = []
-            for sym in scan_symbols:
-                item = dict(last_pair_analysis.get(sym) or {"symbol": sym})
-                item["line"] = last_pair_lines.get(sym, "")
-                scan_pairs_payload.append(item)
-
-        envoyer_scan_au_cerveau(
-            now_str=scan_time_done,
-            free_usdc=free_usdc,
-            used_margin_usdc=used_margin_usdc,
-            total_open_positions=total_open_positions,
-            trades_now=trades_done,
-            pnl_day_now=pnl_done,
-            losses_now=losses_done,
-            pair_results=scan_pairs_payload,
-        )
-
-        with state_lock:
-            scan_phase = f"Pause {LOOP_INTERVAL}s..."
-        time.sleep(LOOP_INTERVAL)
-
-
-def start_bot_thread_once():
-    global bot_thread_started
-    with state_lock:
-        if bot_thread_started:
-            return
-        bot_thread_started = True
-    threading.Thread(target=bot_loop, daemon=True).start()
-
-
-def is_authorized():
-    if not DASHBOARD_TOKEN:
-        return True
-    token = request.args.get("token") or request.headers.get("X-Dashboard-Token", "")
-    return token == DASHBOARD_TOKEN
-
-
-DASHBOARD_HTML = """
-<!doctype html>
-<html lang="fr">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-  <title>Hyperliquid Scalper</title>
-
-  <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#0f172a">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Scalper">
-  <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg">
-
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 14px; }
-    .wrap { max-width: 880px; margin: 0 auto; }
-    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
-    h1 { font-size: 1.2rem; margin: 0; }
-    .live-badge { display: inline-flex; align-items: center; gap: 6px; background: #064e3b; color: #34d399; padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: bold; }
-    .live-badge.warn { background: #78350f; color: #fbbf24; }
-    .live-dot { width: 8px; height: 8px; background-color: currentColor; border-radius: 50%; animation: pulse 1.5s infinite; }
-    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
-    .label { font-size: 0.76rem; color: #94a3b8; margin-bottom: 4px; }
-    .val { font-size: 1.05rem; font-weight: 700; }
-    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
-    .panel h2 { font-size: 0.95rem; margin: 0 0 10px; color: #e2e8f0; }
-    .pair-card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
-    .pair-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; margin-bottom: 6px; }
-    .badge { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: #334155; color: #e2e8f0; }
-    .metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 6px; }
-    .detail { font-size: 0.84rem; color: #94a3b8; }
-    .row { padding: 7px 0; border-bottom: 1px solid #334155; font-size: 0.84rem; word-break: break-word; }
-    .row:last-child { border-bottom: 0; }
-    .muted { color: #94a3b8; font-size: 0.8rem; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="top">
-      <div>
-        <h1>Hyperliquid Scalper</h1>
-        <div class="muted" id="scanTime">Dernier scan : chargement...</div>
-        <div class="muted" id="syncInfo">Synchro web : en attente...</div>
-      </div>
-      <div class="live-badge" id="liveBadge"><div class="live-dot"></div> <span id="liveText">LIVE</span></div>
-    </div>
-
-    <div class="grid">
-      <div class="card"><div class="label">Solde libre</div><div class="val" id="freeUsdc">-</div></div>
-      <div class="card"><div class="label">PnL jour</div><div class="val" id="pnlDay">-</div></div>
-      <div class="card"><div class="label">Pertes jour</div><div class="val" id="losses">-</div></div>
-      <div class="card"><div class="label">Mode blocage</div><div class="val" id="stopStatus">-</div></div>
-    </div>
-
-    <div class="panel">
-      <h2>Trades pris / clôturés (historique récent)</h2>
-      <div id="tradesList">Chargement...</div>
-    </div>
-
-    <div class="panel">
-      <h2>Analyse technique par paire (Scalping multi-TF)</h2>
-      <div id="pairsAnalysis">Chargement...</div>
-    </div>
-
-    <div class="panel">
-      <h2>Journal complet des événements</h2>
-      <div id="eventsList">Chargement...</div>
-    </div>
-  </div>
-
-  <script>
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
-        reg.update().catch(() => {});
-      }).catch(() => {});
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('token') || '';
-    const qs = token ? `token=${encodeURIComponent(token)}` : '';
-
-    function escapeHtml(str) {
-      return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
-    function fmt(v, suffix = '') {
-      return (v === null || v === undefined) ? '-' : `${escapeHtml(v)}${escapeHtml(suffix)}`;
-    }
-
-    function setSyncState(ok, text) {
-      const badge = document.getElementById('liveBadge');
-      const liveText = document.getElementById('liveText');
-      const syncInfo = document.getElementById('syncInfo');
-      if (ok) {
-        badge.classList.remove('warn');
-        liveText.textContent = 'LIVE';
-      } else {
-        badge.classList.add('warn');
-        liveText.textContent = 'ALERTE';
-      }
-      syncInfo.textContent = text;
-    }
-
-    async function loadStatus() {
-      const bust = `${qs ? qs + '&' : '?'}_t=${Date.now()}`;
-      try {
-        const res = await fetch(`/status${bust}`, { cache: 'no-store' });
-        if (!res.ok) {
-          setSyncState(false, `Erreur HTTP ${res.status} sur /status (vérifier token)`);
-          return;
-        }
-        const d = await res.json();
-        const nowLocal = new Date().toLocaleTimeString('fr-FR');
-        setSyncState(true, `Synchro web OK à ${nowLocal} | Phase : ${d.scan_phase || 'Actif'}`);
-
-        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Trades jour : ${d.daily_trades} | Max pos : ${d.max_total_positions} | Mise : ${d.uniform_notional} | Levier : ${d.leverage}x`;
-        document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
-
-        const pnl = Number(d.daily_realized_pnl_usdc || 0);
-        document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
-        document.getElementById('losses').textContent = `${d.daily_losses}`;
-        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'AUCUN BLOCAGE (24/24)';
-
-        const trades = d.recent_trades || [];
-        document.getElementById('tradesList').innerHTML = trades.length
-          ? trades.map(t => `<div class="row">${escapeHtml(t)}</div>`).join('')
-          : '<div class="row muted">Aucun trade pris ou clôturé pour le moment.</div>';
-
-        const analysisMap = d.pairs_analysis || {};
-        const pairsHtml = Object.values(analysisMap).map(a => `
-          <div class="pair-card">
-            <div class="pair-head">
-              <span>${escapeHtml(a.symbol)} — ${fmt(a.price, '$')}</span>
-              <span class="badge">${fmt(a.status)}</span>
-            </div>
-            <div class="metrics">
-              <span>RSI7: <b>${fmt(a.rsi)}</b></span>
-              <span>ADX: <b>${fmt(a.adx)}</b></span>
-              <span>Vol: <b>${fmt(a.vol_ratio, 'x')}</b></span>
-              <span>ATR: <b>${fmt(a.atr_pct, '%')}</b></span>
-              <span>EMA9/21: <b>${fmt(a.ema9)} / ${fmt(a.ema21)}</b></span>
-              <span>Setup: <b>${fmt(a.setup)}</b></span>
-            </div>
-            <div class="detail">${fmt(a.detail)}</div>
-          </div>
-        `).join('');
-        document.getElementById('pairsAnalysis').innerHTML = pairsHtml || '<div class="row">Aucune donnée</div>';
-
-        const events = d.recent_events || [];
-        document.getElementById('eventsList').innerHTML = events.length
-          ? events.map(ev => `<div class="row">${escapeHtml(ev)}</div>`).join('')
-          : '<div class="row muted">Aucun événement enregistré.</div>';
-      } catch (e) {
-        setSyncState(false, `Erreur réseau /status : ${e.message || e}`);
-      }
-    }
-
-    loadStatus();
-    setInterval(loadStatus, 2000);
-  </script>
-</body>
-</html>
-"""
-
-
-@app.route("/")
-def home():
-    start_bot_thread_once()
-    if not is_authorized():
-        return "Accès refusé", 401
-    return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
-
-
-@app.route("/dashboard")
-def dashboard():
-    start_bot_thread_once()
-    if not is_authorized():
-        return "Accès refusé", 401
-    return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
-
-
-@app.route("/status")
-def status():
-    start_bot_thread_once()
-    if not is_authorized():
-        return jsonify({"error": "unauthorized"}), 401
-    stop_hit, stop_reason = is_daily_stop_hit()
-    with state_lock:
-        payload = {
-            "pairs": list(cryptos),
-            "leverage": LEVERAGE,
-            "max_total_positions": MAX_TOTAL_POSITIONS,
-            "uniform_notional": UNIFORM_NOTIONAL,
-            "free_usdc": round(last_free_usdc, 2),
-            "last_scan_utc": last_scan_utc,
-            "scan_phase": scan_phase,
-            "daily_trades": daily_trades,
-            "max_daily_trades": MAX_DAILY_TRADES,
-            "daily_losses": daily_losses,
-            "max_daily_losses": MAX_DAILY_LOSSES,
-            "daily_realized_pnl_usdc": round(daily_realized_pnl_usdc, 4),
-            "daily_start_equity": daily_start_equity,
-            "daily_stop_active": stop_hit,
-            "daily_stop_reason": stop_reason,
-            "pairs_status": dict(last_pair_lines),
-            "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
-            "recent_trades": list(recent_trades),
-            "recent_events": list(recent_events),
-        }
-    return jsonify(payload), 200, {"Cache-Control": "no-store"}
-
-
-start_bot_thread_once()
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
