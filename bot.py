@@ -43,7 +43,6 @@ BRAIN_URL = os.environ.get("BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "false").lower() == "true"
-# slippage réduit (0.10%) pour éviter les fills trop loin du prix
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
@@ -52,7 +51,19 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
 
-# Ajustements fréquence (entrées assouplies) & sécurisation gains/capital (sorties plus patientes)
+# === OPTION B+C : BTC uniquement + entrées maker ===
+USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "true").lower() == "true"
+MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "8.0"))
+MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.0005"))
+
+# === Journal CSV des trades ===
+TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
+
+# === Circuit breaker réseau ===
+MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
+ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
+
+# Ajustements fréquence & sécurisation
 VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "0.65"))
 COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
 TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
@@ -61,17 +72,17 @@ REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "false").lower()
 EARLY_EXIT_ON_TREND_BREAK_DEFAULT = os.environ.get("EARLY_EXIT_ON_TREND_BREAK", "false").lower() == "true"
 DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "48"))
 
-# Suivi des pertes (0 / 0.0 = désactivé par défaut ; actif dès qu'une limite > 0 est définie)
+# Suivi des pertes
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
 MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "0.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "false").lower() == "true"
 
-# Persistance locale de l'état journalier (survit aux redémarrages Render intra-jour)
+# Persistance locale de l'état journalier
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
-# Périodes indicateurs & seuils communs (assouplis pour éviter de rater les setups)
+# Périodes indicateurs & seuils communs
 EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
@@ -89,7 +100,7 @@ PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
 @dataclass
 class ScalpingPairConfig:
     symbol: str
-    asset_class: str  # "major", "alt", "metal"
+    asset_class: str
     base_tf: str
     htf_tf: str
     htf_ema_period: int
@@ -110,10 +121,10 @@ class ScalpingPairConfig:
     utc_start_hour: int
     utc_end_hour: int
     taker_fee: float = 0.00045
-    slippage_pct: float = 0.0005  # aligné avec MARKET_SLIPPAGE réel (0.05%)
+    slippage_pct: float = 0.0005
     min_hold_bars: int = 0
     min_atr_abs: float = 0.0
-    min_atr_pct: float = 0.0  # NOUVEAU : filtre ATR% minimum (anti fee-bleeding)
+    min_atr_pct: float = 0.0
     rsi_long_max: float | None = None
     rsi_short_min: float | None = None
     rsi_lookback: int | None = None
@@ -149,11 +160,10 @@ def _make_pair_cfg(
     early_exit_on_trend_break: bool | None = None,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    # Trailing patient : activation tardive, distance large pour éviter sorties sur bruit
-    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(1.60, trailing_activate_mult)
-    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.30, trailing_dist_mult)
+    # Trailing TRÈS patient : n'active qu'après 2.2 ATR de profit, distance 1.8 ATR
+    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(2.20, trailing_activate_mult)
+    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.80, trailing_dist_mult)
 
-    # Entrées moins restrictives : volume et cooldown plus souples, ADX minimum abaissé à 12
     tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
     tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
     tuned_max_hold = max(max_hold_bars, DEFAULT_MAX_HOLD_BARS)
@@ -161,7 +171,6 @@ def _make_pair_cfg(
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
     early_exit = EARLY_EXIT_ON_TREND_BREAK_DEFAULT if early_exit_on_trend_break is None else early_exit_on_trend_break
 
-    # Buffer BE minimum 0.25% (roundtrip réel ≈ 0.19%) pour ne jamais sortir sous les frais
     tuned_fee_buffer = max(0.0025, fee_buffer_pct)
 
     return ScalpingPairConfig(
@@ -205,8 +214,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         htf_tf="15m",
         atr_sl_mult=1.20,
         atr_tp_mult=3.5,
-        trailing_activate_mult=1.80,
-        trailing_dist_mult=1.40,
+        trailing_activate_mult=2.20,
+        trailing_dist_mult=1.80,
         fee_buffer_pct=0.0028,
         min_adx=13.5,
         max_pullback_pct=0.0110,
@@ -214,66 +223,11 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         cooldown_bars=3,
         max_hold_bars=48,
         min_hold_bars=3,
-        min_atr_pct=0.0015,  # 0.15% ATR min (évite marchés morts)
-    ),
-    "SOL/USDC:USDC": _make_pair_cfg(
-        symbol="SOL/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.25,
-        atr_tp_mult=3.8,
-        trailing_activate_mult=1.90,
-        trailing_dist_mult=1.50,
-        fee_buffer_pct=0.0030,
-        min_adx=14.0,
-        max_pullback_pct=0.0160,
-        vol_mult=0.70,
-        cooldown_bars=3,
-        max_hold_bars=48,
-        min_hold_bars=3,
-        min_atr_pct=0.0025,  # 0.25% ATR min
-    ),
-    "XRP/USDC:USDC": _make_pair_cfg(
-        symbol="XRP/USDC:USDC",
-        asset_class="alt",
-        htf_tf="15m",
-        atr_sl_mult=1.20,
-        atr_tp_mult=3.5,
-        trailing_activate_mult=1.80,
-        trailing_dist_mult=1.40,
-        fee_buffer_pct=0.0028,
-        min_adx=13.5,
-        max_pullback_pct=0.0130,
-        vol_mult=0.65,
-        cooldown_bars=3,
-        max_hold_bars=48,
-        min_hold_bars=3,
-        min_atr_pct=0.0020,  # 0.20% ATR min
-    ),
-    PAXG_PLACEHOLDER: _make_pair_cfg(
-        symbol=PAXG_PLACEHOLDER,
-        asset_class="metal",
-        htf_tf="15m",
-        atr_sl_mult=1.20,
-        atr_tp_mult=3.5,
-        trailing_activate_mult=1.75,
-        trailing_dist_mult=1.35,
-        fee_buffer_pct=0.0028,
-        min_adx=13.0,
-        max_pullback_pct=0.0110,
-        vol_mult=0.60,
-        cooldown_bars=3,
-        max_hold_bars=60,
-        min_hold_bars=3,
-        min_atr_abs=0.0,
-        min_atr_pct=0.0010,  # 0.10% ATR min (or peu volatil)
-        rsi_long_max=52.0,
-        rsi_short_min=48.0,
-        rsi_lookback=6,
+        min_atr_pct=0.0015,
     ),
 }
 
-cryptos = list(PAIR_CONFIGS.keys())
+cryptos = [s for s in PAIR_CONFIGS.keys() if PAIR_CONFIGS[s].enabled]
 
 daily_trades = 0
 daily_losses = 0
@@ -286,6 +240,7 @@ scan_phase = "Initialisation..."
 last_free_usdc = 0.0
 loop_start_ts_ms = int(pd.Timestamp.now("UTC").timestamp() * 1000)
 seen_trade_ids: set[str] = set()
+consecutive_network_errors = 0
 
 last_trade_bar_ts = {sym: None for sym in cryptos}
 active_position_meta = {}
@@ -336,10 +291,7 @@ def call_with_429_retry(fn, *args, max_retries=3, base_delay=4.0, **kwargs):
             raise
 
 
-# --- PERSISTANCE ÉTAT JOURNALIER ---
-
 def save_daily_state():
-    """Sauvegarde l'état journalier sur disque pour survivre aux redémarrages Render."""
     try:
         state = {
             "current_day": str(current_day),
@@ -359,7 +311,6 @@ def save_daily_state():
 
 
 def load_daily_state():
-    """Restaure l'état journalier si le fichier existe et concerne le jour courant."""
     global current_day, daily_trades, daily_losses, consecutive_losses
     global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts
     try:
@@ -476,6 +427,26 @@ def log_event(message, is_trade=False):
             recent_trades.appendleft(entry)
 
 
+def append_trade_to_csv(symbol, side, entry_price, exit_price, contracts, notional,
+                         gross_pnl, fee_paid, net_pnl, fee_source, reason, exit_bar_ts=None):
+    """Enregistre chaque trade clôturé dans un CSV pour analyse ultérieure."""
+    try:
+        file_exists = os.path.exists(TRADES_LOG_FILE)
+        with open(TRADES_LOG_FILE, "a", newline="") as f:
+            if not file_exists:
+                f.write(
+                    "timestamp_utc,symbol,side,entry_price,exit_price,contracts,notional,"
+                    "gross_pnl_usdc,fee_usdc,net_pnl_usdc,fee_source,reason,exit_bar_ts\n"
+                )
+            now = pd.Timestamp.now("UTC").isoformat()
+            f.write(
+                f"{now},{symbol},{side},{entry_price},{exit_price},{contracts},{notional:.4f},"
+                f"{gross_pnl:.4f},{fee_paid:.4f},{net_pnl:.4f},{fee_source},{reason},{exit_bar_ts or ''}\n"
+            )
+    except Exception as e:
+        print(f"⚠️ Impossible d'écrire dans {TRADES_LOG_FILE}: {e}", flush=True)
+
+
 def send_telegram_message(message):
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         try:
@@ -486,10 +457,6 @@ def send_telegram_message(message):
 
 
 def envoyer_au_cerveau(action, coin, reason, balance):
-    """
-    Envoie un événement au dashboard central BrainBot.
-    action : "BUY", "SELL" ou "STOP"
-    """
     if not BRAIN_URL:
         return
     payload = {
@@ -514,9 +481,6 @@ def envoyer_scan_au_cerveau(
     losses_now,
     pair_results,
 ):
-    """
-    Envoie l'état du scan complet (solde + paires analysées) au Cerveau.
-    """
     if not BRAIN_URL:
         return
     scan_url = BRAIN_URL.replace("/webhook", "/scan") if BRAIN_URL.endswith("/webhook") else BRAIN_URL
@@ -818,7 +782,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     rsi_short_floor = cfg.rsi_short_min if cfg.rsi_short_min is not None else RSI_SHORT_MIN
     rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
-    # Rebond assoupli : prise en compte de la zone de repli récente ou d'un léger retournement RSI
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
         & (df["RSI_7"] <= rsi_long_cap + 15.0)
@@ -915,15 +878,10 @@ def compute_notional_net_pnl(pos, pnl_usdc: float, cfg: ScalpingPairConfig):
 
 
 def fetch_real_close_pnl(symbol, fallback_pnl):
-    """
-    Tente de récupérer le closedPnl réel + frais après une clôture.
-    Retourne (net_pnl_usdc, fee_cost_usdc).
-    Si aucun trade trouvé ou erreur → (fallback_pnl, 0.0) → la logique appelante déduira les frais estimés.
-    """
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         return fallback_pnl, 0.0
     try:
-        time.sleep(0.8)  # attente propagation fills
+        time.sleep(0.8)
         dex_key = _dex_key_for_symbol(symbol)
         params = {"dex": dex_key} if dex_key else {}
         try:
@@ -946,7 +904,6 @@ def fetch_real_close_pnl(symbol, fallback_pnl):
         if not trades:
             return fallback_pnl, 0.0
 
-        # Parcourir du plus récent au plus ancien, s'arrêter au premier "Close"
         for tr in reversed(trades):
             info = tr.get("info") or {}
             direction = str(info.get("dir") or tr.get("dir") or "").lower()
@@ -998,11 +955,6 @@ def parse_raw_position(pos):
 
 
 def sync_external_closures(missing_symbols: list[str]):
-    """
-    Synchronise le PnL journalier et les compteurs lorsqu'une position suivie
-    disparaît hors de close_position (ex: TP/SL natif exécuté ou clôture manuelle).
-    CORRIGÉ : ne saute plus les closedPnl = 0.0, ignore explicitement les fills d'ouverture.
-    """
     global daily_losses, consecutive_losses, daily_realized_pnl_usdc
 
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS or not missing_symbols:
@@ -1046,16 +998,12 @@ def sync_external_closures(missing_symbols: list[str]):
 
                 info = tr.get("info") or {}
                 direction = str(info.get("dir") or tr.get("dir") or "").lower()
-                # Ignorer explicitement les ouvertures
                 if "open" in direction:
                     continue
-                # Ne traiter que les clôtures/liquidations
                 if "close" not in direction and "liquidation" not in direction and "settle" not in direction:
-                    # fallback : si dir absent, exiger un closedPnl explicite
                     if "dir" in info or "dir" in tr:
                         continue
 
-                # FIX : ne plus utiliser `or` (0.0 est falsy)
                 closed_pnl_raw = tr.get("realizedPnl")
                 if closed_pnl_raw is None:
                     closed_pnl_raw = info.get("closedPnl")
@@ -1248,6 +1196,7 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
     if dex_key:
         base_params["dex"] = dex_key
 
+    # === SL : market (sortie rapide) ===
     sl_attempts = [
         ("stopLoss", "market", close_side, amount, None, {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price}),
         ("stopLoss", "market", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price, "stopPrice": sl_price}),
@@ -1264,16 +1213,23 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
             sl_errors.append(str(exc))
             continue
 
+    # === TP : LIMIT MAKER en priorité (0.015% au lieu de 0.045%) ===
     tp_attempts = [
+        ("limit", "limit", close_side, amount, tp_price, {**base_params, "postOnly": True}),
         ("takeProfit", "market", close_side, amount, None, {**base_params, "takeProfitPrice": tp_price, "triggerPrice": tp_price}),
         ("takeProfit", "market", close_side, amount, tp_price, {**base_params, "triggerPrice": tp_price}),
     ]
     tp_errors = []
+    tp_maker_ok = False
     for otype, omode, oside, oamt, opx, oparams in tp_attempts:
         try:
             resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
             if resp and (resp.get("id") or resp.get("info")):
-                placed.append(f"TP@{tp_price}")
+                if otype == "limit":
+                    placed.append(f"TP-mk@{tp_price}")
+                    tp_maker_ok = True
+                else:
+                    placed.append(f"TP@{tp_price}")
                 break
         except Exception as exc:
             tp_errors.append(str(exc))
@@ -1291,16 +1247,130 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
 
     if not any(tag.startswith("SL@") for tag in placed) and sl_errors:
         log_event(f"ℹ️ SL natif non posé sur {symbol} (suivi en boucle actif): {sl_errors[-1][:100]}", is_trade=False)
-    if not any(tag.startswith("TP@") for tag in placed) and tp_errors:
+    if not any(tag.startswith("TP") for tag in placed) and tp_errors:
         log_event(f"ℹ️ TP natif non posé sur {symbol} (suivi en boucle actif): {tp_errors[-1][:100]}", is_trade=False)
+    if not tp_maker_ok and any(tag.startswith("TP@") for tag in placed):
+        log_event(f"ℹ️ TP limit maker refusé sur {symbol} → fallback market (frais taker)", is_trade=False)
 
     return placed
 
 
+def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=None):
+    if DRY_RUN:
+        return True, price, amount, None
+
+    timeout_sec = timeout_sec if timeout_sec is not None else MAKER_ENTRY_TIMEOUT_SEC
+    offset = MAKER_ENTRY_OFFSET_PCT
+
+    if side == "long":
+        raw_px = price * (1.0 - offset)
+    else:
+        raw_px = price * (1.0 + offset)
+
+    try:
+        limit_px = float(exchange.price_to_precision(symbol, raw_px))
+    except Exception:
+        limit_px = raw_px
+
+    order_side = "buy" if side == "long" else "sell"
+    params = {"postOnly": True}
+    if dex_key:
+        params["dex"] = dex_key
+
+    order_id = None
+    try:
+        resp = call_with_429_retry(
+            exchange.create_order, symbol, "limit", order_side, amount, limit_px, params=params
+        )
+        if not resp or (not resp.get("id") and not resp.get("info")):
+            log_event(f"ℹ️ Entrée maker {side} rejetée sur {symbol} (pas de confirmation)", is_trade=False)
+            return False, price, 0.0, None
+        order_id = resp.get("id")
+    except Exception as e:
+        msg = str(e).lower()
+        if "post only" in msg or "would take" in msg or "cross" in msg:
+            log_event(f"ℹ️ Entrée maker {side} refusée sur {symbol} (prix crossing) → signal ignoré", is_trade=False)
+        else:
+            log_event(f"⚠️ Erreur entrée maker {side} sur {symbol}: {e}", is_trade=False)
+        return False, price, 0.0, None
+
+    if not order_id:
+        return False, price, 0.0, None
+
+    start = time.time()
+    filled_amt = 0.0
+    avg_px = limit_px
+
+    while time.time() - start < timeout_sec:
+        time.sleep(1.0)
+        try:
+            fetch_params = {"dex": dex_key} if dex_key else {}
+            o = call_with_429_retry(exchange.fetch_order, order_id, symbol, params=fetch_params, max_retries=1, base_delay=1.5)
+            status = str(o.get("status") or "").lower()
+            f_amt = float(o.get("filled") or 0.0)
+            f_avg = float(o.get("average") or o.get("price") or 0.0)
+            if f_amt > 0:
+                filled_amt = f_amt
+                if f_avg > 0:
+                    avg_px = f_avg
+            if status == "closed" and filled_amt > 0:
+                return True, avg_px, filled_amt, order_id
+            if status in ("canceled", "expired", "rejected"):
+                return (filled_amt > 0), avg_px, filled_amt, order_id
+        except Exception:
+            continue
+
+    try:
+        cancel_params = {"dex": dex_key} if dex_key else {}
+        call_with_429_retry(exchange.cancel_order, order_id, symbol, params=cancel_params, max_retries=1, base_delay=1.5)
+    except Exception:
+        pass
+
+    try:
+        fetch_params = {"dex": dex_key} if dex_key else {}
+        o = call_with_429_retry(exchange.fetch_order, order_id, symbol, params=fetch_params, max_retries=1, base_delay=1.5)
+        f_amt = float(o.get("filled") or 0.0)
+        f_avg = float(o.get("average") or o.get("price") or 0.0)
+        if f_amt > 0:
+            filled_amt = f_amt
+            if f_avg > 0:
+                avg_px = f_avg
+    except Exception:
+        pass
+
+    if filled_amt > 0:
+        return True, avg_px, filled_amt, order_id
+    log_event(f"⏸️ Entrée maker {side} non remplie sur {symbol} après {timeout_sec:.1f}s → signal abandonné", is_trade=False)
+    return False, price, 0.0, order_id
+
+
+def execute_entry_order(symbol, side, amount, live_price, dex_key, spot_mode):
+    if DRY_RUN:
+        return True, live_price, amount, None, ""
+
+    if USE_MAKER_ENTRY and not spot_mode:
+        ok, avg, filled, oid = place_limit_maker_entry(symbol, side, amount, live_price, dex_key)
+        if not ok or filled <= 0:
+            return False, live_price, 0.0, oid, "Entrée maker non remplie"
+        return True, avg, filled, oid, ""
+
+    order_side = "buy" if side == "long" else "sell"
+    params = {"slippage": MARKET_SLIPPAGE}
+    if dex_key:
+        params["dex"] = dex_key
+    resp = call_with_429_retry(exchange.create_order, symbol, "market", order_side, amount, live_price, params=params)
+    if not resp or (not resp.get("id") and not resp.get("info")):
+        return False, live_price, 0.0, None, "Ordre market non confirmé"
+    avg = float(resp.get("average") or resp.get("price") or live_price)
+    if avg <= 0:
+        avg = live_price
+    filled = float(resp.get("filled") or 0.0)
+    if filled <= 0:
+        filled = amount
+    return True, avg, filled, resp.get("id"), ""
+
+
 def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_bar_ts=None):
-    """
-    Ferme la position et met à jour les compteurs journaliers avec le PnL NET (frais réels déduits).
-    """
     global daily_losses, consecutive_losses, daily_realized_pnl_usdc
 
     side = pos["side"]
@@ -1380,7 +1450,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             active_position_meta.pop(symbol, None)
             if closed_bar_ts is not None:
                 last_trade_bar_ts[symbol] = closed_bar_ts
-            # FIX : on ajoute le NET au compteur journalier (pas le brut unrealized)
             daily_realized_pnl_usdc += net_real_pnl
             if net_real_pnl < 0:
                 daily_losses += 1
@@ -1406,7 +1475,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         )
         send_telegram_message(msg)
 
-        # --- ENVOI AU CERVEAU ---
         try:
             free_now, total_now = get_free_and_total_usdc()
             balance_to_send = total_now if total_now else free_now
@@ -1414,8 +1482,24 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             envoyer_au_cerveau(action_cerveau, symbol, reason, balance_to_send)
         except Exception as e:
             print(f"⚠️ Erreur d'envoi au cerveau (clôture) : {e}", flush=True)
-        # ------------------------
 
+        # === CSV journal ===
+        exit_bar = closed_bar_ts if closed_bar_ts is not None else int(pd.Timestamp.now("UTC").timestamp() * 1000)
+        append_trade_to_csv(
+            symbol=symbol,
+            side=side,
+            entry_price=float(pos.get("entry_price") or 0.0),
+            exit_price=float(price),
+            contracts=contracts,
+            notional=float(pos.get("notional") or (contracts * price)),
+            gross_pnl=real_pnl_usdc,
+            fee_paid=used_fee,
+            net_pnl=net_real_pnl,
+            fee_source=fee_source,
+            reason=reason,
+            exit_bar_ts=exit_bar,
+        )
+        log_event(f"📊 Trade loggué dans {TRADES_LOG_FILE}", is_trade=False)
         save_daily_state()
         return f"🔒 Position {direction_label} clôturée ({reason}) sur {symbol}"
 
@@ -1805,7 +1889,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        # NOUVEAU : filtre ATR% minimum (anti fee-bleeding)
         if cfg.min_atr_pct > 0 and atr_pct < cfg.min_atr_pct:
             line = (
                 f"🧊 ATR% trop faible ({atr_pct*100:.3f}% < {cfg.min_atr_pct*100:.3f}%) sur {symbol} "
@@ -1887,28 +1970,24 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     }
                     last_trade_bar_ts[symbol] = closed_bar_ts
                     daily_trades += 1
-                    free_usdc = max(0.0, free_usdc - required_margin)
-                    used_margin_usdc += required_margin
+                free_usdc = max(0.0, free_usdc - required_margin)
+                used_margin_usdc += required_margin
                 if not spot_mode:
                     total_open_positions += 1
                 msg = f"🧪 [DRY_RUN] ENTRÉE LONG [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
                 save_daily_state()
+                avg_px = live_price
+                active_amt = amount
             else:
-                params = {"slippage": MARKET_SLIPPAGE}
-                if dex_key:
-                    params["dex"] = dex_key
-                order_resp = call_with_429_retry(exchange.create_order, symbol, "market", "buy", amount, live_price, params=params)
-                if not order_resp or (not order_resp.get("id") and not order_resp.get("info")):
-                    line = f"⚠️ Ordre LONG non confirmé sur {symbol}"
-                    analysis["status"] = "Ordre non confirmé"
+                ok, avg_px, active_amt, order_id, err = execute_entry_order(
+                    symbol, "long", amount, live_price, dex_key, spot_mode
+                )
+                if not ok:
+                    line = f"⏸️ Entrée LONG abandonnée sur {symbol} ({err})"
+                    analysis["status"] = "Entrée non remplie"
                     analysis["detail"] = line
+                    log_event(line, is_trade=False)
                     return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-                avg_px = float(order_resp.get("average") or order_resp.get("price") or live_price)
-                if avg_px <= 0:
-                    avg_px = live_price
-                filled_amt = float(order_resp.get("filled") or 0.0)
-                active_amt = filled_amt if filled_amt > 0 else amount
 
                 if abs(avg_px - live_price) / max(live_price, 1e-9) > 1e-6:
                     sl_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 - sl_dist_ratio)))
@@ -1930,8 +2009,8 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     daily_trades += 1
                 if not spot_mode:
                     total_open_positions += 1
-                    free_usdc = max(0.0, free_usdc - required_margin)
-                    used_margin_usdc += required_margin
+                free_usdc = max(0.0, free_usdc - required_margin)
+                used_margin_usdc += required_margin
 
                 msg = (
                     f"⚡ ORDRE LONG EXÉCUTÉ [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {avg_px}$\n"
@@ -1939,19 +2018,17 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     f"SL: {sl_val}$ (-{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (+{tp_dist_ratio*100:.2f}%){prot_txt}"
                 )
 
-            exec_px = live_price if DRY_RUN else avg_px
-            exec_amt = amount if DRY_RUN else active_amt
+            exec_px = avg_px
+            exec_amt = active_amt
             log_event(f"OUVERTURE LONG [{cfg.base_tf}] {symbol} @ {exec_px}$ | Taille {exec_amt} (~{exec_amt * exec_px:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
 
-            # --- ENVOI AU CERVEAU ---
             try:
                 free_now, total_now = get_free_and_total_usdc()
                 balance_to_send = total_now if total_now else free_now
                 envoyer_au_cerveau("BUY", symbol, f"Scalp LONG @ {exec_px}$", balance_to_send)
             except Exception as e:
                 print(f"⚠️ Erreur d'envoi au cerveau (Long) : {e}", flush=True)
-            # ------------------------
 
             analysis["status"] = "Trade LONG ouvert"
             analysis["detail"] = msg
@@ -1986,22 +2063,18 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 total_open_positions += 1
                 msg = f"🧪 [DRY_RUN] ENTRÉE SHORT [{cfg.base_tf}/{cfg.htf_tf}] sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$) | SL {sl_val}$ / TP {tp_val}$"
                 save_daily_state()
+                avg_px = live_price
+                active_amt = amount
             else:
-                params = {"slippage": MARKET_SLIPPAGE}
-                if dex_key:
-                    params["dex"] = dex_key
-                order_resp = call_with_429_retry(exchange.create_order, symbol, "market", "sell", amount, live_price, params=params)
-                if not order_resp or (not order_resp.get("id") and not order_resp.get("info")):
-                    line = f"⚠️ Ordre SHORT non confirmé sur {symbol}"
-                    analysis["status"] = "Ordre non confirmé"
+                ok, avg_px, active_amt, order_id, err = execute_entry_order(
+                    symbol, "short", amount, live_price, dex_key, spot_mode
+                )
+                if not ok:
+                    line = f"⏸️ Entrée SHORT abandonnée sur {symbol} ({err})"
+                    analysis["status"] = "Entrée non remplie"
                     analysis["detail"] = line
+                    log_event(line, is_trade=False)
                     return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-                avg_px = float(order_resp.get("average") or order_resp.get("price") or live_price)
-                if avg_px <= 0:
-                    avg_px = live_price
-                filled_amt = float(order_resp.get("filled") or 0.0)
-                active_amt = filled_amt if filled_amt > 0 else amount
 
                 if abs(avg_px - live_price) / max(live_price, 1e-9) > 1e-6:
                     sl_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 + sl_dist_ratio)))
@@ -2031,19 +2104,17 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     f"SL: {sl_val}$ (+{sl_dist_ratio*100:.2f}%) | TP: {tp_val}$ (-{tp_dist_ratio*100:.2f}%){prot_txt}"
                 )
 
-            exec_px = live_price if DRY_RUN else avg_px
-            exec_amt = amount if DRY_RUN else active_amt
+            exec_px = avg_px
+            exec_amt = active_amt
             log_event(f"OUVERTURE SHORT [{cfg.base_tf}] {symbol} @ {exec_px}$ | Taille {exec_amt} (~{exec_amt * exec_px:.2f}$) | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
             send_telegram_message(msg)
 
-            # --- ENVOI AU CERVEAU ---
             try:
                 free_now, total_now = get_free_and_total_usdc()
                 balance_to_send = total_now if total_now else free_now
                 envoyer_au_cerveau("SELL", symbol, f"Scalp SHORT @ {exec_px}$", balance_to_send)
             except Exception as e:
                 print(f"⚠️ Erreur d'envoi au cerveau (Short) : {e}", flush=True)
-            # ------------------------
 
             analysis["status"] = "Trade SHORT ouvert"
             analysis["detail"] = msg
@@ -2066,14 +2137,16 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
 def bot_loop():
     global daily_trades, daily_losses, consecutive_losses, daily_realized_pnl_usdc, daily_start_equity
-    global current_day, last_scan_utc, scan_phase, last_free_usdc
+    global current_day, last_scan_utc, scan_phase, last_free_usdc, consecutive_network_errors
 
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
-    log_event(f"Démarrage du bot ({mode_label}) - Scalping 24/24 (max {MAX_TOTAL_POSITIONS} trades / {UNIFORM_NOTIONAL}$ / marge max {MAX_MARGIN_USAGE_PCT:.0f}%)", is_trade=False)
-
-    resolve_paxg_symbol()
+    log_event(
+        f"Démarrage du bot ({mode_label}) - BTC-only / Maker={'ON' if USE_MAKER_ENTRY else 'OFF'} "
+        f"| max {MAX_TOTAL_POSITIONS} trade(s) / {UNIFORM_NOTIONAL}$ / marge max {MAX_MARGIN_USAGE_PCT:.0f}%",
+        is_trade=False,
+    )
 
     with state_lock:
         initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
@@ -2109,6 +2182,26 @@ def bot_loop():
                 daily_start_equity = eq_now
 
         free_usdc, total_eq = get_free_and_total_usdc()
+
+        # Circuit breaker réseau
+        if total_eq is None:
+            consecutive_network_errors += 1
+            log_event(
+                f"⚠️ Échec fetch solde ({consecutive_network_errors}/{MAX_CONSECUTIVE_ERRORS})",
+                is_trade=False,
+            )
+            if consecutive_network_errors >= MAX_CONSECUTIVE_ERRORS:
+                msg = f"🛑 Circuit breaker : {consecutive_network_errors} échecs réseau consécutifs → pause {ERROR_BACKOFF_SEC}s"
+                log_event(msg, is_trade=False)
+                send_telegram_message(msg)
+                time.sleep(ERROR_BACKOFF_SEC)
+                consecutive_network_errors = 0
+            else:
+                time.sleep(LOOP_INTERVAL)
+            continue
+        else:
+            consecutive_network_errors = 0
+
         equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
         time.sleep(0.5)
         positions_snapshot = fetch_positions_snapshot()
