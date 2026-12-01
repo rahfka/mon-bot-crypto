@@ -1930,7 +1930,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     daily_trades += 1
                 if not spot_mode:
                     total_open_positions += 1
-                                        free_usdc = max(0.0, free_usdc - required_margin)
+                    free_usdc = max(0.0, free_usdc - required_margin)
                     used_margin_usdc += required_margin
 
                 msg = (
