@@ -41,11 +41,15 @@ BRAIN_URL = os.environ.get(
     "BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook"
 ).strip()
 BRAIN_SCAN_URL = os.environ.get("BRAIN_SCAN_URL", "").strip()
-BRAIN_TOKEN = os.environ.get("BRAIN_TOKEN", "").strip()
+BRAIN_TOKEN = (
+    os.environ.get("BRAIN_TOKEN", "").strip()
+    or os.environ.get("ORCHESTRATOR_SECRET", "").strip()
+    or os.environ.get("API_SECRET", "").strip()
+)
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
-PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.5"))
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
+PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.0"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "false").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
@@ -358,7 +362,13 @@ def load_daily_state():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "scan_phase": scan_phase, "last_scan_utc": last_scan_utc}), 200
+    return jsonify({
+        "status": "ok",
+        "scan_phase": scan_phase,
+        "last_scan_utc": last_scan_utc,
+        "brain_last_status": brain_last_status,
+        "brain_last_error": brain_last_error,
+    }), 200
 
 
 @app.route("/manifest.json")
@@ -467,6 +477,8 @@ def _brain_headers() -> dict:
     if BRAIN_TOKEN:
         headers["Authorization"] = f"Bearer {BRAIN_TOKEN}"
         headers["X-Brain-Token"] = BRAIN_TOKEN
+        headers["X-Orchestrator-Secret"] = BRAIN_TOKEN
+        headers["X-Api-Key"] = BRAIN_TOKEN
     return headers
 
 
@@ -495,7 +507,9 @@ def _post_brain_json(url: str, payload: dict, label: str) -> bool:
     with state_lock:
         brain_last_status = f"Erreur ({label})"
         brain_last_error = last_err
-    print(f"⚠️ Impossible d'envoyer au cerveau ({label}) : {last_err}", flush=True)
+    err_msg = f"⚠️ Impossible d'envoyer au cerveau ({label}) : {last_err}"
+    print(err_msg, flush=True)
+    log_event(err_msg, is_trade=False)
     return False
 
 
@@ -555,7 +569,6 @@ def envoyer_scan_au_cerveau(
     }
 
     ok = _post_brain_json(scan_url, payload, "scan")
-    # Repli automatique sur BRAIN_URL si /scan renvoie 404 ou 405
     if not ok and BRAIN_URL and scan_url != BRAIN_URL:
         with state_lock:
             err_txt = brain_last_error
@@ -2203,17 +2216,22 @@ def bot_loop():
         is_trade=False,
     )
 
-    with state_lock:
-        initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
-    for crypto in initial_symbols:
-        cfg = PAIR_CONFIGS.get(crypto)
-        lev = cfg.leverage if cfg else LEVERAGE
-        set_initial_leverage(crypto, lev)
-        time.sleep(1.0)
+    try:
+        with state_lock:
+            initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
+        for crypto in initial_symbols:
+            cfg = PAIR_CONFIGS.get(crypto)
+            lev = cfg.leverage if cfg else LEVERAGE
+            set_initial_leverage(crypto, lev)
+            time.sleep(1.0)
 
-    _, initial_eq = get_free_and_total_usdc()
-    with state_lock:
-        daily_start_equity = initial_eq
+        _, initial_eq = get_free_and_total_usdc()
+        with state_lock:
+            daily_start_equity = initial_eq
+    except Exception as e:
+        err_init = f"⚠️ Erreur initialisation bot_loop : {e}"
+        print(err_init, flush=True)
+        log_event(err_init, is_trade=False)
 
     while True:
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
