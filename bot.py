@@ -37,7 +37,11 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
 # --- CONFIGURATION DU CERVEAU (BRAINBOT) ---
-BRAIN_URL = os.environ.get("BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook")
+BRAIN_URL = os.environ.get(
+    "BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook"
+).strip()
+BRAIN_SCAN_URL = os.environ.get("BRAIN_SCAN_URL", "").strip()
+BRAIN_TOKEN = os.environ.get("BRAIN_TOKEN", "").strip()
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "45"))
@@ -160,7 +164,6 @@ def _make_pair_cfg(
     early_exit_on_trend_break: bool | None = None,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    # Trailing TRÈS patient : n'active qu'après 2.2 ATR de profit, distance 1.8 ATR
     act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(2.20, trailing_activate_mult)
     dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.80, trailing_dist_mult)
 
@@ -241,6 +244,10 @@ last_free_usdc = 0.0
 loop_start_ts_ms = int(pd.Timestamp.now("UTC").timestamp() * 1000)
 seen_trade_ids: set[str] = set()
 consecutive_network_errors = 0
+
+brain_last_status = "jamais envoyé"
+brain_last_error = ""
+brain_last_ok_utc = None
 
 last_trade_bar_ts = {sym: None for sym in cryptos}
 active_position_meta = {}
@@ -429,7 +436,6 @@ def log_event(message, is_trade=False):
 
 def append_trade_to_csv(symbol, side, entry_price, exit_price, contracts, notional,
                          gross_pnl, fee_paid, net_pnl, fee_source, reason, exit_bar_ts=None):
-    """Enregistre chaque trade clôturé dans un CSV pour analyse ultérieure."""
     try:
         file_exists = os.path.exists(TRADES_LOG_FILE)
         with open(TRADES_LOG_FILE, "a", newline="") as f:
@@ -456,19 +462,55 @@ def send_telegram_message(message):
             print(f"Erreur Telegram: {e}", flush=True)
 
 
+def _brain_headers() -> dict:
+    headers = {"Content-Type": "application/json"}
+    if BRAIN_TOKEN:
+        headers["Authorization"] = f"Bearer {BRAIN_TOKEN}"
+        headers["X-Brain-Token"] = BRAIN_TOKEN
+    return headers
+
+
+def _post_brain_json(url: str, payload: dict, label: str) -> bool:
+    global brain_last_status, brain_last_error, brain_last_ok_utc
+    if not url:
+        return False
+    headers = _brain_headers()
+    last_err = ""
+    for attempt in range(2):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=8)
+            if 200 <= resp.status_code < 300:
+                now_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+                with state_lock:
+                    brain_last_status = f"HTTP {resp.status_code} ({label})"
+                    brain_last_error = ""
+                    brain_last_ok_utc = now_utc
+                return True
+            last_err = f"HTTP {resp.status_code} sur {url}: {(resp.text or '')[:160]}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        if attempt == 0:
+            time.sleep(0.8)
+
+    with state_lock:
+        brain_last_status = f"Erreur ({label})"
+        brain_last_error = last_err
+    print(f"⚠️ Impossible d'envoyer au cerveau ({label}) : {last_err}", flush=True)
+    return False
+
+
 def envoyer_au_cerveau(action, coin, reason, balance):
     if not BRAIN_URL:
         return
     payload = {
+        "type": "event",
         "action": action,
         "coin": coin,
+        "symbol": coin,
         "reason": reason,
-        "balance": balance,
+        "balance": round(float(balance or 0.0), 4),
     }
-    try:
-        requests.post(BRAIN_URL, json=payload, timeout=3)
-    except Exception as e:
-        print(f"⚠️ Impossible d'envoyer au cerveau : {e}", flush=True)
+    _post_brain_json(BRAIN_URL, payload, "webhook")
 
 
 def envoyer_scan_au_cerveau(
@@ -481,27 +523,44 @@ def envoyer_scan_au_cerveau(
     losses_now,
     pair_results,
 ):
-    if not BRAIN_URL:
+    if not BRAIN_URL and not BRAIN_SCAN_URL:
         return
-    scan_url = BRAIN_URL.replace("/webhook", "/scan") if BRAIN_URL.endswith("/webhook") else BRAIN_URL
+
+    if BRAIN_SCAN_URL:
+        scan_url = BRAIN_SCAN_URL
+    elif BRAIN_URL.endswith("/webhook"):
+        scan_url = BRAIN_URL[:-8] + "/scan"
+    else:
+        scan_url = BRAIN_URL
+
+    bal_val = round(float(free_usdc or 0.0), 2)
     payload = {
         "type": "scan",
+        "source": "bot.py",
         "time": now_str,
-        "balance": round(float(free_usdc or 0.0), 2),
-        "free_usdc": round(float(free_usdc or 0.0), 2),
+        "timestamp_utc": now_str,
+        "balance": bal_val,
+        "free_usdc": bal_val,
         "margin_used": round(float(used_margin_usdc or 0.0), 2),
         "positions_open": int(total_open_positions or 0),
         "max_positions": int(MAX_TOTAL_POSITIONS),
         "stake": float(UNIFORM_NOTIONAL),
         "trades": int(trades_now or 0),
+        "daily_trades": int(trades_now or 0),
         "pnl_day": round(float(pnl_day_now or 0.0), 2),
+        "daily_pnl": round(float(pnl_day_now or 0.0), 2),
         "losses": int(losses_now or 0),
+        "daily_losses": int(losses_now or 0),
         "pairs": pair_results,
     }
-    try:
-        requests.post(scan_url, json=payload, timeout=3)
-    except Exception as e:
-        print(f"⚠️ Impossible d'envoyer le scan au cerveau : {e}", flush=True)
+
+    ok = _post_brain_json(scan_url, payload, "scan")
+    # Repli automatique sur BRAIN_URL si /scan renvoie 404 ou 405
+    if not ok and BRAIN_URL and scan_url != BRAIN_URL:
+        with state_lock:
+            err_txt = brain_last_error
+        if "HTTP 404" in err_txt or "HTTP 405" in err_txt:
+            _post_brain_json(BRAIN_URL, payload, "webhook-fallback")
 
 
 def ensure_markets_loaded():
@@ -1196,7 +1255,6 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
     if dex_key:
         base_params["dex"] = dex_key
 
-    # === SL : market (sortie rapide) ===
     sl_attempts = [
         ("stopLoss", "market", close_side, amount, None, {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price}),
         ("stopLoss", "market", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price, "stopPrice": sl_price}),
@@ -1213,7 +1271,6 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
             sl_errors.append(str(exc))
             continue
 
-    # === TP : LIMIT MAKER en priorité (0.015% au lieu de 0.045%) ===
     tp_attempts = [
         ("limit", "limit", close_side, amount, tp_price, {**base_params, "postOnly": True}),
         ("takeProfit", "market", close_side, amount, None, {**base_params, "takeProfitPrice": tp_price, "triggerPrice": tp_price}),
@@ -1425,7 +1482,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                     return info_msg
                 raise
 
-        # --- CALCUL PnL NET RÉEL (frais déduits) ---
         net_real_pnl = real_pnl_usdc
         used_fee = 0.0
         fee_source = "estimation"
@@ -1483,7 +1539,6 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         except Exception as e:
             print(f"⚠️ Erreur d'envoi au cerveau (clôture) : {e}", flush=True)
 
-        # === CSV journal ===
         exit_bar = closed_bar_ts if closed_bar_ts is not None else int(pd.Timestamp.now("UTC").timestamp() * 1000)
         append_trade_to_csv(
             symbol=symbol,
@@ -2183,7 +2238,6 @@ def bot_loop():
 
         free_usdc, total_eq = get_free_and_total_usdc()
 
-        # Circuit breaker réseau
         if total_eq is None:
             consecutive_network_errors += 1
             log_event(
@@ -2516,6 +2570,10 @@ def status():
             "daily_start_equity": daily_start_equity,
             "daily_stop_active": stop_hit,
             "daily_stop_reason": stop_reason,
+            "brain_url": BRAIN_URL,
+            "brain_last_status": brain_last_status,
+            "brain_last_error": brain_last_error,
+            "brain_last_ok_utc": brain_last_ok_utc,
             "pairs_status": dict(last_pair_lines),
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
             "recent_trades": list(recent_trades),
