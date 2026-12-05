@@ -1,4 +1,3 @@
-import html
 import json
 import os
 import threading
@@ -51,7 +50,7 @@ BRAIN_TOKEN = (
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.0"))
-USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "false").lower() == "true"
+USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
@@ -60,10 +59,11 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
 
-# === OPTION B+C : BTC uniquement + entrées maker ===
+# === OPTION B+C : BTC uniquement + entrées maker (avec option repli market) ===
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "true").lower() == "true"
-MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "8.0"))
-MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.0001"))
+MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
+MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.00005"))
+MAKER_FALLBACK_MARKET = os.environ.get("MAKER_FALLBACK_MARKET", "false").lower() == "true"
 
 # === Journal CSV des trades ===
 TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
@@ -72,14 +72,23 @@ TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
-# Ajustements fréquence & sécurisation
+# Ajustements fréquence, scalping rapide & week-end
+SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
+SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
 VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "1.0"))
-COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "0"))
+COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
 TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
 TRAILING_DIST_MULT_OVERRIDE = os.environ.get("TRAILING_DIST_MULT", "").strip()
-REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "true").lower() == "true"
+REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "false").lower() == "true"
 EARLY_EXIT_ON_TREND_BREAK_DEFAULT = os.environ.get("EARLY_EXIT_ON_TREND_BREAK", "true").lower() == "true"
-DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "48"))
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "15"))
+MIN_ADX_FLOOR = float(os.environ.get("MIN_ADX_FLOOR", "14.0"))
+DEFAULT_VOL_MULT = float(os.environ.get("DEFAULT_VOL_MULT", "0.75"))
+DEFAULT_MIN_ATR_PCT = float(os.environ.get("DEFAULT_MIN_ATR_PCT", "0.0006"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "0.95"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "1.60"))
+DEFAULT_TRAILING_ACT_MULT = float(os.environ.get("DEFAULT_TRAILING_ACT_MULT", "1.10"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.75"))
 
 # Suivi des pertes
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
@@ -91,13 +100,13 @@ CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "fal
 # Persistance locale de l'état journalier
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
-# Périodes indicateurs & seuils communs
+# Périodes indicateurs & seuils communs (adaptés scalping court)
 EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
 RSI_PERIOD = 7
-RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "45.0"))
-RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "55.0"))
+RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "50.0"))
+RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "50.0"))
 RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "6"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
@@ -156,7 +165,7 @@ def _make_pair_cfg(
     vol_mult: float,
     cooldown_bars: int,
     max_hold_bars: int,
-    base_tf: str = "5m",
+    base_tf: str = "3m",
     utc_start_hour: int = 0,
     utc_end_hour: int = 24,
     min_hold_bars: int = 0,
@@ -169,17 +178,25 @@ def _make_pair_cfg(
     early_exit_on_trend_break: bool | None = None,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    act_mult = float(TRAILING_ACTIVATE_MULT_OVERRIDE) if TRAILING_ACTIVATE_MULT_OVERRIDE else max(2.20, trailing_activate_mult)
-    dist_mult = float(TRAILING_DIST_MULT_OVERRIDE) if TRAILING_DIST_MULT_OVERRIDE else max(1.80, trailing_dist_mult)
+    act_mult = (
+        float(TRAILING_ACTIVATE_MULT_OVERRIDE)
+        if TRAILING_ACTIVATE_MULT_OVERRIDE
+        else max(0.80, trailing_activate_mult)
+    )
+    dist_mult = (
+        float(TRAILING_DIST_MULT_OVERRIDE)
+        if TRAILING_DIST_MULT_OVERRIDE
+        else max(0.50, trailing_dist_mult)
+    )
 
-    tuned_vol_mult = round(max(0.25, vol_mult * VOL_MULT_SCALE), 3)
+    tuned_vol_mult = round(max(0.20, vol_mult * VOL_MULT_SCALE), 3)
     tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
-    tuned_max_hold = max(max_hold_bars, DEFAULT_MAX_HOLD_BARS)
+    tuned_max_hold = max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS))
 
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
     early_exit = EARLY_EXIT_ON_TREND_BREAK_DEFAULT if early_exit_on_trend_break is None else early_exit_on_trend_break
 
-    tuned_fee_buffer = max(0.0025, fee_buffer_pct)
+    tuned_fee_buffer = max(0.0015, fee_buffer_pct)
 
     return ScalpingPairConfig(
         symbol=symbol,
@@ -196,7 +213,7 @@ def _make_pair_cfg(
         trailing_activate_mult=act_mult,
         trailing_dist_mult=dist_mult,
         fee_buffer_pct=tuned_fee_buffer,
-        min_adx=max(20.0, min_adx),
+        min_adx=max(MIN_ADX_FLOOR, min_adx),
         max_pullback_pct=max_pullback_pct,
         vol_mult=tuned_vol_mult,
         cooldown_bars=tuned_cooldown,
@@ -219,19 +236,20 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
     "BTC/USDC:USDC": _make_pair_cfg(
         symbol="BTC/USDC:USDC",
         asset_class="major",
-        htf_tf="15m",
-        atr_sl_mult=1.20,
-        atr_tp_mult=3.5,
-        trailing_activate_mult=2.20,
-        trailing_dist_mult=1.80,
-        fee_buffer_pct=0.0028,
-        min_adx=20.0,
-        max_pullback_pct=0.0110,
-        vol_mult=1.0,
-        cooldown_bars=4,
-        max_hold_bars=48,
-        min_hold_bars=3,
-        min_atr_pct=0.0015,
+        base_tf=SCALP_BASE_TF,
+        htf_tf=SCALP_HTF_TF,
+        atr_sl_mult=DEFAULT_ATR_SL_MULT,
+        atr_tp_mult=DEFAULT_ATR_TP_MULT,
+        trailing_activate_mult=DEFAULT_TRAILING_ACT_MULT,
+        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+        fee_buffer_pct=0.0018,
+        min_adx=MIN_ADX_FLOOR,
+        max_pullback_pct=0.0150,
+        vol_mult=DEFAULT_VOL_MULT,
+        cooldown_bars=3,
+        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+        min_hold_bars=2,
+        min_atr_pct=DEFAULT_MIN_ATR_PCT,
     ),
 }
 
@@ -489,7 +507,7 @@ def send_telegram_message(message):
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
+            requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=10)
         except Exception as e:
             print(f"Erreur Telegram: {e}", flush=True)
 
@@ -878,27 +896,27 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
 
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
-        & (df["RSI_7"] >= max(25.0, rsi_long_cap - 15.0))
-        & (df["RSI_7"] <= rsi_long_cap + 15.0)
+        & (df["RSI_7"] >= 20.0)
+        & (df["RSI_7"] <= rsi_long_cap + 18.0)
         & ((df["RSI_7"] > df["RSI_7"].shift(1)) | (df["close"] > df["open"]))
     )
 
     rebound_short = (
         (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
-        & (df["RSI_7"] <= min(75.0, rsi_short_floor + 15.0))
-        & (df["RSI_7"] >= rsi_short_floor - 15.0)
+        & (df["RSI_7"] <= 80.0)
+        & (df["RSI_7"] >= rsi_short_floor - 18.0)
         & ((df["RSI_7"] < df["RSI_7"].shift(1)) | (df["close"] < df["open"]))
     )
 
     df["HTF_BULL_SAFE"] = align_htf_to_base(df, df_htf, cfg.htf_ema_period)
     df["HTF_BEAR_SAFE"] = 1.0 - df["HTF_BULL_SAFE"]
 
-    ema_bull = (df["EMA_9"] > df["EMA_21"]) & (df["EMA_21"] > df["EMA_50"])
-    ema_bear = (df["EMA_9"] < df["EMA_21"]) & (df["EMA_21"] < df["EMA_50"])
+    ema_bull = (df["EMA_9"] >= df["EMA_21"]) & (df["close"] >= df["EMA_50"])
+    ema_bear = (df["EMA_9"] <= df["EMA_21"]) & (df["close"] <= df["EMA_50"])
 
     if cfg.require_ema_slope:
-        ema_bull = ema_bull & (df["EMA_21"].diff() > 0) & (df["EMA_9"].diff() > 0)
-        ema_bear = ema_bear & (df["EMA_21"].diff() < 0) & (df["EMA_9"].diff() < 0)
+        ema_bull = ema_bull & (df["EMA_21"].diff() >= 0) & (df["EMA_9"].diff() >= 0)
+        ema_bear = ema_bear & (df["EMA_21"].diff() <= 0) & (df["EMA_9"].diff() <= 0)
 
     near_ema21 = df["PULLBACK_PCT"] <= cfg.max_pullback_pct
     adx_ok = df["ADX_14"] >= cfg.min_adx
@@ -1190,7 +1208,8 @@ def fetch_positions_snapshot():
                     missing_tracked.append(sym)
 
         if missing_tracked:
-            cancel_open_orders_for_symbol(missing_tracked[0])
+            for m_sym in missing_tracked:
+                cancel_open_orders_for_symbol(m_sym)
             sync_external_closures(missing_tracked)
             save_daily_state()
 
@@ -1402,7 +1421,7 @@ def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=No
     except Exception as e:
         msg = str(e).lower()
         if "post only" in msg or "would take" in msg or "cross" in msg:
-            log_event(f"ℹ️ Entrée maker {side} refusée sur {symbol} (prix crossing) → signal ignoré", is_trade=False)
+            log_event(f"ℹ️ Entrée maker {side} refusée sur {symbol} (prix crossing)", is_trade=False)
         else:
             log_event(f"⚠️ Erreur entrée maker {side} sur {symbol}: {e}", is_trade=False)
         return False, price, 0.0, None
@@ -1453,7 +1472,6 @@ def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=No
 
     if filled_amt > 0:
         return True, avg_px, filled_amt, order_id
-    log_event(f"⏸️ Entrée maker {side} non remplie sur {symbol} après {timeout_sec:.1f}s → signal abandonné", is_trade=False)
     return False, price, 0.0, order_id
 
 
@@ -1463,9 +1481,12 @@ def execute_entry_order(symbol, side, amount, live_price, dex_key, spot_mode):
 
     if USE_MAKER_ENTRY and not spot_mode:
         ok, avg, filled, oid = place_limit_maker_entry(symbol, side, amount, live_price, dex_key)
-        if not ok or filled <= 0:
+        if ok and filled > 0:
+            return True, avg, filled, oid, ""
+        if not MAKER_FALLBACK_MARKET:
+            log_event(f"⏸️ Entrée maker {side} non remplie sur {symbol} → signal abandonné", is_trade=False)
             return False, live_price, 0.0, oid, "Entrée maker non remplie"
-        return True, avg, filled, oid, ""
+        log_event(f"⚡ Repli market activé pour entrée {side} sur {symbol}", is_trade=False)
 
     order_side = "buy" if side == "long" else "sell"
     params = {"slippage": MARKET_SLIPPAGE}
@@ -1772,7 +1793,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         df = compute_scalping_indicators(df_base, df_htf, cfg)
 
         closed = df.iloc[-2]
-        closed_bar_ts = int(closed["timestamp"])
         current_bar_ts = int(df.iloc[-1]["timestamp"])
         forming_close = float(df.iloc[-1]["close"])
         closed_price = float(closed["close"])
@@ -1780,7 +1800,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         with state_lock:
             has_dry_pos = symbol in dry_run_positions
         has_open_pos = bool((positions_snapshot or {}).get(symbol)) or has_dry_pos
-        live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=has_open_pos)
+        live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=True if has_open_pos else False)
 
         atr = float(closed["ATR_14"]) if pd.notna(closed["ATR_14"]) else 0.0
         rsi7 = float(closed["RSI_7"]) if pd.notna(closed["RSI_7"]) else 50.0
@@ -1868,7 +1888,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                             save_daily_state()
 
                 if live_price >= tp_price:
-                    line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
+                    line = close_position(symbol, pos, "Take-Profit Rapide", live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
                     analysis["status"] = "Clôturée (TP)"
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
@@ -1923,7 +1943,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                             save_daily_state()
 
                 if live_price <= tp_price:
-                    line = close_position(symbol, pos, "Take-Profit ATR", live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
+                    line = close_position(symbol, pos, "Take-Profit Rapide", live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
                     analysis["status"] = "Clôturée (TP)"
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
@@ -1977,7 +1997,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             setup_label = f"Scalp SHORT ({cfg.base_tf}/{cfg.htf_tf} | {cfg.asset_class})"
         else:
             htf_txt = "HTF HAUSSE" if htf_bull else ("HTF BAISSE" if htf_bear else "HTF NEUTRE")
-            ema_txt = "EMA 9>21>50" if (ema9 > ema21 > ema50) else ("EMA 9<21<50" if (ema9 < ema21 < ema50) else "EMA mixtes")
+            ema_txt = "EMA 9>=21" if (ema9 >= ema21) else ("EMA 9<=21" if (ema9 <= ema21) else "EMA mixtes")
             pb_pct = float(closed["PULLBACK_PCT"]) * 100 if pd.notna(closed["PULLBACK_PCT"]) else 0.0
             setup_label = f"Aucun ({htf_txt} | {ema_txt} | PB {pb_pct:.2f}%)"
 
