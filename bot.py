@@ -51,22 +51,23 @@ BRAIN_TOKEN = (
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "30"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "2.0"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
-MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
+MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0005"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "2"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "50.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
-MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
+MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP) ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.05"))
-TRAILING_ACTIVATE_USDC = float(os.environ.get("TRAILING_ACTIVATE_USDC", "0.10"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.03"))
+# 0.0 désactive le coupe-circuit fixe en USDC au profit du SL calibré par ATR
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.15"))
+TRAILING_ACTIVATE_USDC = float(os.environ.get("TRAILING_ACTIVATE_USDC", "0.20"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.06"))
 
 # === OPTION B+C : BTC uniquement + entrées maker (avec option repli market) ===
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "true").lower() == "true"
-MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
+MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "8.0"))
 MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.00005"))
 MAKER_FALLBACK_MARKET = os.environ.get("MAKER_FALLBACK_MARKET", "false").lower() == "true"
 
@@ -77,25 +78,25 @@ TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
-# Ajustements fréquence, scalping rapide & week-end
-SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
-SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
+# Ajustements stratégie quotidienne sélective (anti-bruit & anti-sur-trading)
+SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "5m").strip() or "5m"
+SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "1h").strip() or "1h"
 VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "1.0"))
-COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "1"))
+COOLDOWN_REDUCTION = int(os.environ.get("COOLDOWN_REDUCTION", "0"))
 TRAILING_ACTIVATE_MULT_OVERRIDE = os.environ.get("TRAILING_ACTIVATE_MULT", "").strip()
 TRAILING_DIST_MULT_OVERRIDE = os.environ.get("TRAILING_DIST_MULT", "").strip()
-REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "false").lower() == "true"
+REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "true").lower() == "true"
 EARLY_EXIT_ON_TREND_BREAK_DEFAULT = os.environ.get("EARLY_EXIT_ON_TREND_BREAK", "true").lower() == "true"
-DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "15"))
-MIN_ADX_FLOOR = float(os.environ.get("MIN_ADX_FLOOR", "14.0"))
-DEFAULT_VOL_MULT = float(os.environ.get("DEFAULT_VOL_MULT", "0.75"))
-DEFAULT_MIN_ATR_PCT = float(os.environ.get("DEFAULT_MIN_ATR_PCT", "0.0006"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "0.95"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "1.60"))
-DEFAULT_TRAILING_ACT_MULT = float(os.environ.get("DEFAULT_TRAILING_ACT_MULT", "1.10"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.75"))
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "18"))
+MIN_ADX_FLOOR = float(os.environ.get("MIN_ADX_FLOOR", "20.0"))
+DEFAULT_VOL_MULT = float(os.environ.get("DEFAULT_VOL_MULT", "1.05"))
+DEFAULT_MIN_ATR_PCT = float(os.environ.get("DEFAULT_MIN_ATR_PCT", "0.0008"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.35"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.20"))
+DEFAULT_TRAILING_ACT_MULT = float(os.environ.get("DEFAULT_TRAILING_ACT_MULT", "1.40"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.85"))
 
-# Suivi des pertes (conservé sans blocage journalier par défaut pour trader tous les jours)
+# Suivi des pertes (actif tous les jours sans blocage par défaut ; configurable via env)
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
@@ -105,14 +106,14 @@ CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "fal
 # Persistance locale de l'état journalier
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
-# Périodes indicateurs & seuils communs (adaptés scalping court)
+# Périodes indicateurs & seuils communs (filtrage tendance/pullback propre)
 EMA_FAST = 9
 EMA_MEDIUM = 21
 EMA_SLOW = 50
 RSI_PERIOD = 7
-RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "50.0"))
-RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "50.0"))
-RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "6"))
+RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "45.0"))
+RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "55.0"))
+RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "3"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
@@ -144,7 +145,7 @@ class ScalpingPairConfig:
     utc_start_hour: int
     utc_end_hour: int
     taker_fee: float = 0.00045
-    slippage_pct: float = 0.0005
+    slippage_pct: float = 0.0003
     min_hold_bars: int = 0
     min_atr_abs: float = 0.0
     min_atr_pct: float = 0.0
@@ -170,7 +171,7 @@ def _make_pair_cfg(
     vol_mult: float,
     cooldown_bars: int,
     max_hold_bars: int,
-    base_tf: str = "3m",
+    base_tf: str = "5m",
     utc_start_hour: int = 0,
     utc_end_hour: int = 24,
     min_hold_bars: int = 0,
@@ -195,7 +196,7 @@ def _make_pair_cfg(
     )
 
     tuned_vol_mult = round(max(0.20, vol_mult * VOL_MULT_SCALE), 3)
-    tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
+    tuned_cooldown = max(1, cooldown_bars - max(0, COOLDOWN_REDUCTION))
     tuned_max_hold = max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS))
 
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
@@ -249,11 +250,11 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
         fee_buffer_pct=0.0018,
         min_adx=MIN_ADX_FLOOR,
-        max_pullback_pct=0.0150,
+        max_pullback_pct=0.0120,
         vol_mult=DEFAULT_VOL_MULT,
-        cooldown_bars=3,
+        cooldown_bars=5,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        min_hold_bars=2,
+        min_hold_bars=3,
         min_atr_pct=DEFAULT_MIN_ATR_PCT,
     ),
 }
@@ -921,16 +922,18 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
 
     rebound_long = (
         (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
-        & (df["RSI_7"] >= 20.0)
-        & (df["RSI_7"] <= rsi_long_cap + 18.0)
-        & ((df["RSI_7"] > df["RSI_7"].shift(1)) | (df["close"] > df["open"]))
+        & (df["RSI_7"] >= 22.0)
+        & (df["RSI_7"] <= rsi_long_cap + 12.0)
+        & (df["RSI_7"] > df["RSI_7"].shift(1))
+        & (df["close"] > df["open"])
     )
 
     rebound_short = (
         (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
-        & (df["RSI_7"] <= 80.0)
-        & (df["RSI_7"] >= rsi_short_floor - 18.0)
-        & ((df["RSI_7"] < df["RSI_7"].shift(1)) | (df["close"] < df["open"]))
+        & (df["RSI_7"] <= 78.0)
+        & (df["RSI_7"] >= rsi_short_floor - 12.0)
+        & (df["RSI_7"] < df["RSI_7"].shift(1))
+        & (df["close"] < df["open"])
     )
 
     df["HTF_BULL_SAFE"] = align_htf_to_base(df, df_htf, cfg.htf_ema_period)
@@ -1869,9 +1872,12 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             _, net_notional_pnl_pct, net_pnl_usdc, roundtrip_cost = compute_notional_net_pnl(pos, real_pnl_usdc, cfg)
 
             usdc_sl_px = compute_usdc_sl_price(side, entry, contracts, MAX_LOSS_PER_TRADE_USDC)
-            default_init_sl = usdc_sl_px if MAX_LOSS_PER_TRADE_USDC > 0 else (
-                entry * (1.0 - sl_dist_ratio) if side == "long" else entry * (1.0 + sl_dist_ratio)
-            )
+            atr_sl_px = entry * (1.0 - sl_dist_ratio) if side == "long" else entry * (1.0 + sl_dist_ratio)
+            if MAX_LOSS_PER_TRADE_USDC > 0:
+                default_init_sl = max(usdc_sl_px, atr_sl_px) if side == "long" else min(usdc_sl_px, atr_sl_px)
+            else:
+                default_init_sl = atr_sl_px
+
             with state_lock:
                 meta = active_position_meta.setdefault(symbol, {
                     "side": side,
@@ -1897,7 +1903,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | PnL {real_pnl_usdc:+.4f}$ ({pnl_pct*100:+.2f}%)"
 
-            if MAX_LOSS_PER_TRADE_USDC > 0 and real_pnl_usdc <= -abs(MAX_LOSS_PER_TRADE_USDC):
+            if MAX_LOSS_PER_TRADE_USDC > 0 and real_pnl_usdc <= -abs(MAX_LOSS_PER_TRADE_USDC) and min_hold_ok:
                 line = close_position(
                     symbol,
                     pos,
@@ -1939,7 +1945,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                                 meta["last_synced_sl"] = sl_price
                             save_daily_state()
 
-                    if (new_peak_pnl - real_pnl_usdc) >= callback_usdc and real_pnl_usdc > 0:
+                    if (new_peak_pnl - real_pnl_usdc) >= callback_usdc and real_pnl_usdc > 0 and min_hold_ok:
                         line = close_position(
                             symbol,
                             pos,
@@ -1959,7 +1965,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-                if live_price <= sl_price:
+                if live_price <= sl_price and min_hold_ok:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
                     analysis["status"] = f"Clôturée ({sl_label})"
                     analysis["detail"] = line
@@ -2013,7 +2019,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                                 meta["last_synced_sl"] = sl_price
                             save_daily_state()
 
-                    if (new_peak_pnl - real_pnl_usdc) >= callback_usdc and real_pnl_usdc > 0:
+                    if (new_peak_pnl - real_pnl_usdc) >= callback_usdc and real_pnl_usdc > 0 and min_hold_ok:
                         line = close_position(
                             symbol,
                             pos,
@@ -2033,7 +2039,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-                if live_price >= sl_price:
+                if live_price >= sl_price and min_hold_ok:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct, real_pnl_usdc, current_bar_ts)
                     analysis["status"] = f"Clôturée ({sl_label})"
                     analysis["detail"] = line
