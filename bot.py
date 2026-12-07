@@ -291,8 +291,8 @@ if ENABLE_GOLD:
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         min_hold_bars=DEFAULT_MIN_HOLD_BARS,
         min_atr_pct=GOLD_MIN_ATR_PCT,
-        utc_start_hour=6,
-        utc_end_hour=22,
+        utc_start_hour=0,
+        utc_end_hour=24,
         target_notional=GOLD_NOTIONAL,
         enabled=True,
     )
@@ -363,6 +363,20 @@ def call_with_429_retry(fn, *args, max_retries=3, base_delay=4.0, **kwargs):
                 delay *= 1.8
                 continue
             raise
+
+
+def _fetch_ohlcv_safe(symbol: str, timeframe: str, limit: int, dex_key: str = ""):
+    params = {"dex": dex_key} if dex_key else {}
+    if params:
+        try:
+            data = call_with_429_retry(exchange.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit, params=params)
+            if data:
+                return data
+        except TypeError:
+            pass
+        except Exception:
+            pass
+    return call_with_429_retry(exchange.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit)
 
 
 def compute_usdc_sl_price(side: str, entry: float, contracts: float, max_loss_usdc: float) -> float:
@@ -704,10 +718,6 @@ def _dex_key_for_symbol(symbol: str) -> str:
     base = symbol.split("/")[0].upper()
     if "-" in base:
         return base.split("-", 1)[0].lower()
-    if ":" in base:
-        prefix = base.split(":", 1)[0].lower()
-        if prefix and not prefix.isdigit():
-            return prefix
     return ""
 
 
@@ -747,15 +757,25 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
         if not candidates:
             return None
 
-        def _priority_key(sym: str):
-            u = sym.upper()
-            is_perp = 0 if ((markets.get(sym) or {}).get("swap") is True or ":" in sym) else 1
-            is_usdc = 0 if "USDC" in u else 1
-            gold_rank = 0 if ("GOLD" in u or "XAU" in u) else 1
-            return (is_perp, is_usdc, gold_rank, sym)
+        perp_candidates = [
+            s for s in candidates
+            if (markets.get(s) or {}).get("swap") is True or ":" in s
+        ]
+        perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
+        spot_usdc = [s for s in candidates if "USDC" in s.upper() and s not in perp_candidates]
 
-        chosen = sorted(candidates, key=_priority_key)[0]
-        mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
+        if perp_usdc:
+            chosen = perp_usdc[0]
+            mode_txt = "PERP"
+        elif perp_candidates:
+            chosen = perp_candidates[0]
+            mode_txt = "PERP"
+        elif spot_usdc:
+            chosen = spot_usdc[0]
+            mode_txt = "SPOT"
+        else:
+            chosen = candidates[0]
+            mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
 
         dex_key = _dex_key_for_symbol(chosen)
         dex_info = f" | DEX={dex_key}" if dex_key else ""
@@ -808,7 +828,7 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
 
 
 def resolve_paxg_symbol():
-    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("GOLD", "XAU", "PAXG"), "PAXG/OR")
+    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("PAXG", "GOLD", "XAU"), "PAXG/OR")
 
 
 def get_free_and_total_usdc():
@@ -853,13 +873,25 @@ def set_initial_leverage(symbol, leverage):
             return True
         dex_key = _dex_key_for_symbol(symbol)
         params = {"dex": dex_key} if dex_key else {}
+
         try:
             call_with_429_retry(exchange.set_leverage, leverage, symbol, params=params)
-        except TypeError:
-            try:
-                call_with_429_retry(exchange.set_leverage, leverage, symbol)
-            except TypeError:
-                call_with_429_retry(exchange.set_leverage, symbol, leverage)
+        except Exception as lev_err:
+            err_txt = str(lev_err).lower()
+            if "cross margin is not allowed" in err_txt or "isolated" in err_txt:
+                iso_params = {"marginMode": "isolated", **params}
+                if hasattr(exchange, "set_margin_mode"):
+                    try:
+                        call_with_429_retry(exchange.set_margin_mode, "isolated", symbol, params=params)
+                    except Exception:
+                        pass
+                try:
+                    call_with_429_retry(exchange.set_leverage, leverage, symbol, params=iso_params)
+                except TypeError:
+                    call_with_429_retry(exchange.set_leverage, leverage, symbol)
+            else:
+                raise
+
         msg = f"⚙️ Levier réglé à {leverage}x sur {symbol} ({market.get('id', symbol)})"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
@@ -921,7 +953,8 @@ def calculate_adx(df: pd.DataFrame, atr: pd.Series, period: int = ADX_PERIOD) ->
 
 def align_htf_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_period: int) -> pd.Series:
     htf = df_htf.copy()
-    htf["HTF_EMA"] = htf["close"].ewm(span=htf_ema_period, adjust=False).mean()
+    span_htf = min(htf_ema_period, max(5, len(htf)))
+    htf["HTF_EMA"] = htf["close"].ewm(span=span_htf, adjust=False).mean()
     htf["HTF_BULL"] = (htf["close"] > htf["HTF_EMA"]).astype(float)
 
     base_idx = pd.DatetimeIndex(pd.to_datetime(df_base["timestamp"], unit="ms", utc=True))
@@ -932,7 +965,7 @@ def align_htf_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_perio
     combined_idx = base_idx.union(htf_idx).sort_values()
 
     aligned = htf_series.reindex(combined_idx).ffill().reindex(base_idx)
-    return aligned.shift(1).reset_index(drop=True)
+    return aligned.shift(1).bfill().fillna(0.5).reset_index(drop=True)
 
 
 def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg: ScalpingPairConfig) -> pd.DataFrame:
@@ -945,7 +978,7 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["ATR_14"] = calculate_atr(df, ATR_PERIOD)
     df["ADX_14"] = calculate_adx(df, df["ATR_14"], ADX_PERIOD)
 
-    df["VOL_SMA"] = df["volume"].rolling(window=VOL_SMA_PERIOD).mean()
+    df["VOL_SMA"] = df["volume"].rolling(window=VOL_SMA_PERIOD, min_periods=1).mean()
     df["VOL_RATIO"] = df["volume"] / df["VOL_SMA"].replace(0, np.nan)
 
     df["PULLBACK_PCT"] = (df["close"] - df["EMA_21"]).abs() / df["EMA_21"].replace(0, np.nan)
@@ -955,7 +988,7 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
     rebound_long = (
-        (df["RSI_7"].rolling(rsi_lb).min() <= rsi_long_cap)
+        (df["RSI_7"].rolling(rsi_lb, min_periods=1).min() <= rsi_long_cap)
         & (df["RSI_7"] >= 22.0)
         & (df["RSI_7"] <= rsi_long_cap + 12.0)
         & (df["RSI_7"] > df["RSI_7"].shift(1))
@@ -963,7 +996,7 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     )
 
     rebound_short = (
-        (df["RSI_7"].rolling(rsi_lb).max() >= rsi_short_floor)
+        (df["RSI_7"].rolling(rsi_lb, min_periods=1).max() >= rsi_short_floor)
         & (df["RSI_7"] <= 78.0)
         & (df["RSI_7"] >= rsi_short_floor - 12.0)
         & (df["RSI_7"] < df["RSI_7"].shift(1))
@@ -1843,10 +1876,13 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         spot_mode = is_spot_symbol(symbol)
         eff_leverage = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
+        dex_key = _dex_key_for_symbol(symbol)
+        min_bars_req = 20 if dex_key else 80
 
-        ohlcv_base = call_with_429_retry(exchange.fetch_ohlcv, symbol, timeframe=cfg.base_tf, limit=250)
-        if not ohlcv_base or len(ohlcv_base) < 80:
-            line = f"❌ Pas assez de données ({cfg.base_tf}) pour {symbol}"
+        ohlcv_base = _fetch_ohlcv_safe(symbol, timeframe=cfg.base_tf, limit=250, dex_key=dex_key)
+        if not ohlcv_base or len(ohlcv_base) < min_bars_req:
+            got_len = len(ohlcv_base) if ohlcv_base else 0
+            line = f"❌ Pas assez de données ({cfg.base_tf}: {got_len}/{min_bars_req}) pour {symbol}"
             analysis["detail"] = line
             log_event(line, is_trade=False)
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1854,14 +1890,13 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         df_base = pd.DataFrame(ohlcv_base, columns=["timestamp", "open", "high", "low", "close", "volume"])
 
         time.sleep(0.35)
-        ohlcv_htf = call_with_429_retry(exchange.fetch_ohlcv, symbol, timeframe=cfg.htf_tf, limit=cfg.htf_ema_period + 30)
-        if not ohlcv_htf or len(ohlcv_htf) < cfg.htf_ema_period + 2:
-            line = f"❌ Pas assez de données HTF ({cfg.htf_tf}) pour {symbol}"
-            analysis["detail"] = line
-            log_event(line, is_trade=False)
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+        htf_limit = cfg.htf_ema_period + 30
+        ohlcv_htf = _fetch_ohlcv_safe(symbol, timeframe=cfg.htf_tf, limit=htf_limit, dex_key=dex_key)
+        if not ohlcv_htf or len(ohlcv_htf) < 3:
+            df_htf = df_base.copy()
+        else:
+            df_htf = pd.DataFrame(ohlcv_htf, columns=["timestamp", "open", "high", "low", "close", "volume"])
 
-        df_htf = pd.DataFrame(ohlcv_htf, columns=["timestamp", "open", "high", "low", "close", "volume"])
         df = compute_scalping_indicators(df_base, df_htf, cfg)
 
         closed = df.iloc[-2]
@@ -2241,7 +2276,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        dex_key = _dex_key_for_symbol(symbol)
         entry_now_sec = time.time()
 
         if long_setup:
