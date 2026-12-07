@@ -60,9 +60,9 @@ MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "75.0"))
 
 # Activation optionnelle de GOLD / PAXG (HIP-3 / perp)
-ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "false").lower() == "true"
+ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
-GOLD_MIN_ATR_PCT = float(os.environ.get("GOLD_MIN_ATR_PCT", "0.0012"))
+GOLD_MIN_ATR_PCT = float(os.environ.get("GOLD_MIN_ATR_PCT", "0.0008"))
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
@@ -96,13 +96,13 @@ REQUIRE_EMA_SLOPE_DEFAULT = os.environ.get("REQUIRE_EMA_SLOPE", "true").lower() 
 EARLY_EXIT_ON_TREND_BREAK_DEFAULT = os.environ.get("EARLY_EXIT_ON_TREND_BREAK", "true").lower() == "true"
 DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "48"))
 DEFAULT_MIN_HOLD_BARS = int(os.environ.get("DEFAULT_MIN_HOLD_BARS", "3"))
-MIN_ADX_FLOOR = float(os.environ.get("MIN_ADX_FLOOR", "22.0"))
-DEFAULT_VOL_MULT = float(os.environ.get("DEFAULT_VOL_MULT", "1.15"))
-DEFAULT_MIN_ATR_PCT = float(os.environ.get("DEFAULT_MIN_ATR_PCT", "0.0010"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.8"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.0"))
-DEFAULT_TRAILING_ACT_MULT = float(os.environ.get("DEFAULT_TRAILING_ACT_MULT", "2.0"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.2"))
+MIN_ADX_FLOOR = float(os.environ.get("MIN_ADX_FLOOR", "20.0"))
+DEFAULT_VOL_MULT = float(os.environ.get("DEFAULT_VOL_MULT", "1.00"))
+DEFAULT_MIN_ATR_PCT = float(os.environ.get("DEFAULT_MIN_ATR_PCT", "0.0005"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.60"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.60"))
+DEFAULT_TRAILING_ACT_MULT = float(os.environ.get("DEFAULT_TRAILING_ACT_MULT", "2.00"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.00"))
 
 # Circuit breakers journaliers (activés par défaut, réinitialisés chaque jour UTC)
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "12"))
@@ -121,12 +121,13 @@ EMA_SLOW = 50
 RSI_PERIOD = 7
 RSI_LONG_MAX = float(os.environ.get("RSI_LONG_MAX", "45.0"))
 RSI_SHORT_MIN = float(os.environ.get("RSI_SHORT_MIN", "55.0"))
-RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "3"))
+RSI_LOOKBACK = int(os.environ.get("RSI_LOOKBACK", "5"))
 ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
 
 PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
+GOLD_SYMBOL_KEY = "IO-GOLD/USDC:USDC"
 
 
 @dataclass
@@ -183,6 +184,11 @@ def _make_pair_cfg(
     utc_start_hour: int = 0,
     utc_end_hour: int = 24,
     target_notional: float | None = None,
+    min_notional: float | None = None,
+    risk_per_trade_pct: float = 1.0,
+    leverage: int | None = None,
+    taker_fee: float = 0.00045,
+    slippage_pct: float = 0.0003,
     min_hold_bars: int = 0,
     min_atr_abs: float = 0.0,
     min_atr_pct: float = 0.0,
@@ -206,14 +212,16 @@ def _make_pair_cfg(
 
     tuned_vol_mult = round(max(0.20, vol_mult * VOL_MULT_SCALE), 3)
     tuned_cooldown = max(1, cooldown_bars - max(0, COOLDOWN_REDUCTION))
-    tuned_max_hold = max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS))
+    tuned_max_hold = max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS if max_hold_bars <= DEFAULT_MAX_HOLD_BARS else max_hold_bars))
     tuned_min_hold = max(0, int(min_hold_bars if min_hold_bars is not None else DEFAULT_MIN_HOLD_BARS))
 
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
     early_exit = EARLY_EXIT_ON_TREND_BREAK_DEFAULT if early_exit_on_trend_break is None else early_exit_on_trend_break
 
-    tuned_fee_buffer = max(0.0015, fee_buffer_pct)
+    tuned_fee_buffer = max(0.0010, fee_buffer_pct)
     notional_val = float(target_notional if target_notional is not None else UNIFORM_NOTIONAL)
+    min_notional_val = float(min_notional if min_notional is not None else min(10.0, notional_val))
+    lev_val = int(leverage if leverage is not None else LEVERAGE)
 
     return ScalpingPairConfig(
         symbol=symbol,
@@ -221,25 +229,27 @@ def _make_pair_cfg(
         base_tf=base_tf,
         htf_tf=htf_tf,
         htf_ema_period=50,
-        leverage=LEVERAGE,
+        leverage=lev_val,
         target_notional=notional_val,
-        min_notional=notional_val,
-        risk_per_trade_pct=2.0,
+        min_notional=min_notional_val,
+        risk_per_trade_pct=float(risk_per_trade_pct),
         atr_sl_mult=atr_sl_mult,
         atr_tp_mult=atr_tp_mult,
         trailing_activate_mult=act_mult,
         trailing_dist_mult=dist_mult,
         fee_buffer_pct=tuned_fee_buffer,
-        min_adx=max(MIN_ADX_FLOOR, min_adx),
+        min_adx=max(0.0, float(min_adx)),
         max_pullback_pct=max_pullback_pct,
         vol_mult=tuned_vol_mult,
         cooldown_bars=tuned_cooldown,
         max_hold_bars=tuned_max_hold,
         utc_start_hour=utc_start_hour,
         utc_end_hour=utc_end_hour,
+        taker_fee=float(taker_fee),
+        slippage_pct=float(slippage_pct),
         min_hold_bars=tuned_min_hold,
         min_atr_abs=min_atr_abs,
-        min_atr_pct=min_atr_pct,
+        min_atr_pct=float(min_atr_pct),
         rsi_long_max=rsi_long_max,
         rsi_short_min=rsi_short_min,
         rsi_lookback=rsi_lookback,
@@ -249,55 +259,81 @@ def _make_pair_cfg(
     )
 
 
+# =============================================================================
+# CONFIGURATION PAIRES — BTC & IO-GOLD (Hyperliquid)
+# Calibré pour capital ~100 USDC, notionnel 50 USDC, levier 5x
+# =============================================================================
+
 PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
     "BTC/USDC:USDC": _make_pair_cfg(
         symbol="BTC/USDC:USDC",
         asset_class="major",
-        base_tf=SCALP_BASE_TF,
-        htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=DEFAULT_ATR_SL_MULT,
-        atr_tp_mult=DEFAULT_ATR_TP_MULT,
-        trailing_activate_mult=DEFAULT_TRAILING_ACT_MULT,
-        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
-        fee_buffer_pct=0.0020,
-        min_adx=MIN_ADX_FLOOR,
-        max_pullback_pct=0.008,
-        vol_mult=DEFAULT_VOL_MULT,
-        cooldown_bars=8,
-        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        min_hold_bars=DEFAULT_MIN_HOLD_BARS,
-        min_atr_pct=DEFAULT_MIN_ATR_PCT,
+        base_tf="5m",
+        htf_tf="1h",
+        atr_sl_mult=1.60,
+        atr_tp_mult=2.60,
+        trailing_activate_mult=2.00,
+        trailing_dist_mult=1.00,
+        fee_buffer_pct=0.0015,
+        min_adx=20.0,
+        max_pullback_pct=0.0030,
+        vol_mult=1.00,
+        cooldown_bars=6,
+        max_hold_bars=48,
+        min_hold_bars=3,
+        min_atr_pct=0.0005,
+        rsi_long_max=45.0,
+        rsi_short_min=55.0,
+        rsi_lookback=5,
         utc_start_hour=0,
         utc_end_hour=24,
+        taker_fee=0.00045,
+        slippage_pct=0.00020,
+        leverage=5,
+        target_notional=50.0,
+        min_notional=10.0,
+        risk_per_trade_pct=1.0,
         enabled=True,
+    ),
+    GOLD_SYMBOL_KEY: _make_pair_cfg(
+        symbol=GOLD_SYMBOL_KEY,
+        asset_class="hip3",
+        base_tf="5m",
+        htf_tf="1h",
+        atr_sl_mult=2.20,
+        atr_tp_mult=3.80,
+        trailing_activate_mult=2.20,
+        trailing_dist_mult=1.50,
+        fee_buffer_pct=0.0022,
+        min_adx=24.0,
+        max_pullback_pct=0.0060,
+        vol_mult=1.30,
+        cooldown_bars=10,
+        max_hold_bars=36,
+        min_hold_bars=4,
+        min_atr_pct=0.0008,
+        rsi_long_max=40.0,
+        rsi_short_min=60.0,
+        rsi_lookback=5,
+        utc_start_hour=7,
+        utc_end_hour=22,
+        taker_fee=0.00045,
+        slippage_pct=0.00050,
+        leverage=5,
+        target_notional=50.0,
+        min_notional=10.0,
+        risk_per_trade_pct=1.0,
+        enabled=ENABLE_GOLD,
     ),
 }
 
-if ENABLE_GOLD:
-    PAIR_CONFIGS[PAXG_PLACEHOLDER] = _make_pair_cfg(
-        symbol=PAXG_PLACEHOLDER,
-        asset_class="gold",
-        base_tf=SCALP_BASE_TF,
-        htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=DEFAULT_ATR_SL_MULT,
-        atr_tp_mult=DEFAULT_ATR_TP_MULT,
-        trailing_activate_mult=DEFAULT_TRAILING_ACT_MULT,
-        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
-        fee_buffer_pct=0.0022,
-        min_adx=max(MIN_ADX_FLOOR, 24.0),
-        max_pullback_pct=0.006,
-        vol_mult=max(DEFAULT_VOL_MULT, 1.2),
-        cooldown_bars=10,
-        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        min_hold_bars=DEFAULT_MIN_HOLD_BARS,
-        min_atr_pct=GOLD_MIN_ATR_PCT,
-        utc_start_hour=0,
-        utc_end_hour=24,
-        target_notional=GOLD_NOTIONAL,
-        enabled=True,
-    )
-
 cryptos = [s for s in PAIR_CONFIGS.keys() if PAIR_CONFIGS[s].enabled]
+
+
+def roundtrip_cost_pct(cfg: ScalpingPairConfig) -> float:
+    """Coût aller-retour estimé (taker + slippage x2) en fraction."""
+    return 2.0 * (float(cfg.taker_fee or 0.0) + float(cfg.slippage_pct or 0.0))
+
 
 daily_trades = 0
 daily_losses = 0
@@ -748,7 +784,7 @@ def is_within_utc_window(utc_hour: int, start_h: int, end_h: int) -> bool:
     return utc_hour >= start_h or utc_hour < end_h
 
 
-def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: str):
+def _resolve_dynamic_symbol(placeholders: tuple[str, ...], keywords: tuple[str, ...], label: str):
     try:
         ensure_markets_loaded()
         markets = exchange.markets or {}
@@ -781,13 +817,20 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
         dex_info = f" | DEX={dex_key}" if dex_key else ""
 
         with state_lock:
-            cfg = PAIR_CONFIGS.pop(placeholder, None)
+            cfg = None
+            replaced_key = None
+            for ph in placeholders:
+                if ph in PAIR_CONFIGS:
+                    cfg = PAIR_CONFIGS.pop(ph)
+                    replaced_key = ph
+                    break
+
             if cfg is not None:
                 cfg.symbol = chosen
                 PAIR_CONFIGS[chosen] = cfg
 
-            if placeholder in cryptos:
-                idx = cryptos.index(placeholder)
+            if replaced_key and replaced_key in cryptos:
+                idx = cryptos.index(replaced_key)
                 cryptos[idx] = chosen
             elif chosen not in cryptos:
                 cryptos.append(chosen)
@@ -811,10 +854,10 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
                     "detail": "En attente...",
                 },
             )
-            if chosen != placeholder:
-                last_trade_bar_ts.pop(placeholder, None)
-                last_pair_lines.pop(placeholder, None)
-                last_pair_analysis.pop(placeholder, None)
+            if replaced_key and chosen != replaced_key:
+                last_trade_bar_ts.pop(replaced_key, None)
+                last_pair_lines.pop(replaced_key, None)
+                last_pair_analysis.pop(replaced_key, None)
 
         msg = f"📌 Symbole {label} résolu sur Hyperliquid : {chosen} ({mode_txt}{dex_info}) | Profil synchronisé"
         print(msg, flush=True)
@@ -828,7 +871,7 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
 
 
 def resolve_paxg_symbol():
-    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("PAXG", "GOLD", "XAU"), "PAXG/OR")
+    return _resolve_dynamic_symbol((PAXG_PLACEHOLDER, GOLD_SYMBOL_KEY), ("IO-GOLD", "PAXG", "GOLD", "XAU"), "PAXG/OR")
 
 
 def get_free_and_total_usdc():
@@ -951,61 +994,88 @@ def calculate_adx(df: pd.DataFrame, atr: pd.Series, period: int = ADX_PERIOD) ->
     return dx.ewm(alpha=1.0 / period, adjust=False).mean().fillna(0.0)
 
 
+# =============================================================================
+# INDICATEURS — VERSION ADAPTÉE BTC + IO-GOLD (sans lookahead)
+# =============================================================================
+
 def align_htf_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_period: int) -> pd.Series:
+    """
+    Aligne le biais HTF sur l'index base SANS lookahead.
+    Utilise ffill puis shift(1): à la barre t, seule la bougie HTF clôturée à t-epsilon est connue.
+    """
     htf = df_htf.copy()
     span_htf = min(htf_ema_period, max(5, len(htf)))
-    htf["HTF_EMA"] = htf["close"].ewm(span=span_htf, adjust=False).mean()
-    htf["HTF_BULL"] = (htf["close"] > htf["HTF_EMA"]).astype(float)
+    htf_col = f"HTF_EMA_{htf_ema_period}"
+    htf[htf_col] = htf["close"].ewm(span=span_htf, adjust=False).mean()
+    htf["HTF_BULL"] = (htf["close"] > htf[htf_col]).astype(float)
 
     base_idx = pd.DatetimeIndex(pd.to_datetime(df_base["timestamp"], unit="ms", utc=True))
     htf_idx = pd.DatetimeIndex(pd.to_datetime(htf["timestamp"], unit="ms", utc=True))
 
     htf_series = pd.Series(htf["HTF_BULL"].values, index=htf_idx)
     htf_series = htf_series[~htf_series.index.duplicated(keep="last")].sort_index()
-    combined_idx = base_idx.union(htf_idx).sort_values()
 
+    combined_idx = base_idx.union(htf_idx).sort_values()
     aligned = htf_series.reindex(combined_idx).ffill().reindex(base_idx)
     return aligned.shift(1).bfill().fillna(0.5).reset_index(drop=True)
 
 
 def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg: ScalpingPairConfig) -> pd.DataFrame:
+    """
+    Calcule tous les indicateurs de scalping sur la base TF,
+    y compris le filtre HTF aligné sans lookahead.
+    """
     df = df_base.copy()
+
+    # --- EMAs ---
     df["EMA_9"] = df["close"].ewm(span=EMA_FAST, adjust=False).mean()
     df["EMA_21"] = df["close"].ewm(span=EMA_MEDIUM, adjust=False).mean()
     df["EMA_50"] = df["close"].ewm(span=EMA_SLOW, adjust=False).mean()
 
+    # --- RSI de Wilder ---
     df["RSI_7"] = wilders_rsi(df["close"], RSI_PERIOD)
+
+    # --- ATR de Wilder ---
     df["ATR_14"] = calculate_atr(df, ATR_PERIOD)
+
+    # --- ADX de Wilder ---
     df["ADX_14"] = calculate_adx(df, df["ATR_14"], ADX_PERIOD)
 
+    # --- Volume relatif ---
     df["VOL_SMA"] = df["volume"].rolling(window=VOL_SMA_PERIOD, min_periods=1).mean()
     df["VOL_RATIO"] = df["volume"] / df["VOL_SMA"].replace(0, np.nan)
 
+    # --- Pullback vs EMA_21 ---
     df["PULLBACK_PCT"] = (df["close"] - df["EMA_21"]).abs() / df["EMA_21"].replace(0, np.nan)
 
+    # --- Zones RSI pullback (évaluées sur barre close connue) ---
     rsi_long_cap = cfg.rsi_long_max if cfg.rsi_long_max is not None else RSI_LONG_MAX
     rsi_short_floor = cfg.rsi_short_min if cfg.rsi_short_min is not None else RSI_SHORT_MIN
     rsi_lb = max(1, int(cfg.rsi_lookback if cfg.rsi_lookback is not None else RSI_LOOKBACK))
 
+    # LONG : RSI était en zone de survente récente, rebondit vers le haut
     rebound_long = (
-        (df["RSI_7"].rolling(rsi_lb, min_periods=1).min() <= rsi_long_cap)
-        & (df["RSI_7"] >= 22.0)
-        & (df["RSI_7"] <= rsi_long_cap + 12.0)
+        (df["RSI_7"].rolling(rsi_lb, min_periods=1).min() <= rsi_long_cap - 15.0)
+        & (df["RSI_7"] > 22.0)
+        & (df["RSI_7"] <= rsi_long_cap + 8.0)
         & (df["RSI_7"] > df["RSI_7"].shift(1))
         & (df["close"] > df["open"])
     )
 
+    # SHORT : RSI était en zone de surachat récente, rebondit vers le bas
     rebound_short = (
-        (df["RSI_7"].rolling(rsi_lb, min_periods=1).max() >= rsi_short_floor)
-        & (df["RSI_7"] <= 78.0)
-        & (df["RSI_7"] >= rsi_short_floor - 12.0)
+        (df["RSI_7"].rolling(rsi_lb, min_periods=1).max() >= rsi_short_floor + 15.0)
+        & (df["RSI_7"] < 78.0)
+        & (df["RSI_7"] >= rsi_short_floor - 8.0)
         & (df["RSI_7"] < df["RSI_7"].shift(1))
         & (df["close"] < df["open"])
     )
 
+    # --- HTF aligné SANS LOOKAHEAD ---
     df["HTF_BULL_SAFE"] = align_htf_to_base(df, df_htf, cfg.htf_ema_period)
     df["HTF_BEAR_SAFE"] = 1.0 - df["HTF_BULL_SAFE"]
 
+    # --- Tendance courte EMA ---
     ema_bull = (df["EMA_9"] >= df["EMA_21"]) & (df["close"] >= df["EMA_50"])
     ema_bear = (df["EMA_9"] <= df["EMA_21"]) & (df["close"] <= df["EMA_50"])
 
@@ -1016,14 +1086,18 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     near_ema21 = df["PULLBACK_PCT"] <= cfg.max_pullback_pct
     adx_ok = df["ADX_14"] >= cfg.min_adx
     vol_ok = df["VOL_RATIO"] >= cfg.vol_mult
-    atr_ok = (df["ATR_14"] >= cfg.min_atr_abs) if cfg.min_atr_abs > 0 else True
+    atr_abs_ok = (df["ATR_14"] >= cfg.min_atr_abs) if cfg.min_atr_abs > 0 else True
+    atr_pct_ok = ((df["ATR_14"] / df["close"].replace(0, np.nan)) >= cfg.min_atr_pct) if cfg.min_atr_pct > 0 else True
+    atr_ok = atr_abs_ok & atr_pct_ok
 
+    # --- Diagnostics pour le dashboard ---
     df["DIAG_EMA_BULL"] = ema_bull
     df["DIAG_EMA_BEAR"] = ema_bear
     df["DIAG_NEAR_EMA21"] = near_ema21
     df["DIAG_REB_LONG"] = rebound_long
     df["DIAG_REB_SHORT"] = rebound_short
 
+    # --- Signaux bruts (évalués sur barre i-1, exécution à l'open de i) ---
     df["LONG_SETUP"] = (
         (df["HTF_BULL_SAFE"] == 1.0)
         & ema_bull
@@ -1078,7 +1152,7 @@ def compute_notional_net_pnl(pos, pnl_usdc: float, cfg: ScalpingPairConfig):
     notional = float(pos.get("notional") or 0.0)
     if notional <= 0 and contracts > 0 and entry > 0:
         notional = contracts * entry
-    roundtrip_cost_ratio = 2.0 * (float(cfg.taker_fee or 0.0) + float(cfg.slippage_pct or 0.0))
+    roundtrip_cost_ratio = roundtrip_cost_pct(cfg)
     est_roundtrip_fees_usdc = notional * roundtrip_cost_ratio if notional > 0 else 0.0
     notional_pnl_pct = (pnl_usdc / notional) if notional > 0 else 0.0
     net_notional_pnl_pct = notional_pnl_pct - roundtrip_cost_ratio
@@ -1680,7 +1754,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             notional_est = float(pos.get("notional") or 0.0)
             if notional_est <= 0:
                 notional_est = contracts * price
-            roundtrip_cost_ratio = 2.0 * (float(cfg.taker_fee or 0.0) + float(cfg.slippage_pct or 0.0))
+            roundtrip_cost_ratio = roundtrip_cost_pct(cfg)
             used_fee = notional_est * roundtrip_cost_ratio
             net_real_pnl = real_pnl_usdc - used_fee
 
@@ -1799,7 +1873,7 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     return amount, required_margin, ""
 
 
-def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bool, htf_bear: bool, adx: float, vol_ratio: float, atr: float) -> str:
+def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bool, htf_bear: bool, adx: float, vol_ratio: float, atr: float, atr_pct: float) -> str:
     ema_bull = bool(closed.get("DIAG_EMA_BULL", False))
     ema_bear = bool(closed.get("DIAG_EMA_BEAR", False))
     near_ema21 = bool(closed.get("DIAG_NEAR_EMA21", False))
@@ -1833,6 +1907,8 @@ def _build_missing_filters_summary(closed, cfg: ScalpingPairConfig, htf_bull: bo
         common_missing.append(f"VOL<{cfg.vol_mult:.2f}x")
     if cfg.min_atr_abs > 0 and atr < cfg.min_atr_abs:
         common_missing.append("ATR")
+    if cfg.min_atr_pct > 0 and atr_pct < cfg.min_atr_pct:
+        common_missing.append(f"ATR%<{cfg.min_atr_pct*100:.2f}%")
 
     l_txt = "OK" if not missing_long else ",".join(missing_long)
     s_txt = "OK" if not missing_short else ",".join(missing_short)
@@ -1985,7 +2061,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             sec_elapsed = max(0.0, now_sec - entry_time_sec)
             req_min_bars = max(int(cfg.min_hold_bars or 0), int(DEFAULT_MIN_HOLD_BARS or 0))
             min_hold_ok = (bars_elapsed >= req_min_bars) and (sec_elapsed >= MIN_HOLD_SECONDS)
-            tp_min_time_ok = sec_elapsed >= MIN_HOLD_SECONDS
+            tp_min_time_ok = (bars_elapsed >= req_min_bars) and (sec_elapsed >= MIN_HOLD_SECONDS)
 
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | PnL {real_pnl_usdc:+.4f}$ ({pnl_pct*100:+.2f}%)"
@@ -2005,7 +2081,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            activate_threshold = float(cfg.fee_buffer_pct or 0.0020) * 2.0
+            activate_threshold = float(cfg.fee_buffer_pct or 0.0015) * 2.0
             trail_dist = max(float(cfg.trailing_dist_mult or DEFAULT_TRAILING_DIST_MULT), 0.1) * atr
 
             if side == "long":
@@ -2059,7 +2135,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-                if live_price <= sl_price:
+                if min_hold_ok and live_price <= sl_price:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct, real_pnl_usdc, signal_bar_ts, balance_hint=free_usdc)
                     analysis["status"] = f"Clôturée ({sl_label})"
                     analysis["detail"] = line
@@ -2136,7 +2212,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-                if live_price >= sl_price:
+                if min_hold_ok and live_price >= sl_price:
                     line = close_position(symbol, pos, sl_label, live_price, pnl_pct, real_pnl_usdc, signal_bar_ts, balance_hint=free_usdc)
                     analysis["status"] = f"Clôturée ({sl_label})"
                     analysis["detail"] = line
@@ -2177,7 +2253,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         long_setup = bool(closed["LONG_SETUP"])
         short_setup = (not spot_mode) and bool(closed["SHORT_SETUP"])
-        diag_summary = _build_missing_filters_summary(closed, cfg, htf_bull, htf_bear, adx, vol_ratio, atr)
+        diag_summary = _build_missing_filters_summary(closed, cfg, htf_bull, htf_bear, adx, vol_ratio, atr, atr_pct)
 
         if long_setup:
             setup_label = f"Scalp LONG ({cfg.base_tf}/{cfg.htf_tf} | {cfg.asset_class})"
