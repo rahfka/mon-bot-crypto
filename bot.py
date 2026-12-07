@@ -704,6 +704,10 @@ def _dex_key_for_symbol(symbol: str) -> str:
     base = symbol.split("/")[0].upper()
     if "-" in base:
         return base.split("-", 1)[0].lower()
+    if ":" in base:
+        prefix = base.split(":", 1)[0].lower()
+        if prefix and not prefix.isdigit():
+            return prefix
     return ""
 
 
@@ -743,25 +747,15 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
         if not candidates:
             return None
 
-        perp_candidates = [
-            s for s in candidates
-            if (markets.get(s) or {}).get("swap") is True or ":" in s
-        ]
-        perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
-        spot_usdc = [s for s in candidates if "USDC" in s.upper() and s not in perp_candidates]
+        def _priority_key(sym: str):
+            u = sym.upper()
+            is_perp = 0 if ((markets.get(sym) or {}).get("swap") is True or ":" in sym) else 1
+            is_usdc = 0 if "USDC" in u else 1
+            gold_rank = 0 if ("GOLD" in u or "XAU" in u) else 1
+            return (is_perp, is_usdc, gold_rank, sym)
 
-        if perp_usdc:
-            chosen = perp_usdc[0]
-            mode_txt = "PERP"
-        elif perp_candidates:
-            chosen = perp_candidates[0]
-            mode_txt = "PERP"
-        elif spot_usdc:
-            chosen = spot_usdc[0]
-            mode_txt = "SPOT"
-        else:
-            chosen = candidates[0]
-            mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
+        chosen = sorted(candidates, key=_priority_key)[0]
+        mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
 
         dex_key = _dex_key_for_symbol(chosen)
         dex_info = f" | DEX={dex_key}" if dex_key else ""
@@ -814,7 +808,7 @@ def _resolve_dynamic_symbol(placeholder: str, keywords: tuple[str, ...], label: 
 
 
 def resolve_paxg_symbol():
-    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("PAXG", "GOLD", "XAU"), "PAXG/OR")
+    return _resolve_dynamic_symbol(PAXG_PLACEHOLDER, ("GOLD", "XAU", "PAXG"), "PAXG/OR")
 
 
 def get_free_and_total_usdc():
