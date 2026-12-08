@@ -59,17 +59,17 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "85.0"))
 
-# Activation Or (GOLD-USDC / IO-GOLD / PAXG) + BTC
+# Activation des 2 marchés demandés : BTC-USD et GOLD-USD
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
-PREFER_GOLD_OVER_PAXG = os.environ.get("PREFER_GOLD_OVER_PAXG", "true").lower() == "true"
+IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP PROFIT NET) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
-TRAILING_ACTIVATE_USDC = float(os.environ.get("TRAILING_ACTIVATE_USDC", "0.14"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.04"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.04"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.02"))
+TRAILING_ACTIVATE_USDC = float(os.environ.get("TRAILING_ACTIVATE_USDC", "0.01"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.03"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.01"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.01"))
 
 # === Entrées maker (assouplies avec repli market activé par défaut) ===
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "true").lower() == "true"
@@ -84,7 +84,7 @@ TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
-# Ajustements fréquence, scalping rapide & règles assouplies
+# Ajustements fréquence, scalping rapide & réouverture immédiate après clôture
 SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
 SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
 VOL_MULT_SCALE = float(os.environ.get("VOL_MULT_SCALE", "1.0"))
@@ -124,8 +124,9 @@ ADX_PERIOD = 14
 ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
 
+BTC_SYMBOL_KEY = "BTC-USD"
+GOLD_SYMBOL_KEY = "GOLD-USD"
 PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
-GOLD_SYMBOL_KEY = "GOLD-USDC"
 
 
 @dataclass
@@ -208,7 +209,7 @@ def _make_pair_cfg(
     )
 
     tuned_vol_mult = round(max(0.20, vol_mult * VOL_MULT_SCALE), 3)
-    tuned_cooldown = max(1, cooldown_bars - COOLDOWN_REDUCTION)
+    tuned_cooldown = 0 if IMMEDIATE_REENTRY_ON_CLOSE else max(1, cooldown_bars - COOLDOWN_REDUCTION)
     tuned_max_hold = max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS))
 
     slope_req = REQUIRE_EMA_SLOPE_DEFAULT if require_ema_slope is None else require_ema_slope
@@ -256,8 +257,8 @@ def _make_pair_cfg(
 
 
 PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
-    "BTC/USDC:USDC": _make_pair_cfg(
-        symbol="BTC/USDC:USDC",
+    BTC_SYMBOL_KEY: _make_pair_cfg(
+        symbol=BTC_SYMBOL_KEY,
         asset_class="major",
         base_tf=SCALP_BASE_TF,
         htf_tf=SCALP_HTF_TF,
@@ -269,7 +270,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         min_adx=MIN_ADX_FLOOR,
         max_pullback_pct=0.0250,
         vol_mult=DEFAULT_VOL_MULT,
-        cooldown_bars=2,
+        cooldown_bars=0 if IMMEDIATE_REENTRY_ON_CLOSE else 2,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         min_hold_bars=1,
         min_atr_pct=DEFAULT_MIN_ATR_PCT,
@@ -290,7 +291,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         min_adx=MIN_ADX_FLOOR,
         max_pullback_pct=0.0250,
         vol_mult=DEFAULT_VOL_MULT,
-        cooldown_bars=2,
+        cooldown_bars=0 if IMMEDIATE_REENTRY_ON_CLOSE else 2,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -754,142 +755,117 @@ def is_within_utc_window(utc_hour: int, start_h: int, end_h: int) -> bool:
     return utc_hour >= start_h or utc_hour < end_h
 
 
-def _pick_gold_candidate(symbols: list[str], markets: dict) -> tuple[str | None, str]:
-    exact_gold_usdc = [
-        s for s in symbols
-        if s.upper() in ("GOLD-USDC", "GOLD/USDC", "GOLD/USDC:USDC")
-    ]
-    if exact_gold_usdc:
-        return exact_gold_usdc[0], "GOLD-USDC exact"
+def _replace_symbol_in_state(old_keys: tuple[str, ...], chosen: str, label: str, match_kind: str):
+    dex_key = _dex_key_for_symbol(chosen)
+    dex_info = f" | DEX={dex_key}" if dex_key else ""
+    mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
 
-    gold_perp_usdc = [
-        s for s in symbols
-        if ("GOLD" in s.upper() or "XAU" in s.upper())
-        and "PAXG" not in s.upper()
-        and "USDC" in s.upper()
-        and ((markets.get(s) or {}).get("swap") is True or ":" in s or "-" in s)
-    ]
-    if gold_perp_usdc:
-        return gold_perp_usdc[0], "GOLD/XAU USDC"
+    with state_lock:
+        cfg = None
+        replaced_key = None
+        for k in old_keys:
+            if k in PAIR_CONFIGS:
+                cfg = PAIR_CONFIGS.pop(k)
+                replaced_key = k
+                break
 
-    io_gold = [
-        s for s in symbols
-        if "IO-GOLD" in s.upper()
-    ]
-    if io_gold:
-        return io_gold[0], "IO-GOLD"
+        if cfg is not None:
+            cfg.symbol = chosen
+            PAIR_CONFIGS[chosen] = cfg
 
-    if not PREFER_GOLD_OVER_PAXG:
-        paxg_usdc = [
-            s for s in symbols
-            if "PAXG" in s.upper() and "USDC" in s.upper()
-        ]
-        if paxg_usdc:
-            return paxg_usdc[0], "PAXG-USDC"
+        if replaced_key and replaced_key in cryptos:
+            idx = cryptos.index(replaced_key)
+            cryptos[idx] = chosen
+        elif chosen not in cryptos:
+            cryptos.append(chosen)
 
-    candidates = [
-        s for s in symbols
-        if any(k in s.upper() for k in ("GOLD", "XAU", "IO-GOLD", "PAXG"))
-    ]
-    if not candidates:
-        return None, ""
+        last_trade_bar_ts.setdefault(chosen, None)
+        last_pair_lines.setdefault(chosen, "En attente du premier scan...")
+        last_pair_analysis.setdefault(
+            chosen,
+            {
+                "symbol": chosen,
+                "status": "En attente",
+                "price": None,
+                "rsi": None,
+                "vol_ratio": None,
+                "atr_pct": None,
+                "adx": None,
+                "ema9": None,
+                "ema21": None,
+                "ema50": None,
+                "setup": "Aucun",
+                "detail": "En attente...",
+            },
+        )
+        if replaced_key and chosen != replaced_key:
+            last_trade_bar_ts.pop(replaced_key, None)
+            last_pair_lines.pop(replaced_key, None)
+            last_pair_analysis.pop(replaced_key, None)
 
-    perp_candidates = [
-        s for s in candidates
-        if (markets.get(s) or {}).get("swap") is True or ":" in s
-    ]
-    perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
-    spot_usdc = [s for s in candidates if "USDC" in s.upper() and s not in perp_candidates]
-
-    if perp_usdc:
-        return perp_usdc[0], "PERP USDC"
-    if perp_candidates:
-        return perp_candidates[0], "PERP"
-    if spot_usdc:
-        return spot_usdc[0], "SPOT USDC"
-    return candidates[0], "AUTRE"
+    msg = f"📌 Symbole {label} résolu sur Hyperliquid : {chosen} ({mode_txt}, {match_kind}{dex_info}) | Profil synchronisé"
+    print(msg, flush=True)
+    log_event(msg, is_trade=False)
+    return chosen
 
 
-def _resolve_dynamic_symbol(placeholders: tuple[str, ...], keywords: tuple[str, ...], label: str):
+def resolve_btc_symbol():
     try:
         ensure_markets_loaded()
         markets = exchange.markets or {}
         symbols = list(markets.keys())
-        chosen, match_kind = _pick_gold_candidate(symbols, markets)
-        if not chosen:
-            candidates = [s for s in symbols if any(k in s.upper() for k in keywords)]
-            if not candidates:
-                msg = f"ℹ️ Aucun symbole {label} trouvé sur Hyperliquid (GOLD-USDC absent du marché)."
-                print(msg, flush=True)
-                log_event(msg, is_trade=False)
-                return None
-            chosen = candidates[0]
-            match_kind = "FALLBACK"
-
-        dex_key = _dex_key_for_symbol(chosen)
-        dex_info = f" | DEX={dex_key}" if dex_key else ""
-        mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
-
-        with state_lock:
-            cfg = None
-            replaced_key = None
-            for ph in placeholders:
-                if ph in PAIR_CONFIGS:
-                    cfg = PAIR_CONFIGS.pop(ph)
-                    replaced_key = ph
-                    break
-
-            if cfg is not None:
-                cfg.symbol = chosen
-                PAIR_CONFIGS[chosen] = cfg
-
-            if replaced_key and replaced_key in cryptos:
-                idx = cryptos.index(replaced_key)
-                cryptos[idx] = chosen
-            elif chosen not in cryptos:
-                cryptos.append(chosen)
-
-            last_trade_bar_ts.setdefault(chosen, None)
-            last_pair_lines.setdefault(chosen, "En attente du premier scan...")
-            last_pair_analysis.setdefault(
-                chosen,
-                {
-                    "symbol": chosen,
-                    "status": "En attente",
-                    "price": None,
-                    "rsi": None,
-                    "vol_ratio": None,
-                    "atr_pct": None,
-                    "adx": None,
-                    "ema9": None,
-                    "ema21": None,
-                    "ema50": None,
-                    "setup": "Aucun",
-                    "detail": "En attente...",
-                },
-            )
-            if replaced_key and chosen != replaced_key:
-                last_trade_bar_ts.pop(replaced_key, None)
-                last_pair_lines.pop(replaced_key, None)
-                last_pair_analysis.pop(replaced_key, None)
-
-        msg = f"📌 Symbole {label} résolu sur Hyperliquid : {chosen} ({mode_txt}, {match_kind}{dex_info}) | Profil synchronisé"
+        for exact in ("BTC-USD", "BTC/USD", "BTC/USDC:USDC", "BTC-USDC"):
+            for s in symbols:
+                if s.upper() == exact:
+                    return _replace_symbol_in_state((BTC_SYMBOL_KEY,), s, "BTC-USD", f"exact {exact}")
+        btc_perp_usdc = [
+            s for s in symbols
+            if "BTC" in s.upper()
+            and ("USDC" in s.upper() or "USD" in s.upper())
+            and ((markets.get(s) or {}).get("swap") is True or ":" in s or "-" in s)
+        ]
+        if btc_perp_usdc:
+            return _replace_symbol_in_state((BTC_SYMBOL_KEY,), btc_perp_usdc[0], "BTC-USD", "BTC USD/USDC")
+        return BTC_SYMBOL_KEY
+    except Exception as e:
+        msg = f"⚠️ Impossible de résoudre le symbole BTC-USD : {e}"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
-        return chosen
+        return BTC_SYMBOL_KEY
+
+
+def resolve_gold_symbol():
+    try:
+        ensure_markets_loaded()
+        markets = exchange.markets or {}
+        symbols = list(markets.keys())
+        for exact in ("GOLD-USD", "GOLD-USDC", "GOLD/USDC:USDC", "GOLD/USD", "PAXG/USDC:USDC", "PAXG-USDC"):
+            for s in symbols:
+                if s.upper() == exact:
+                    return _replace_symbol_in_state(
+                        (GOLD_SYMBOL_KEY, PAXG_PLACEHOLDER), s, "GOLD-USD", f"exact {exact}"
+                    )
+        gold_candidates = [
+            s for s in symbols
+            if any(k in s.upper() for k in ("GOLD-USD", "GOLD-USDC", "IO-GOLD", "GOLD", "XAU", "PAXG"))
+        ]
+        if not gold_candidates:
+            msg = "ℹ️ Aucun symbole GOLD-USD / Or trouvé sur Hyperliquid."
+            print(msg, flush=True)
+            log_event(msg, is_trade=False)
+            return None
+        perp_usd = [
+            s for s in gold_candidates
+            if ("USDC" in s.upper() or "USD" in s.upper())
+            and ((markets.get(s) or {}).get("swap") is True or ":" in s or "-" in s)
+        ]
+        chosen = perp_usd[0] if perp_usd else gold_candidates[0]
+        return _replace_symbol_in_state((GOLD_SYMBOL_KEY, PAXG_PLACEHOLDER), chosen, "GOLD-USD", "GOLD/PAXG")
     except Exception as e:
-        msg = f"⚠️ Impossible de résoudre le symbole {label} : {e}"
+        msg = f"⚠️ Impossible de résoudre le symbole GOLD-USD : {e}"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return None
-
-
-def resolve_paxg_symbol():
-    return _resolve_dynamic_symbol(
-        (PAXG_PLACEHOLDER, GOLD_SYMBOL_KEY),
-        ("GOLD-USDC", "IO-GOLD", "GOLD", "XAU", "PAXG"),
-        "GOLD/PAXG",
-    )
 
 
 def get_free_and_total_usdc():
@@ -1672,8 +1648,10 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                 cancel_open_orders_for_symbol(symbol)
                 with state_lock:
                     active_position_meta.pop(symbol, None)
-                    if closed_bar_ts is not None:
+                    if not IMMEDIATE_REENTRY_ON_CLOSE and closed_bar_ts is not None:
                         last_trade_bar_ts[symbol] = closed_bar_ts
+                    elif IMMEDIATE_REENTRY_ON_CLOSE:
+                        last_trade_bar_ts[symbol] = None
                 sync_external_closures([symbol])
                 info_msg = f"ℹ️ Position {symbol} déjà clôturée sur Hyperliquid (synchronisation état effectuée)."
                 print(info_msg, flush=True)
@@ -1699,8 +1677,10 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                 if "reduce only order would increase position" in str(order_err).lower():
                     with state_lock:
                         active_position_meta.pop(symbol, None)
-                        if closed_bar_ts is not None:
+                        if not IMMEDIATE_REENTRY_ON_CLOSE and closed_bar_ts is not None:
                             last_trade_bar_ts[symbol] = closed_bar_ts
+                        elif IMMEDIATE_REENTRY_ON_CLOSE:
+                            last_trade_bar_ts[symbol] = None
                     sync_external_closures([symbol])
                     info_msg = f"ℹ️ Position {symbol} déjà fermée à l'instant sur Hyperliquid (reduceOnly ignoré)."
                     print(info_msg, flush=True)
@@ -1731,8 +1711,10 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         direction_label = "LONG" if side == "long" else "SHORT"
         with state_lock:
             active_position_meta.pop(symbol, None)
-            if closed_bar_ts is not None:
+            if not IMMEDIATE_REENTRY_ON_CLOSE and closed_bar_ts is not None:
                 last_trade_bar_ts[symbol] = closed_bar_ts
+            elif IMMEDIATE_REENTRY_ON_CLOSE:
+                last_trade_bar_ts[symbol] = None
             daily_realized_pnl_usdc += net_real_pnl
             if net_real_pnl < 0:
                 daily_losses += 1
@@ -2043,9 +2025,11 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            activate_pnl_target = max(
-                est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC),
-                TRAILING_ACTIVATE_USDC if TRAILING_ACTIVATE_USDC > 0 else (est_fees_usdc + 0.04),
+            # Activation immédiate dès que la position est positive et que les frais sont couverts
+            fees_covered_and_positive = (
+                real_pnl_usdc > 0.0
+                and projected_net_pnl_usdc >= min_net_exit_req
+                and real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
             )
             callback_usdc = max(0.02, float(TRAILING_CALLBACK_USDC))
             trail_dist_px = max(float(cfg.trailing_dist_mult or DEFAULT_TRAILING_DIST_MULT), 0.1) * atr
@@ -2060,7 +2044,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     trough_px = min(float(meta.get("trough_price", entry)), live_price)
                     meta["trough_price"] = trough_px
 
-                if not trailing_active and new_peak_pnl >= activate_pnl_target and projected_net_pnl_usdc >= min_net_exit_req:
+                if fees_covered_and_positive:
                     trailing_active = True
                     meta["trailing_active"] = True
 
@@ -2188,17 +2172,18 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        with state_lock:
-            last_ts = last_trade_bar_ts.get(symbol)
-        if last_ts is not None:
-            tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
-            bars_since = elapsed_bars_between(last_ts, current_bar_ts, tf_sec)
-            if bars_since < cfg.cooldown_bars:
-                rem_bars = cfg.cooldown_bars - bars_since
-                line = f"⏳ Cooldown ({rem_bars} bougies {cfg.base_tf}) sur {symbol} | {setup_label}"
-                analysis["status"] = f"Cooldown ({rem_bars}b)"
-                analysis["detail"] = line
-                return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+        if not IMMEDIATE_REENTRY_ON_CLOSE and cfg.cooldown_bars > 0:
+            with state_lock:
+                last_ts = last_trade_bar_ts.get(symbol)
+            if last_ts is not None:
+                tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
+                bars_since = elapsed_bars_between(last_ts, current_bar_ts, tf_sec)
+                if bars_since < cfg.cooldown_bars:
+                    rem_bars = cfg.cooldown_bars - bars_since
+                    line = f"⏳ Cooldown ({rem_bars} bougies {cfg.base_tf}) sur {symbol} | {setup_label}"
+                    analysis["status"] = f"Cooldown ({rem_bars}b)"
+                    analysis["detail"] = line
+                    return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if cfg.min_atr_abs > 0 and atr < cfg.min_atr_abs:
             line = f"🧊 ATR trop faible ({atr:.4f}$ < {cfg.min_atr_abs:.4f}$) sur {symbol} | {setup_label} | {diag_summary}"
@@ -2288,7 +2273,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
                     }
-                    last_trade_bar_ts[symbol] = current_bar_ts
+                    last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else current_bar_ts
                     daily_trades += 1
                 free_usdc = max(0.0, free_usdc - required_margin)
                 used_margin_usdc += required_margin
@@ -2328,7 +2313,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
                     }
-                    last_trade_bar_ts[symbol] = current_bar_ts
+                    last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else current_bar_ts
                     daily_trades += 1
                 if not spot_mode:
                     total_open_positions += 1
@@ -2383,7 +2368,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
                     }
-                    last_trade_bar_ts[symbol] = current_bar_ts
+                    last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else current_bar_ts
                     daily_trades += 1
                 free_usdc = max(0.0, free_usdc - required_margin)
                 used_margin_usdc += required_margin
@@ -2422,7 +2407,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
                     }
-                    last_trade_bar_ts[symbol] = current_bar_ts
+                    last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else current_bar_ts
                     daily_trades += 1
                 total_open_positions += 1
                 free_usdc = max(0.0, free_usdc - required_margin)
@@ -2474,12 +2459,11 @@ def bot_loop():
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
 
-    resolved_gold = None
-    if ENABLE_GOLD:
-        resolved_gold = resolve_paxg_symbol()
+    resolved_btc = resolve_btc_symbol()
+    resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
 
     log_event(
-        f"Démarrage du bot ({mode_label}) - BTC+GOLD (règles assouplies) / Maker={'ON' if USE_MAKER_ENTRY else 'OFF'} "
+        f"Démarrage du bot ({mode_label}) - BTC-USD+GOLD-USD / Maker={'ON' if USE_MAKER_ENTRY else 'OFF'} "
         f"| max {MAX_TOTAL_POSITIONS} trade(s) / {UNIFORM_NOTIONAL}$ / marge max {MAX_MARGIN_USAGE_PCT:.0f}%",
         is_trade=False,
     )
@@ -2493,11 +2477,12 @@ def bot_loop():
             set_initial_leverage(crypto, lev)
             time.sleep(1.0)
 
-        if resolved_gold and resolved_gold not in initial_symbols:
-            cfg_g = PAIR_CONFIGS.get(resolved_gold)
-            lev_g = cfg_g.leverage if cfg_g else LEVERAGE
-            set_initial_leverage(resolved_gold, lev_g)
-            time.sleep(1.0)
+        for sym_res in (resolved_btc, resolved_gold):
+            if sym_res and sym_res not in initial_symbols:
+                cfg_r = PAIR_CONFIGS.get(sym_res)
+                lev_r = cfg_r.leverage if cfg_r else LEVERAGE
+                set_initial_leverage(sym_res, lev_r)
+                time.sleep(1.0)
 
         _, initial_eq = get_free_and_total_usdc()
         with state_lock:
