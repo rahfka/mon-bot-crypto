@@ -63,13 +63,15 @@ MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
-ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "true").lower() == "true"
+ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "false").lower() == "true"
+REQUIRE_REAL_SETUP = os.environ.get("REQUIRE_REAL_SETUP", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP DÈS PROFIT NET > FRAIS) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.02"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.01"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.01"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.03"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.02"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.03"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.02"))
 
 # Entrées directes par défaut pour ouvrir immédiatement à la fermeture de la précédente
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
@@ -83,10 +85,10 @@ ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
 SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
 SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
-DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "18"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.00"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "1.65"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.60"))
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.20"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.50"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.75"))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
@@ -171,7 +173,7 @@ def _make_pair_cfg(
         trailing_dist_mult=max(0.25, trailing_dist_mult),
         fee_buffer_pct=max(0.0012, fee_buffer_pct),
         cooldown_bars=0 if IMMEDIATE_REENTRY_ON_CLOSE else max(0, cooldown_bars),
-        max_hold_bars=max(4, min(max_hold_bars, DEFAULT_MAX_HOLD_BARS)),
+        max_hold_bars=max(4, max_hold_bars),
         utc_start_hour=utc_start_hour,
         utc_end_hour=utc_end_hour,
         taker_fee=float(taker_fee),
@@ -345,6 +347,7 @@ def save_daily_state():
                     "peak_price": float(m.get("peak_price") or 0.0),
                     "trough_price": float(m.get("trough_price") or 0.0),
                     "peak_pnl_usdc": float(m.get("peak_pnl_usdc") or 0.0),
+                    "peak_net_pnl_usdc": float(m.get("peak_net_pnl_usdc") or 0.0),
                     "trailing_active": bool(m.get("trailing_active", False)),
                     "initial_sl_price": float(m.get("initial_sl_price") or 0.0),
                     "last_synced_sl": m.get("last_synced_sl"),
@@ -945,8 +948,8 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
         + (df["HTF_BEAR_SAFE"] == 1.0).astype(int)
     )
 
-    df["LONG_SETUP"] = bull_score >= bear_score
-    df["SHORT_SETUP"] = bear_score > bull_score
+    df["LONG_SETUP"] = (bull_score == 3)
+    df["SHORT_SETUP"] = (bear_score == 3)
     return df
 
 
@@ -1741,6 +1744,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             est_fees_usdc = max(0.001, est_roundtrip_fees)
             projected_net_pnl_usdc = real_pnl_usdc - est_fees_usdc
             min_net_exit_req = max(0.005, MIN_NET_PROFIT_EXIT_USDC)
+            min_trail_activation_net = max(min_net_exit_req, MIN_TRAILING_ACTIVATION_NET_USDC)
 
             usdc_sl_px = compute_usdc_sl_price(side, entry, contracts, MAX_LOSS_PER_TRADE_USDC)
             default_init_sl = usdc_sl_px if MAX_LOSS_PER_TRADE_USDC > 0 else (
@@ -1754,6 +1758,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     "peak_price": entry,
                     "trough_price": entry,
                     "peak_pnl_usdc": max(0.0, real_pnl_usdc),
+                    "peak_net_pnl_usdc": max(0.0, projected_net_pnl_usdc),
                     "trailing_active": False,
                     "initial_sl_price": default_init_sl,
                     "last_synced_sl": None,
@@ -1762,6 +1767,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 init_sl = float(meta.get("initial_sl_price") or default_init_sl)
                 last_synced_sl = meta.get("last_synced_sl")
                 peak_pnl_prev = float(meta.get("peak_pnl_usdc") or 0.0)
+                peak_net_prev = float(meta.get("peak_net_pnl_usdc") or 0.0)
 
             tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
             bars_elapsed = elapsed_bars_between(entry_bar_ts, current_bar_ts, tf_sec)
@@ -1785,17 +1791,20 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
+            # Activation du trailing UNIQUEMENT quand le gain brut couvre les frais + marge de sécurité
+            # et que le profit net projeté atteint le seuil d'activation.
             fees_covered_and_positive = (
-                real_pnl_usdc > 0.0
-                and real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
-                and projected_net_pnl_usdc >= min_net_exit_req
+                real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
+                and projected_net_pnl_usdc >= min_trail_activation_net
             )
             callback_usdc = max(0.005, float(TRAILING_CALLBACK_USDC))
             trail_dist_px = max(float(cfg.trailing_dist_mult or DEFAULT_TRAILING_DIST_MULT), 0.15) * atr
 
             with state_lock:
                 new_peak_pnl = max(peak_pnl_prev, real_pnl_usdc)
+                new_peak_net = max(peak_net_prev, projected_net_pnl_usdc)
                 meta["peak_pnl_usdc"] = new_peak_pnl
+                meta["peak_net_pnl_usdc"] = new_peak_net
                 if side == "long":
                     peak_px = max(float(meta.get("peak_price", entry)), live_price)
                     meta["peak_price"] = peak_px
@@ -1807,24 +1816,32 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     trailing_active = True
                     meta["trailing_active"] = True
                 else:
-                    trailing_active = bool(meta.get("trailing_active", False)) and (projected_net_pnl_usdc >= min_net_exit_req)
+                    trailing_active = bool(meta.get("trailing_active", False))
 
             sl_price = init_sl
             tp_price = entry * (1.0 + tp_dist_ratio) if side == "long" else entry * (1.0 - tp_dist_ratio)
-            sl_label = f"Attente frais (+{max(0.0, est_fees_usdc - real_pnl_usdc):.4f}$)" if real_pnl_usdc > 0 else "SL initial"
+            if real_pnl_usdc <= 0:
+                sl_label = "Attente positif (SL initial)"
+            elif not trailing_active:
+                sl_label = f"Attente frais nets (+{max(0.0, min_trail_activation_net - projected_net_pnl_usdc):.4f}$)"
+            else:
+                sl_label = "Trail Net ACTIF"
 
             if trailing_active:
-                locked_net_target = max(min_net_exit_req, new_peak_pnl - est_fees_usdc - callback_usdc)
+                locked_net_target = max(min_net_exit_req, new_peak_net - callback_usdc)
                 usdc_trail_px = compute_usdc_trailing_sl_price(side, entry, contracts, locked_net_target + est_fees_usdc)
 
                 if side == "long":
                     atr_trail_px = peak_px - trail_dist_px
                     new_trail = max(atr_trail_px, usdc_trail_px)
-                    reversal_hit = (live_price <= new_trail) or ((new_peak_pnl - real_pnl_usdc) >= callback_usdc)
+                    # Ne jamais placer un trailing sous le point d'équilibre frais compris
+                    breakeven_px = compute_usdc_trailing_sl_price("long", entry, contracts, est_fees_usdc + (min_net_exit_req * 0.5))
+                    new_trail = max(new_trail, breakeven_px)
+                    reversal_hit = (live_price <= new_trail) or ((new_peak_net - projected_net_pnl_usdc) >= callback_usdc)
                     if new_trail > sl_price:
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
-                        if last_synced_sl is None or sl_price > float(last_synced_sl) * 1.0005:
+                        if last_synced_sl is None or sl_price > float(last_synced_sl) * 1.0015:
                             sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
                             with state_lock:
                                 meta["last_synced_sl"] = sl_price
@@ -1832,11 +1849,13 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 else:
                     atr_trail_px = trough_px + trail_dist_px
                     new_trail = min(atr_trail_px, usdc_trail_px)
-                    reversal_hit = (live_price >= new_trail) or ((new_peak_pnl - real_pnl_usdc) >= callback_usdc)
+                    breakeven_px = compute_usdc_trailing_sl_price("short", entry, contracts, est_fees_usdc + (min_net_exit_req * 0.5))
+                    new_trail = min(new_trail, breakeven_px)
+                    reversal_hit = (live_price >= new_trail) or ((new_peak_net - projected_net_pnl_usdc) >= callback_usdc)
                     if new_trail < sl_price:
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
-                        if last_synced_sl is None or sl_price < float(last_synced_sl) * 0.9995:
+                        if last_synced_sl is None or sl_price < float(last_synced_sl) * 0.9985:
                             sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
                             with state_lock:
                                 meta["last_synced_sl"] = sl_price
@@ -1846,7 +1865,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     line = close_position(
                         symbol,
                         pos,
-                        f"Trailing Profit Net (pic +{new_peak_pnl:.3f}$ -> net≈{projected_net_pnl_usdc:+.3f}$)",
+                        f"Trailing Profit Net (pic net +{new_peak_net:.3f}$ -> net≈{projected_net_pnl_usdc:+.3f}$)",
                         live_price,
                         pnl_pct,
                         real_pnl_usdc,
@@ -1871,9 +1890,9 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            if bars_elapsed >= cfg.max_hold_bars:
-                line = close_position(symbol, pos, f"Temps max ({cfg.max_hold_bars}b)", live_price, pnl_pct, real_pnl_usdc, current_bar_ts, balance_hint=free_usdc)
-                analysis["status"] = "Clôturée (Temps max)"
+            if bars_elapsed >= cfg.max_hold_bars and projected_net_pnl_usdc >= min_net_exit_req:
+                line = close_position(symbol, pos, f"Temps max en profit net ({cfg.max_hold_bars}b)", live_price, pnl_pct, real_pnl_usdc, current_bar_ts, balance_hint=free_usdc)
+                analysis["status"] = "Clôturée (Temps max Net)"
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
@@ -1922,7 +1941,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             chosen_side = "long"
         elif (not spot_mode) and bool(closed["SHORT_SETUP"]):
             chosen_side = "short"
-        elif ALWAYS_TRADE_ON_CLOSE:
+        elif ALWAYS_TRADE_ON_CLOSE and not REQUIRE_REAL_SETUP:
             if spot_mode:
                 chosen_side = "long"
             elif prev_side == "long":
@@ -1935,7 +1954,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             chosen_side = None
 
         if not chosen_side:
-            line = f"⚪ En attente d'ouverture sur {symbol}"
+            line = f"⚪ En attente d'un setup aligné sur {symbol}"
             analysis["status"] = "En attente"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1984,6 +2003,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "peak_price": live_price,
                         "trough_price": live_price,
                         "peak_pnl_usdc": 0.0,
+                        "peak_net_pnl_usdc": 0.0,
                         "trailing_active": False,
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
@@ -2022,6 +2042,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "peak_price": max(avg_px, live_price),
                         "trough_price": min(avg_px, live_price),
                         "peak_pnl_usdc": 0.0,
+                        "peak_net_pnl_usdc": 0.0,
                         "trailing_active": False,
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
@@ -2073,6 +2094,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "peak_price": live_price,
                         "trough_price": live_price,
                         "peak_pnl_usdc": 0.0,
+                        "peak_net_pnl_usdc": 0.0,
                         "trailing_active": False,
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
@@ -2110,6 +2132,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         "peak_price": max(avg_px, live_price),
                         "trough_price": min(avg_px, live_price),
                         "peak_pnl_usdc": 0.0,
+                        "peak_net_pnl_usdc": 0.0,
                         "trailing_active": False,
                         "initial_sl_price": sl_val,
                         "last_synced_sl": sl_val,
@@ -2161,7 +2184,7 @@ def bot_loop():
     resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
 
     log_event(
-        f"Démarrage ({mode_label}) - BTC-USD + GOLD-USD (sans PAXG) | Réouverture immédiate à la fermeture",
+        f"Démarrage ({mode_label}) - BTC-USD + GOLD-USD (sans PAXG) | Trailing actif dès profit net > frais",
         is_trade=False,
     )
 
