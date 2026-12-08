@@ -59,9 +59,10 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "85.0"))
 
-# Activation Or (IO-GOLD / PAXG) + BTC
+# Activation Or (GOLD-USDC / IO-GOLD / PAXG) + BTC
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
+PREFER_GOLD_OVER_PAXG = os.environ.get("PREFER_GOLD_OVER_PAXG", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP PROFIT NET) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
@@ -124,7 +125,7 @@ ATR_PERIOD = 14
 VOL_SMA_PERIOD = 20
 
 PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
-GOLD_SYMBOL_KEY = "IO-GOLD/USDC:USDC"
+GOLD_SYMBOL_KEY = "GOLD-USDC"
 
 
 @dataclass
@@ -382,8 +383,6 @@ def _fetch_ohlcv_safe(symbol: str, timeframe: str, limit: int, dex_key: str = ""
             if data:
                 return data
         except TypeError:
-            pass
-        except Exception:
             pass
     return call_with_429_retry(exchange.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit)
 
@@ -718,7 +717,7 @@ def is_spot_symbol(symbol):
             return True
     except Exception:
         pass
-    return ":" not in symbol
+    return ":" not in symbol and "-" not in symbol
 
 
 def _dex_key_for_symbol(symbol: str) -> str:
@@ -755,37 +754,81 @@ def is_within_utc_window(utc_hour: int, start_h: int, end_h: int) -> bool:
     return utc_hour >= start_h or utc_hour < end_h
 
 
+def _pick_gold_candidate(symbols: list[str], markets: dict) -> tuple[str | None, str]:
+    exact_gold_usdc = [
+        s for s in symbols
+        if s.upper() in ("GOLD-USDC", "GOLD/USDC", "GOLD/USDC:USDC")
+    ]
+    if exact_gold_usdc:
+        return exact_gold_usdc[0], "GOLD-USDC exact"
+
+    gold_perp_usdc = [
+        s for s in symbols
+        if ("GOLD" in s.upper() or "XAU" in s.upper())
+        and "PAXG" not in s.upper()
+        and "USDC" in s.upper()
+        and ((markets.get(s) or {}).get("swap") is True or ":" in s or "-" in s)
+    ]
+    if gold_perp_usdc:
+        return gold_perp_usdc[0], "GOLD/XAU USDC"
+
+    io_gold = [
+        s for s in symbols
+        if "IO-GOLD" in s.upper()
+    ]
+    if io_gold:
+        return io_gold[0], "IO-GOLD"
+
+    if not PREFER_GOLD_OVER_PAXG:
+        paxg_usdc = [
+            s for s in symbols
+            if "PAXG" in s.upper() and "USDC" in s.upper()
+        ]
+        if paxg_usdc:
+            return paxg_usdc[0], "PAXG-USDC"
+
+    candidates = [
+        s for s in symbols
+        if any(k in s.upper() for k in ("GOLD", "XAU", "IO-GOLD", "PAXG"))
+    ]
+    if not candidates:
+        return None, ""
+
+    perp_candidates = [
+        s for s in candidates
+        if (markets.get(s) or {}).get("swap") is True or ":" in s
+    ]
+    perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
+    spot_usdc = [s for s in candidates if "USDC" in s.upper() and s not in perp_candidates]
+
+    if perp_usdc:
+        return perp_usdc[0], "PERP USDC"
+    if perp_candidates:
+        return perp_candidates[0], "PERP"
+    if spot_usdc:
+        return spot_usdc[0], "SPOT USDC"
+    return candidates[0], "AUTRE"
+
+
 def _resolve_dynamic_symbol(placeholders: tuple[str, ...], keywords: tuple[str, ...], label: str):
     try:
         ensure_markets_loaded()
         markets = exchange.markets or {}
         symbols = list(markets.keys())
-        candidates = [s for s in symbols if any(k in s.upper() for k in keywords)]
-        if not candidates:
-            return None
-
-        perp_candidates = [
-            s for s in candidates
-            if (markets.get(s) or {}).get("swap") is True or ":" in s
-        ]
-        perp_usdc = [s for s in perp_candidates if "USDC" in s.upper()]
-        spot_usdc = [s for s in candidates if "USDC" in s.upper() and s not in perp_candidates]
-
-        if perp_usdc:
-            chosen = perp_usdc[0]
-            mode_txt = "PERP"
-        elif perp_candidates:
-            chosen = perp_candidates[0]
-            mode_txt = "PERP"
-        elif spot_usdc:
-            chosen = spot_usdc[0]
-            mode_txt = "SPOT"
-        else:
+        chosen, match_kind = _pick_gold_candidate(symbols, markets)
+        if not chosen:
+            candidates = [s for s in symbols if any(k in s.upper() for k in keywords)]
+            if not candidates:
+                msg = f"ℹ️ Aucun symbole {label} trouvé sur Hyperliquid (GOLD-USDC absent du marché)."
+                print(msg, flush=True)
+                log_event(msg, is_trade=False)
+                return None
             chosen = candidates[0]
-            mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
+            match_kind = "FALLBACK"
 
         dex_key = _dex_key_for_symbol(chosen)
         dex_info = f" | DEX={dex_key}" if dex_key else ""
+        mode_txt = "SPOT" if is_spot_symbol(chosen) else "PERP"
 
         with state_lock:
             cfg = None
@@ -830,7 +873,7 @@ def _resolve_dynamic_symbol(placeholders: tuple[str, ...], keywords: tuple[str, 
                 last_pair_lines.pop(replaced_key, None)
                 last_pair_analysis.pop(replaced_key, None)
 
-        msg = f"📌 Symbole {label} résolu sur Hyperliquid : {chosen} ({mode_txt}{dex_info}) | Profil synchronisé"
+        msg = f"📌 Symbole {label} résolu sur Hyperliquid : {chosen} ({mode_txt}, {match_kind}{dex_info}) | Profil synchronisé"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
         return chosen
@@ -842,7 +885,11 @@ def _resolve_dynamic_symbol(placeholders: tuple[str, ...], keywords: tuple[str, 
 
 
 def resolve_paxg_symbol():
-    return _resolve_dynamic_symbol((PAXG_PLACEHOLDER, GOLD_SYMBOL_KEY), ("IO-GOLD", "PAXG", "GOLD", "XAU"), "PAXG/OR")
+    return _resolve_dynamic_symbol(
+        (PAXG_PLACEHOLDER, GOLD_SYMBOL_KEY),
+        ("GOLD-USDC", "IO-GOLD", "GOLD", "XAU", "PAXG"),
+        "GOLD/PAXG",
+    )
 
 
 def get_free_and_total_usdc():
@@ -883,7 +930,7 @@ def set_initial_leverage(symbol, leverage):
         if symbol not in exchange.markets:
             return False
         market = exchange.market(symbol)
-        if market.get("spot") is True or ":" not in symbol:
+        if market.get("spot") is True or (":" not in symbol and "-" not in symbol):
             return True
         dex_key = _dex_key_for_symbol(symbol)
         params = {"dex": dex_key} if dex_key else {}
@@ -2427,8 +2474,9 @@ def bot_loop():
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
 
+    resolved_gold = None
     if ENABLE_GOLD:
-        resolve_paxg_symbol()
+        resolved_gold = resolve_paxg_symbol()
 
     log_event(
         f"Démarrage du bot ({mode_label}) - BTC+GOLD (règles assouplies) / Maker={'ON' if USE_MAKER_ENTRY else 'OFF'} "
@@ -2443,6 +2491,12 @@ def bot_loop():
             cfg = PAIR_CONFIGS.get(crypto)
             lev = cfg.leverage if cfg else LEVERAGE
             set_initial_leverage(crypto, lev)
+            time.sleep(1.0)
+
+        if resolved_gold and resolved_gold not in initial_symbols:
+            cfg_g = PAIR_CONFIGS.get(resolved_gold)
+            lev_g = cfg_g.leverage if cfg_g else LEVERAGE
+            set_initial_leverage(resolved_gold, lev_g)
             time.sleep(1.0)
 
         _, initial_eq = get_free_and_total_usdc()
