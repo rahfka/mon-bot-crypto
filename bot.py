@@ -62,12 +62,12 @@ MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 # Marchés actifs demandés : BTC-USD et GOLD-USD uniquement (sans PAXG)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
-IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
+IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
 ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "false").lower() == "true"
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP DÈS PROFIT NET > FRAIS) ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.15"))
 TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.02"))
 TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.005"))
 MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.01"))
@@ -89,6 +89,7 @@ DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
 DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.30"))
 DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.60"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.80"))
+DEFAULT_COOLDOWN_BARS = int(os.environ.get("DEFAULT_COOLDOWN_BARS", "4"))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
@@ -193,7 +194,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         atr_tp_mult=DEFAULT_ATR_TP_MULT,
         trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
         fee_buffer_pct=0.0015,
-        cooldown_bars=0,
+        cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -212,7 +213,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         atr_tp_mult=max(2.80, DEFAULT_ATR_TP_MULT),
         trailing_dist_mult=max(1.00, DEFAULT_TRAILING_DIST_MULT),
         fee_buffer_pct=0.0020,
-        cooldown_bars=0,
+        cooldown_bars=max(DEFAULT_COOLDOWN_BARS, 5),
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=7,
         utc_end_hour=22,
@@ -941,9 +942,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["HTF_BULL_SAFE"] = htf_bull_safe
     df["HTF_BEAR_SAFE"] = htf_bear_safe
 
-    # Conditions d'entrée assouplies :
-    # - En mode assoupli (SOFT_ENTRY_MODE=true) : biais HTF + (EMA9 >= EMA21 ou RSI_7 <= 62 pour LONG ; EMA9 <= EMA21 ou RSI_7 >= 38 pour SHORT)
-    # - Evite de bloquer sur des conditions trop rigides tout en gardant une direction cohérente
     if SOFT_ENTRY_MODE:
         long_cond = (
             (df["HTF_BULL_SAFE"] >= 0.5)
@@ -1494,7 +1492,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                 with state_lock:
                     active_position_meta.pop(symbol, None)
                     last_closed_side[symbol] = side
-                    last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else closed_bar_ts
+                    last_trade_bar_ts[symbol] = closed_bar_ts
                 sync_external_closures([symbol])
                 save_daily_state()
                 return f"ℹ️ Position {symbol} déjà clôturée sur Hyperliquid"
@@ -1518,7 +1516,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                     with state_lock:
                         active_position_meta.pop(symbol, None)
                         last_closed_side[symbol] = side
-                        last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else closed_bar_ts
+                        last_trade_bar_ts[symbol] = closed_bar_ts
                     sync_external_closures([symbol])
                     save_daily_state()
                     return f"ℹ️ Position {symbol} déjà fermée sur Hyperliquid"
@@ -1543,7 +1541,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         with state_lock:
             active_position_meta.pop(symbol, None)
             last_closed_side[symbol] = side
-            last_trade_bar_ts[symbol] = None if IMMEDIATE_REENTRY_ON_CLOSE else closed_bar_ts
+            last_trade_bar_ts[symbol] = closed_bar_ts
             daily_realized_pnl_usdc += net_real_pnl
             if net_real_pnl < 0:
                 daily_losses += 1
@@ -1812,8 +1810,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            # Dès que le trade est positif net de frais (frais aller-retour couverts + marge mini),
-            # on active le trailing stop et on ferme au moindre repli significatif tout en restant positif net.
             fees_covered_and_positive = (
                 real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
                 and projected_net_pnl_usdc >= min_trail_activation_net
@@ -1949,8 +1945,9 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 last_ts = last_trade_bar_ts.get(symbol)
             if last_ts is not None:
                 tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
-                if elapsed_bars_between(last_ts, current_bar_ts, tf_sec) < cfg.cooldown_bars:
-                    line = f"⏳ Cooldown sur {symbol}"
+                bars_since_close = elapsed_bars_between(last_ts, current_bar_ts, tf_sec)
+                if bars_since_close < cfg.cooldown_bars:
+                    line = f"⏳ Cooldown ({bars_since_close}/{cfg.cooldown_bars}b) sur {symbol}"
                     analysis["status"] = "Cooldown"
                     analysis["detail"] = line
                     return line, free_usdc, total_open_positions, used_margin_usdc, analysis
