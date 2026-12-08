@@ -59,8 +59,10 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 
-# Marchés actifs demandés : BTC-USD et GOLD-USD uniquement (sans PAXG)
+# Marchés actifs : GOLD en semaine (Lun-Ven, 00h-24h) & BTC le week-end (Sam-Dim, 00h-24h)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
+WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
+WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
 ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "false").lower() == "true"
@@ -73,7 +75,6 @@ TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_U
 MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.01"))
 MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.005"))
 
-# Entrées directes par défaut pour ouvrir immédiatement à la fermeture de la précédente
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
 MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.00002"))
@@ -215,8 +216,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         fee_buffer_pct=0.0020,
         cooldown_bars=max(DEFAULT_COOLDOWN_BARS, 5),
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        utc_start_hour=7,
-        utc_end_hour=22,
+        utc_start_hour=0,
+        utc_end_hour=24,
         min_hold_bars=0,
         target_notional=GOLD_NOTIONAL,
         min_notional=GOLD_NOTIONAL,
@@ -226,6 +227,29 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
 }
 
 cryptos = [s for s in PAIR_CONFIGS.keys() if PAIR_CONFIGS[s].enabled]
+
+
+def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    # 0=Lundi ... 4=Vendredi, 5=Samedi, 6=Dimanche
+    return int(ts.weekday()) >= 5
+
+
+def is_pair_allowed_for_schedule(cfg: ScalpingPairConfig, now_utc: pd.Timestamp | None = None) -> tuple[bool, str]:
+    weekend = is_weekend_utc(now_utc)
+    if cfg.asset_class == "gold":
+        if weekend:
+            return False, "GOLD réservé à la semaine (Lun-Ven)"
+        if not WEEKDAY_TRADES_GOLD:
+            return False, "GOLD désactivé en semaine"
+        return True, ""
+    if cfg.asset_class == "major":
+        if not weekend:
+            return False, "BTC réservé au week-end (Sam-Dim)"
+        if not WEEKEND_TRADES_BTC:
+            return False, "BTC désactivé le week-end"
+        return True, ""
+    return True, ""
 
 
 def roundtrip_cost_pct(cfg: ScalpingPairConfig) -> float:
@@ -1927,7 +1951,15 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        utc_hour_now = int(pd.Timestamp.now("UTC").hour)
+        now_utc_ts = pd.Timestamp.now("UTC")
+        sched_ok, sched_reason = is_pair_allowed_for_schedule(cfg, now_utc_ts)
+        if not sched_ok:
+            line = f"📅 {sched_reason} ({symbol})"
+            analysis["status"] = "Repos calendaire"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
+        utc_hour_now = int(now_utc_ts.hour)
         if not is_within_utc_window(utc_hour_now, cfg.utc_start_hour, cfg.utc_end_hour):
             line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour:02d}h-{cfg.utc_end_hour:02d}h) sur {symbol}"
             analysis["status"] = "Hors horaire"
@@ -2202,7 +2234,7 @@ def bot_loop():
     resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
 
     log_event(
-        f"Démarrage ({mode_label}) - BTC-USD + GOLD-USD (sans PAXG) | Trailing actif dès profit net > frais",
+        f"Démarrage ({mode_label}) - GOLD 24/24 en semaine (Lun-Ven) & BTC 24/24 le week-end (Sam-Dim)",
         is_trade=False,
     )
 
@@ -2230,12 +2262,13 @@ def bot_loop():
         log_event(err_init, is_trade=False)
 
     while True:
-        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_utc = pd.Timestamp.now("UTC")
+        now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
         with state_lock:
             last_scan_utc = now_str
             scan_phase = "Scan en cours..."
 
-        today = pd.Timestamp.now("UTC").date()
+        today = now_utc.date()
         with state_lock:
             if today != current_day:
                 current_day = today
@@ -2288,6 +2321,7 @@ def bot_loop():
             used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+        sched_mode_txt = "WEEK-END (BTC 24/24)" if is_weekend_utc(now_utc) else "SEMAINE (GOLD 24/24)"
 
         with state_lock:
             last_scan_utc = now_str
@@ -2298,7 +2332,7 @@ def bot_loop():
             scan_symbols = list(cryptos)
 
         print(
-            f"\n--- Scan [{mode_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
+            f"\n--- Scan [{mode_label} | {sched_mode_txt}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
             f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/{MAX_TOTAL_POSITIONS} | "
             f"Trades jour: {trades_now} | PnL net jour: {pnl_day_now:+.2f} USDC ---",
             flush=True,
@@ -2436,7 +2470,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (BTC-USD & GOLD-USD)</h2>
+      <h2>Analyse technique par paire (GOLD semaine / BTC week-end)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
