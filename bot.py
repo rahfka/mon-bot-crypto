@@ -1769,11 +1769,13 @@ def is_daily_stop_hit():
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, equity_ref: float, sl_dist_ratio: float, cfg: ScalpingPairConfig, spot_mode: bool):
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
     max_affordable_notional = free_usdc * eff_lev * 0.98
-    if max_affordable_notional < cfg.min_notional:
-        return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {cfg.min_notional:.2f} USDC)"
+    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.85, 42.0)
+
+    if max_affordable_notional < min_notional_allowed:
+        return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {min_notional_allowed:.2f} USDC)"
 
     desired_notional = min(cfg.target_notional, max_affordable_notional)
-    desired_notional = max(desired_notional, cfg.min_notional)
+    desired_notional = max(desired_notional, min_notional_allowed)
     final_notional = min(desired_notional, max_affordable_notional)
 
     raw_amount = final_notional / live_price
@@ -1786,8 +1788,8 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
         return 0.0, 0.0, f"Quantité arrondie à 0 sur {symbol}"
 
     actual_notional = amount * live_price
-    if actual_notional < cfg.min_notional * 0.98:
-        return 0.0, 0.0, f"Notionnel trop faible ({actual_notional:.2f} < {cfg.min_notional:.2f} USDC)"
+    if actual_notional < min_notional_allowed:
+        return 0.0, 0.0, f"Notionnel trop faible ({actual_notional:.2f} < {min_notional_allowed:.2f} USDC)"
 
     required_margin = 0.0 if spot_mode else (actual_notional / eff_lev)
     if free_usdc < required_margin:
