@@ -64,14 +64,14 @@ ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
 ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "false").lower() == "true"
-REQUIRE_REAL_SETUP = os.environ.get("REQUIRE_REAL_SETUP", "true").lower() == "true"
+SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP DÈS PROFIT NET > FRAIS) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.0"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.03"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.02"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.03"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.02"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.02"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.005"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.01"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.005"))
 
 # Entrées directes par défaut pour ouvrir immédiatement à la fermeture de la précédente
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
@@ -86,9 +86,9 @@ ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
 SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
 DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.20"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.50"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.75"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.30"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.60"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.80"))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
@@ -195,9 +195,12 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         fee_buffer_pct=0.0015,
         cooldown_bars=0,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+        utc_start_hour=0,
+        utc_end_hour=24,
         min_hold_bars=0,
         target_notional=UNIFORM_NOTIONAL,
         min_notional=UNIFORM_NOTIONAL,
+        slippage_pct=0.00025,
         enabled=True,
     ),
     GOLD_SYMBOL_KEY: _make_pair_cfg(
@@ -205,17 +208,18 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         asset_class="gold",
         base_tf=SCALP_BASE_TF,
         htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=DEFAULT_ATR_SL_MULT,
-        atr_tp_mult=DEFAULT_ATR_TP_MULT,
-        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
-        fee_buffer_pct=0.0015,
+        atr_sl_mult=max(1.50, DEFAULT_ATR_SL_MULT),
+        atr_tp_mult=max(2.80, DEFAULT_ATR_TP_MULT),
+        trailing_dist_mult=max(1.00, DEFAULT_TRAILING_DIST_MULT),
+        fee_buffer_pct=0.0020,
         cooldown_bars=0,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        utc_start_hour=0,
-        utc_end_hour=24,
+        utc_start_hour=7,
+        utc_end_hour=22,
         min_hold_bars=0,
         target_notional=GOLD_NOTIONAL,
         min_notional=GOLD_NOTIONAL,
+        slippage_pct=0.00050,
         enabled=ENABLE_GOLD,
     ),
 }
@@ -901,8 +905,8 @@ def align_htf_bias_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_
     htf = df_htf.copy()
     span_htf = min(htf_ema_period, max(5, len(htf)))
     htf["HTF_EMA"] = htf["close"].ewm(span=span_htf, adjust=False).mean()
-    htf["HTF_BULL"] = (htf["close"] >= htf["HTF_EMA"] * 0.998).astype(float)
-    htf["HTF_BEAR"] = (htf["close"] <= htf["HTF_EMA"] * 1.002).astype(float)
+    htf["HTF_BULL"] = (htf["close"] >= htf["HTF_EMA"] * 0.997).astype(float)
+    htf["HTF_BEAR"] = (htf["close"] <= htf["HTF_EMA"] * 1.003).astype(float)
 
     base_idx = pd.DatetimeIndex(pd.to_datetime(df_base["timestamp"], unit="ms", utc=True))
     htf_idx = pd.DatetimeIndex(pd.to_datetime(htf["timestamp"], unit="ms", utc=True))
@@ -937,19 +941,36 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["HTF_BULL_SAFE"] = htf_bull_safe
     df["HTF_BEAR_SAFE"] = htf_bear_safe
 
-    bull_score = (
-        (df["EMA_9"] >= df["EMA_21"]).astype(int)
-        + (df["close"] >= df["open"]).astype(int)
-        + (df["HTF_BULL_SAFE"] == 1.0).astype(int)
-    )
-    bear_score = (
-        (df["EMA_9"] < df["EMA_21"]).astype(int)
-        + (df["close"] < df["open"]).astype(int)
-        + (df["HTF_BEAR_SAFE"] == 1.0).astype(int)
-    )
+    # Conditions d'entrée assouplies :
+    # - En mode assoupli (SOFT_ENTRY_MODE=true) : biais HTF + (EMA9 >= EMA21 ou RSI_7 <= 62 pour LONG ; EMA9 <= EMA21 ou RSI_7 >= 38 pour SHORT)
+    # - Evite de bloquer sur des conditions trop rigides tout en gardant une direction cohérente
+    if SOFT_ENTRY_MODE:
+        long_cond = (
+            (df["HTF_BULL_SAFE"] >= 0.5)
+            & ((df["EMA_9"] >= df["EMA_21"]) | (df["RSI_7"] <= 62.0))
+            & (df["RSI_7"] < 76.0)
+        )
+        short_cond = (
+            (df["HTF_BEAR_SAFE"] >= 0.5)
+            & ((df["EMA_9"] <= df["EMA_21"]) | (df["RSI_7"] >= 38.0))
+            & (df["RSI_7"] > 24.0)
+        )
+        df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
+        df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
+    else:
+        bull_score = (
+            (df["EMA_9"] >= df["EMA_21"]).astype(int)
+            + (df["close"] >= df["open"]).astype(int)
+            + (df["HTF_BULL_SAFE"] == 1.0).astype(int)
+        )
+        bear_score = (
+            (df["EMA_9"] < df["EMA_21"]).astype(int)
+            + (df["close"] < df["open"]).astype(int)
+            + (df["HTF_BEAR_SAFE"] == 1.0).astype(int)
+        )
+        df["LONG_SETUP"] = (bull_score == 3)
+        df["SHORT_SETUP"] = (bear_score == 3)
 
-    df["LONG_SETUP"] = (bull_score == 3)
-    df["SHORT_SETUP"] = (bear_score == 3)
     return df
 
 
@@ -1743,7 +1764,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             est_fees_usdc = max(0.001, est_roundtrip_fees)
             projected_net_pnl_usdc = real_pnl_usdc - est_fees_usdc
-            min_net_exit_req = max(0.005, MIN_NET_PROFIT_EXIT_USDC)
+            min_net_exit_req = max(0.002, MIN_NET_PROFIT_EXIT_USDC)
             min_trail_activation_net = max(min_net_exit_req, MIN_TRAILING_ACTIVATION_NET_USDC)
 
             usdc_sl_px = compute_usdc_sl_price(side, entry, contracts, MAX_LOSS_PER_TRADE_USDC)
@@ -1791,8 +1812,8 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            # Activation du trailing UNIQUEMENT quand le gain brut couvre les frais + marge de sécurité
-            # et que le profit net projeté atteint le seuil d'activation.
+            # Dès que le trade est positif net de frais (frais aller-retour couverts + marge mini),
+            # on active le trailing stop et on ferme au moindre repli significatif tout en restant positif net.
             fees_covered_and_positive = (
                 real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
                 and projected_net_pnl_usdc >= min_trail_activation_net
@@ -1830,14 +1851,14 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             if trailing_active:
                 locked_net_target = max(min_net_exit_req, new_peak_net - callback_usdc)
                 usdc_trail_px = compute_usdc_trailing_sl_price(side, entry, contracts, locked_net_target + est_fees_usdc)
+                pullback_from_peak_net = (new_peak_net - projected_net_pnl_usdc) >= callback_usdc
 
                 if side == "long":
                     atr_trail_px = peak_px - trail_dist_px
                     new_trail = max(atr_trail_px, usdc_trail_px)
-                    # Ne jamais placer un trailing sous le point d'équilibre frais compris
-                    breakeven_px = compute_usdc_trailing_sl_price("long", entry, contracts, est_fees_usdc + (min_net_exit_req * 0.5))
+                    breakeven_px = compute_usdc_trailing_sl_price("long", entry, contracts, est_fees_usdc + min_net_exit_req)
                     new_trail = max(new_trail, breakeven_px)
-                    reversal_hit = (live_price <= new_trail) or ((new_peak_net - projected_net_pnl_usdc) >= callback_usdc)
+                    reversal_hit = (live_price <= new_trail) or pullback_from_peak_net
                     if new_trail > sl_price:
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
@@ -1849,9 +1870,9 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 else:
                     atr_trail_px = trough_px + trail_dist_px
                     new_trail = min(atr_trail_px, usdc_trail_px)
-                    breakeven_px = compute_usdc_trailing_sl_price("short", entry, contracts, est_fees_usdc + (min_net_exit_req * 0.5))
+                    breakeven_px = compute_usdc_trailing_sl_price("short", entry, contracts, est_fees_usdc + min_net_exit_req)
                     new_trail = min(new_trail, breakeven_px)
-                    reversal_hit = (live_price >= new_trail) or ((new_peak_net - projected_net_pnl_usdc) >= callback_usdc)
+                    reversal_hit = (live_price >= new_trail) or pullback_from_peak_net
                     if new_trail < sl_price:
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
@@ -1865,14 +1886,14 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     line = close_position(
                         symbol,
                         pos,
-                        f"Trailing Profit Net (pic net +{new_peak_net:.3f}$ -> net≈{projected_net_pnl_usdc:+.3f}$)",
+                        f"Replis Trailing Net (pic +{new_peak_net:.3f}$ -> net≈{projected_net_pnl_usdc:+.3f}$)",
                         live_price,
                         pnl_pct,
                         real_pnl_usdc,
                         current_bar_ts,
                         balance_hint=free_usdc,
                     )
-                    analysis["status"] = "Clôturée (Profit Net)"
+                    analysis["status"] = "Clôturée (Replis Net)"
                     analysis["detail"] = line
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
@@ -1912,7 +1933,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         utc_hour_now = int(pd.Timestamp.now("UTC").hour)
         if not is_within_utc_window(utc_hour_now, cfg.utc_start_hour, cfg.utc_end_hour):
-            line = f"🕒 Hors fenêtre UTC sur {symbol}"
+            line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour:02d}h-{cfg.utc_end_hour:02d}h) sur {symbol}"
             analysis["status"] = "Hors horaire"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -1941,7 +1962,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             chosen_side = "long"
         elif (not spot_mode) and bool(closed["SHORT_SETUP"]):
             chosen_side = "short"
-        elif ALWAYS_TRADE_ON_CLOSE and not REQUIRE_REAL_SETUP:
+        elif ALWAYS_TRADE_ON_CLOSE:
             if spot_mode:
                 chosen_side = "long"
             elif prev_side == "long":
@@ -1954,7 +1975,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             chosen_side = None
 
         if not chosen_side:
-            line = f"⚪ En attente d'un setup aligné sur {symbol}"
+            line = f"⚪ En attente d'un signal assoupli sur {symbol}"
             analysis["status"] = "En attente"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
