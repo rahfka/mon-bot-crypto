@@ -59,7 +59,7 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 
-# Marchés actifs demandés : BTC-USD et GOLD-USD
+# Marchés actifs demandés : BTC-USD et GOLD-USD uniquement (sans PAXG)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
@@ -106,7 +106,6 @@ VOL_SMA_PERIOD = 20
 
 BTC_SYMBOL_KEY = "BTC-USD"
 GOLD_SYMBOL_KEY = "GOLD-USD"
-PAXG_PLACEHOLDER = "PAXG/USDC:USDC"
 
 
 @dataclass
@@ -760,18 +759,16 @@ def resolve_gold_symbol():
         ensure_markets_loaded()
         markets = exchange.markets or {}
         symbols = list(markets.keys())
-        for exact in ("GOLD-USD", "GOLD-USDC", "GOLD/USDC:USDC", "GOLD/USD", "PAXG/USDC:USDC", "PAXG-USDC"):
+        for exact in ("GOLD-USD", "GOLD-USDC", "GOLD/USDC:USDC", "GOLD/USD"):
             for s in symbols:
                 if s.upper() == exact:
-                    return _replace_symbol_in_state(
-                        (GOLD_SYMBOL_KEY, PAXG_PLACEHOLDER), s, "GOLD-USD", f"exact {exact}"
-                    )
+                    return _replace_symbol_in_state((GOLD_SYMBOL_KEY,), s, "GOLD-USD", f"exact {exact}")
         gold_candidates = [
             s for s in symbols
-            if any(k in s.upper() for k in ("GOLD-USD", "GOLD-USDC", "IO-GOLD", "GOLD", "XAU", "PAXG"))
+            if ("GOLD" in s.upper() or "XAU" in s.upper())
         ]
         if not gold_candidates:
-            msg = "ℹ️ Aucun symbole GOLD-USD / Or trouvé sur Hyperliquid."
+            msg = "ℹ️ Aucun symbole GOLD-USD trouvé sur Hyperliquid."
             print(msg, flush=True)
             log_event(msg, is_trade=False)
             return None
@@ -781,7 +778,7 @@ def resolve_gold_symbol():
             and ((markets.get(s) or {}).get("swap") is True or ":" in s or "-" in s)
         ]
         chosen = perp_usd[0] if perp_usd else gold_candidates[0]
-        return _replace_symbol_in_state((GOLD_SYMBOL_KEY, PAXG_PLACEHOLDER), chosen, "GOLD-USD", "GOLD/PAXG")
+        return _replace_symbol_in_state((GOLD_SYMBOL_KEY,), chosen, "GOLD-USD", "GOLD-USD")
     except Exception as e:
         msg = f"⚠️ Impossible de résoudre le symbole GOLD-USD : {e}"
         print(msg, flush=True)
@@ -937,7 +934,6 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["HTF_BULL_SAFE"] = htf_bull_safe
     df["HTF_BEAR_SAFE"] = htf_bear_safe
 
-    # Direction automatique dès qu'une position est fermée : momentum / EMA / bougie
     bull_score = (
         (df["EMA_9"] >= df["EMA_21"]).astype(int)
         + (df["close"] >= df["open"]).astype(int)
@@ -1734,14 +1730,13 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         pos = get_open_position(symbol, current_price=live_price, snapshot=positions_snapshot, leverage=eff_leverage)
 
-        # --- GESTION DE POSITION OUVERTE ---
         if pos:
             entry = float(pos["entry_price"])
             side = pos["side"]
             contracts = float(pos.get("contracts") or 0.0)
             pnl_pct = float(pos["pnl_pct"])
             real_pnl_usdc = float(pos["pnl_usdc"])
-            _, net_notional_pnl_pct, net_pnl_usdc, _, est_roundtrip_fees = compute_notional_net_pnl(pos, real_pnl_usdc, cfg)
+            _, _, _, _, est_roundtrip_fees = compute_notional_net_pnl(pos, real_pnl_usdc, cfg)
 
             est_fees_usdc = max(0.001, est_roundtrip_fees)
             projected_net_pnl_usdc = real_pnl_usdc - est_fees_usdc
@@ -1790,7 +1785,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            # Trailing stop activé dès que la position est positive ET que les frais sont couverts
             fees_covered_and_positive = (
                 real_pnl_usdc > 0.0
                 and real_pnl_usdc >= (est_fees_usdc + max(0.0, TRAILING_EXTRA_OVER_FEES_USDC))
@@ -1891,7 +1885,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        # --- AUCUNE POSITION OUVERTE SUR CE MARCHÉ : OUVERTURE IMMÉDIATE ---
         if daily_stop_active:
             line = f"🛑 Stop journalier actif sur {symbol}"
             analysis["status"] = "Stop journalier"
@@ -1922,7 +1915,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     analysis["detail"] = line
                     return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        # Choix du sens : priorité au sens de marché, ou alternance/continuité dès clôture
         with state_lock:
             prev_side = last_closed_side.get(symbol)
 
@@ -2169,7 +2161,7 @@ def bot_loop():
     resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
 
     log_event(
-        f"Démarrage ({mode_label}) - BTC-USD + GOLD-USD | Réouverture immédiate à la fermeture | Trailing dès profit net > frais",
+        f"Démarrage ({mode_label}) - BTC-USD + GOLD-USD (sans PAXG) | Réouverture immédiate à la fermeture",
         is_trade=False,
     )
 
