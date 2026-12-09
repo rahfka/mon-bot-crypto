@@ -48,7 +48,7 @@ BRAIN_TOKEN = (
 )
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "20"))
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "25"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
@@ -66,16 +66,16 @@ WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = False
-COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "300"))
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "600"))
 ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 
-# --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP DÈS PROFIT NET > FRAIS) ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.15"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.02"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.005"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.01"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.005"))
+# --- GESTION DU TRADE EN USDC ---
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.28"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.04"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.02"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.08"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.05"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -86,13 +86,13 @@ TRADES_LOG_FILE = os.environ.get("TRADES_LOG_FILE", "trades_log.csv")
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
-SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "3m").strip() or "3m"
-SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
+SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "5m").strip() or "5m"
+SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "30m").strip() or "30m"
 DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.30"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.60"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.80"))
-DEFAULT_COOLDOWN_BARS = max(3, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "4")))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.60"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.20"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.10"))
+DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "2")))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
@@ -148,7 +148,7 @@ def _make_pair_cfg(
     fee_buffer_pct: float,
     cooldown_bars: int,
     max_hold_bars: int,
-    base_tf: str = "3m",
+    base_tf: str = "5m",
     utc_start_hour: int = 0,
     utc_end_hour: int = 24,
     target_notional: float | None = None,
@@ -194,11 +194,11 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         asset_class="gold",
         base_tf=SCALP_BASE_TF,
         htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=max(1.50, DEFAULT_ATR_SL_MULT),
-        atr_tp_mult=max(2.80, DEFAULT_ATR_TP_MULT),
-        trailing_dist_mult=max(1.00, DEFAULT_TRAILING_DIST_MULT),
+        atr_sl_mult=max(1.60, DEFAULT_ATR_SL_MULT),
+        atr_tp_mult=max(3.20, DEFAULT_ATR_TP_MULT),
+        trailing_dist_mult=max(1.10, DEFAULT_TRAILING_DIST_MULT),
         fee_buffer_pct=0.0020,
-        cooldown_bars=max(DEFAULT_COOLDOWN_BARS, 5),
+        cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=0,
         utc_end_hour=24,
@@ -234,7 +234,6 @@ cryptos = [s for s in PAIR_CONFIGS.keys() if PAIR_CONFIGS[s].enabled]
 
 def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    # 0=Lundi ... 4=Vendredi, 5=Samedi, 6=Dimanche
     return int(ts.weekday()) >= 5
 
 
@@ -979,16 +978,19 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["HTF_BULL_SAFE"] = htf_bull_safe
     df["HTF_BEAR_SAFE"] = htf_bear_safe
 
+    # Évite d'ouvrir un SHORT déjà survendu (RSI_7 < 36) ou un LONG déjà suracheté (RSI_7 > 64)
     if SOFT_ENTRY_MODE:
         long_cond = (
             (df["HTF_BULL_SAFE"] >= 0.5)
-            & ((df["EMA_9"] >= df["EMA_21"]) | (df["RSI_7"] <= 62.0))
-            & (df["RSI_7"] < 76.0)
+            & (df["EMA_9"] >= df["EMA_21"])
+            & (df["close"] >= df["EMA_21"])
+            & (df["RSI_7"].between(38.0, 64.0))
         )
         short_cond = (
             (df["HTF_BEAR_SAFE"] >= 0.5)
-            & ((df["EMA_9"] <= df["EMA_21"]) | (df["RSI_7"] >= 38.0))
-            & (df["RSI_7"] > 24.0)
+            & (df["EMA_9"] <= df["EMA_21"])
+            & (df["close"] <= df["EMA_21"])
+            & (df["RSI_7"].between(36.0, 62.0))
         )
         df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
         df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
@@ -997,14 +999,16 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
             (df["EMA_9"] >= df["EMA_21"]).astype(int)
             + (df["close"] >= df["open"]).astype(int)
             + (df["HTF_BULL_SAFE"] == 1.0).astype(int)
+            + (df["RSI_7"] <= 64.0).astype(int)
         )
         bear_score = (
             (df["EMA_9"] < df["EMA_21"]).astype(int)
             + (df["close"] < df["open"]).astype(int)
             + (df["HTF_BEAR_SAFE"] == 1.0).astype(int)
+            + (df["RSI_7"] >= 36.0).astype(int)
         )
-        df["LONG_SETUP"] = (bull_score == 3)
-        df["SHORT_SETUP"] = (bear_score == 3)
+        df["LONG_SETUP"] = (bull_score == 4)
+        df["SHORT_SETUP"] = (bear_score == 4)
 
     return df
 
@@ -2037,7 +2041,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             chosen_side = None
 
         if not chosen_side:
-            line = f"⚪ En attente d'un signal assoupli sur {symbol}"
+            line = f"⚪ En attente d'un signal filtré ({cfg.base_tf}) sur {symbol}"
             analysis["status"] = "En attente"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
