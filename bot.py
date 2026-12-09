@@ -54,8 +54,8 @@ USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower(
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "100.0"))
-MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "110.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "75.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "80.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
@@ -71,11 +71,11 @@ ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.50"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.08"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.04"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.15"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.10"))
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "0.40"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.06"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.03"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.12"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.08"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -834,8 +834,8 @@ def get_free_and_total_usdc():
     if DRY_RUN:
         with state_lock:
             used_dry = sum(p.get("margin_used", 0.0) for p in dry_run_positions.values())
-        free_dry = max(0.0, 108.0 - used_dry)
-        return free_dry, 108.0
+        free_dry = max(0.0, 90.0 - used_dry)
+        return free_dry, 90.0
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         msg = "⚠️ HYPERLIQUID_PRIVATE_KEY ou HYPERLIQUID_WALLET_ADDRESS manquant dans les variables d'environnement."
         print(msg, flush=True)
@@ -1674,7 +1674,7 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
     max_affordable_notional = free_usdc * eff_lev * 0.98
     notional_cap = MAX_OPEN_NOTIONAL_USDC if MAX_OPEN_NOTIONAL_USDC > 0 else cfg.target_notional
-    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.85, notional_cap, 42.0)
+    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.85, notional_cap, 35.0)
 
     if max_affordable_notional < min_notional_allowed:
         return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {min_notional_allowed:.2f} USDC)"
