@@ -55,8 +55,9 @@ MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "50.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "55.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
-MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
+MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 
 # Marchés actifs : GOLD en semaine (Lun-Ven, 00h-24h) & BTC le week-end (Sam-Dim, 00h-24h)
@@ -64,8 +65,9 @@ ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
-IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
-ALWAYS_TRADE_ON_CLOSE = os.environ.get("ALWAYS_TRADE_ON_CLOSE", "false").lower() == "true"
+IMMEDIATE_REENTRY_ON_CLOSE = False
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "300"))
+ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 
 # --- GESTION DU TRADE EN USDC (SL FIXE & TRAILING STOP DÈS PROFIT NET > FRAIS) ---
@@ -90,7 +92,7 @@ DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
 DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.30"))
 DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.60"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.80"))
-DEFAULT_COOLDOWN_BARS = int(os.environ.get("DEFAULT_COOLDOWN_BARS", "4"))
+DEFAULT_COOLDOWN_BARS = max(3, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "4")))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
@@ -157,7 +159,8 @@ def _make_pair_cfg(
     min_hold_bars: int = 0,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
-    notional_val = float(target_notional if target_notional is not None else UNIFORM_NOTIONAL)
+    raw_notional = float(target_notional if target_notional is not None else UNIFORM_NOTIONAL)
+    notional_val = min(raw_notional, MAX_OPEN_NOTIONAL_USDC) if MAX_OPEN_NOTIONAL_USDC > 0 else raw_notional
     min_notional_val = float(min_notional if min_notional is not None else notional_val)
     lev_val = int(leverage if leverage is not None else LEVERAGE)
 
@@ -174,7 +177,7 @@ def _make_pair_cfg(
         atr_tp_mult=atr_tp_mult,
         trailing_dist_mult=max(0.25, trailing_dist_mult),
         fee_buffer_pct=max(0.0012, fee_buffer_pct),
-        cooldown_bars=0 if IMMEDIATE_REENTRY_ON_CLOSE else max(0, cooldown_bars),
+        cooldown_bars=max(2, cooldown_bars),
         max_hold_bars=max(4, max_hold_bars),
         utc_start_hour=utc_start_hour,
         utc_end_hour=utc_end_hour,
@@ -186,25 +189,6 @@ def _make_pair_cfg(
 
 
 PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
-    BTC_SYMBOL_KEY: _make_pair_cfg(
-        symbol=BTC_SYMBOL_KEY,
-        asset_class="major",
-        base_tf=SCALP_BASE_TF,
-        htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=DEFAULT_ATR_SL_MULT,
-        atr_tp_mult=DEFAULT_ATR_TP_MULT,
-        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
-        fee_buffer_pct=0.0015,
-        cooldown_bars=DEFAULT_COOLDOWN_BARS,
-        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        utc_start_hour=0,
-        utc_end_hour=24,
-        min_hold_bars=0,
-        target_notional=UNIFORM_NOTIONAL,
-        min_notional=UNIFORM_NOTIONAL,
-        slippage_pct=0.00025,
-        enabled=True,
-    ),
     GOLD_SYMBOL_KEY: _make_pair_cfg(
         symbol=GOLD_SYMBOL_KEY,
         asset_class="gold",
@@ -223,6 +207,25 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         min_notional=GOLD_NOTIONAL,
         slippage_pct=0.00050,
         enabled=ENABLE_GOLD,
+    ),
+    BTC_SYMBOL_KEY: _make_pair_cfg(
+        symbol=BTC_SYMBOL_KEY,
+        asset_class="major",
+        base_tf=SCALP_BASE_TF,
+        htf_tf=SCALP_HTF_TF,
+        atr_sl_mult=DEFAULT_ATR_SL_MULT,
+        atr_tp_mult=DEFAULT_ATR_TP_MULT,
+        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+        fee_buffer_pct=0.0015,
+        cooldown_bars=DEFAULT_COOLDOWN_BARS,
+        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+        utc_start_hour=0,
+        utc_end_hour=24,
+        min_hold_bars=0,
+        target_notional=UNIFORM_NOTIONAL,
+        min_notional=UNIFORM_NOTIONAL,
+        slippage_pct=0.00025,
+        enabled=True,
     ),
 }
 
@@ -285,6 +288,7 @@ brain_last_error = ""
 brain_last_ok_utc = None
 
 last_trade_bar_ts = {sym: None for sym in cryptos}
+last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
 last_closed_side = {sym: None for sym in cryptos}
 active_position_meta = {}
 dry_run_positions = {}
@@ -389,6 +393,7 @@ def save_daily_state():
                 "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
                 "daily_start_equity": daily_start_equity,
                 "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
+                "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
                 "last_closed_side": {k: v for k, v in last_closed_side.items() if v in ("long", "short")},
                 "active_position_meta": serialized_meta,
             }
@@ -402,7 +407,7 @@ def save_daily_state():
 
 def load_daily_state():
     global current_day, daily_trades, daily_losses, consecutive_losses
-    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, last_closed_side, active_position_meta
+    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, last_close_epoch_sec, last_closed_side, active_position_meta
     try:
         if not os.path.exists(STATE_FILE):
             return
@@ -412,10 +417,16 @@ def load_daily_state():
         saved_day = state.get("current_day")
         saved_meta = state.get("active_position_meta", {}) or {}
         saved_sides = state.get("last_closed_side", {}) or {}
+        saved_close_sec = state.get("last_close_epoch_sec", {}) or {}
         with state_lock:
             for k, v in saved_sides.items():
                 if v in ("long", "short"):
                     last_closed_side[k] = v
+            for k, v in saved_close_sec.items():
+                try:
+                    last_close_epoch_sec[k] = float(v or 0.0)
+                except Exception:
+                    pass
             if saved_day != today_str:
                 active_position_meta = {
                     k: dict(v) for k, v in saved_meta.items() if isinstance(v, dict)
@@ -730,6 +741,7 @@ def _replace_symbol_in_state(old_keys: tuple[str, ...], chosen: str, label: str,
             cryptos.append(chosen)
 
         last_trade_bar_ts.setdefault(chosen, None)
+        last_close_epoch_sec.setdefault(chosen, 0.0)
         last_closed_side.setdefault(chosen, None)
         last_pair_lines.setdefault(chosen, "En attente du premier scan...")
         last_pair_analysis.setdefault(
@@ -751,6 +763,7 @@ def _replace_symbol_in_state(old_keys: tuple[str, ...], chosen: str, label: str,
         )
         if replaced_key and chosen != replaced_key:
             last_trade_bar_ts.pop(replaced_key, None)
+            last_close_epoch_sec.pop(replaced_key, None)
             last_closed_side.pop(replaced_key, None)
             last_pair_lines.pop(replaced_key, None)
             last_pair_analysis.pop(replaced_key, None)
@@ -1118,6 +1131,7 @@ def sync_external_closures(missing_symbols: list[str]):
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS or not missing_symbols:
         return
 
+    now_sec = time.time()
     for sym in missing_symbols:
         try:
             if not hasattr(exchange, "fetch_my_trades"):
@@ -1180,6 +1194,7 @@ def sync_external_closures(missing_symbols: list[str]):
 
             if new_trades_found > 0:
                 with state_lock:
+                    last_close_epoch_sec[sym] = max(float(last_close_epoch_sec.get(sym) or 0.0), now_sec)
                     daily_realized_pnl_usdc += realized_delta
                     if realized_delta < 0:
                         daily_losses += 1
@@ -1196,11 +1211,13 @@ def fetch_positions_snapshot():
         with state_lock:
             snap = {sym: {**p} for sym, p in dry_run_positions.items()}
             meta_changed = False
+            now_sec = time.time()
             for sym in list(active_position_meta.keys()):
                 if sym not in snap:
                     prev_m = active_position_meta.pop(sym, None)
                     if prev_m and prev_m.get("side") in ("long", "short"):
                         last_closed_side[sym] = prev_m["side"]
+                    last_close_epoch_sec[sym] = now_sec
                     meta_changed = True
             if meta_changed:
                 save_daily_state()
@@ -1238,12 +1255,14 @@ def fetch_positions_snapshot():
                     snap[sym] = parsed
 
         missing_tracked = []
+        now_sec = time.time()
         with state_lock:
             for sym in list(active_position_meta.keys()):
                 if sym not in snap:
                     prev_m = active_position_meta.pop(sym, None)
                     if prev_m and prev_m.get("side") in ("long", "short"):
                         last_closed_side[sym] = prev_m["side"]
+                    last_close_epoch_sec[sym] = now_sec
                     missing_tracked.append(sym)
 
         if missing_tracked:
@@ -1517,6 +1536,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                     active_position_meta.pop(symbol, None)
                     last_closed_side[symbol] = side
                     last_trade_bar_ts[symbol] = closed_bar_ts
+                    last_close_epoch_sec[symbol] = time.time()
                 sync_external_closures([symbol])
                 save_daily_state()
                 return f"ℹ️ Position {symbol} déjà clôturée sur Hyperliquid"
@@ -1541,6 +1561,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                         active_position_meta.pop(symbol, None)
                         last_closed_side[symbol] = side
                         last_trade_bar_ts[symbol] = closed_bar_ts
+                        last_close_epoch_sec[symbol] = time.time()
                     sync_external_closures([symbol])
                     save_daily_state()
                     return f"ℹ️ Position {symbol} déjà fermée sur Hyperliquid"
@@ -1566,6 +1587,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             active_position_meta.pop(symbol, None)
             last_closed_side[symbol] = side
             last_trade_bar_ts[symbol] = closed_bar_ts
+            last_close_epoch_sec[symbol] = time.time()
             daily_realized_pnl_usdc += net_real_pnl
             if net_real_pnl < 0:
                 daily_losses += 1
@@ -1648,14 +1670,15 @@ def is_daily_stop_hit():
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, cfg: ScalpingPairConfig, spot_mode: bool):
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
     max_affordable_notional = free_usdc * eff_lev * 0.98
-    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.85, 42.0)
+    notional_cap = MAX_OPEN_NOTIONAL_USDC if MAX_OPEN_NOTIONAL_USDC > 0 else cfg.target_notional
+    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.85, notional_cap, 42.0)
 
     if max_affordable_notional < min_notional_allowed:
         return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {min_notional_allowed:.2f} USDC)"
 
-    desired_notional = min(cfg.target_notional, max_affordable_notional)
+    desired_notional = min(cfg.target_notional, notional_cap, max_affordable_notional)
     desired_notional = max(desired_notional, min_notional_allowed)
-    final_notional = min(desired_notional, max_affordable_notional)
+    final_notional = min(desired_notional, notional_cap, max_affordable_notional)
 
     raw_amount = final_notional / live_price
     if DRY_RUN:
@@ -1972,17 +1995,27 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        if not IMMEDIATE_REENTRY_ON_CLOSE and cfg.cooldown_bars > 0:
-            with state_lock:
-                last_ts = last_trade_bar_ts.get(symbol)
-            if last_ts is not None:
-                tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
-                bars_since_close = elapsed_bars_between(last_ts, current_bar_ts, tf_sec)
-                if bars_since_close < cfg.cooldown_bars:
-                    line = f"⏳ Cooldown ({bars_since_close}/{cfg.cooldown_bars}b) sur {symbol}"
-                    analysis["status"] = "Cooldown"
-                    analysis["detail"] = line
-                    return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+        with state_lock:
+            last_close_sec = float(last_close_epoch_sec.get(symbol) or 0.0)
+            last_ts = last_trade_bar_ts.get(symbol)
+
+        if COOLDOWN_SECONDS_AFTER_CLOSE > 0 and last_close_sec > 0.0:
+            sec_since_close = time.time() - last_close_sec
+            if sec_since_close < COOLDOWN_SECONDS_AFTER_CLOSE:
+                rem_sec = int(COOLDOWN_SECONDS_AFTER_CLOSE - sec_since_close)
+                line = f"⏳ Cooldown post-clôture ({rem_sec}s restantes) sur {symbol}"
+                analysis["status"] = "Cooldown"
+                analysis["detail"] = line
+                return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
+        if not IMMEDIATE_REENTRY_ON_CLOSE and cfg.cooldown_bars > 0 and last_ts is not None:
+            tf_sec = max(tf_to_seconds(cfg.base_tf), 60)
+            bars_since_close = elapsed_bars_between(last_ts, current_bar_ts, tf_sec)
+            if bars_since_close < cfg.cooldown_bars:
+                line = f"⏳ Cooldown ({bars_since_close}/{cfg.cooldown_bars}b) sur {symbol}"
+                analysis["status"] = "Cooldown"
+                analysis["detail"] = line
+                return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         with state_lock:
             prev_side = last_closed_side.get(symbol)
@@ -2230,8 +2263,8 @@ def bot_loop():
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
 
-    resolved_btc = resolve_btc_symbol()
     resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
+    resolved_btc = resolve_btc_symbol()
 
     log_event(
         f"Démarrage ({mode_label}) - GOLD 24/24 en semaine (Lun-Ven) & BTC 24/24 le week-end (Sam-Dim)",
@@ -2246,7 +2279,7 @@ def bot_loop():
             set_initial_leverage(crypto, cfg.leverage if cfg else LEVERAGE)
             time.sleep(1.0)
 
-        for sym_res in (resolved_btc, resolved_gold):
+        for sym_res in (resolved_gold, resolved_btc):
             if sym_res and sym_res not in initial_symbols:
                 cfg_r = PAIR_CONFIGS.get(sym_res)
                 set_initial_leverage(sym_res, cfg_r.leverage if cfg_r else LEVERAGE)
