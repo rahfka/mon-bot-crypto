@@ -53,12 +53,12 @@ PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
-LEVERAGE = int(os.environ.get("LEVERAGE", "8"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "500.0"))
-MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "520.0"))
+LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "150.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "180.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "55.0"))
 
 # Marchés actifs : GOLD en semaine (Lun-Ven, 00h-24h) & BTC le week-end (Sam-Dim, 00h-24h)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
@@ -66,16 +66,17 @@ WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = False
-COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "600"))
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "900"))
 ALWAYS_TRADE_ON_CLOSE = False
-SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
+SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "false").lower() == "true"
+MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "18.0"))
 
-# --- GESTION DU TRADE EN USDC (CALIBRÉE POUR ~500 USDC DE POSITION) ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "2.50"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.35"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.15"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.80"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.50"))
+# --- GESTION DU TRADE EN USDC ---
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "2.00"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.40"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.20"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "1.00"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.60"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -92,13 +93,13 @@ DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
 DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.60"))
 DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.20"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.10"))
-DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "2")))
+DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "3")))
 
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
-MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
-MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "0.0"))
-CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "false").lower() == "true"
+MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "10"))
+MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "3"))
+MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "2"))
+MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "8.0"))
+CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "true").lower() == "true"
 
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
@@ -391,6 +392,7 @@ def save_daily_state():
                 "consecutive_losses": int(consecutive_losses),
                 "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
                 "daily_start_equity": daily_start_equity,
+                "seen_trade_ids": list(seen_trade_ids)[-200:],
                 "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
                 "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
                 "last_closed_side": {k: v for k, v in last_closed_side.items() if v in ("long", "short")},
@@ -406,7 +408,7 @@ def save_daily_state():
 
 def load_daily_state():
     global current_day, daily_trades, daily_losses, consecutive_losses
-    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, last_close_epoch_sec, last_closed_side, active_position_meta
+    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     try:
         if not os.path.exists(STATE_FILE):
             return
@@ -417,7 +419,9 @@ def load_daily_state():
         saved_meta = state.get("active_position_meta", {}) or {}
         saved_sides = state.get("last_closed_side", {}) or {}
         saved_close_sec = state.get("last_close_epoch_sec", {}) or {}
+        saved_tids = state.get("seen_trade_ids", []) or []
         with state_lock:
+            seen_trade_ids = {str(x) for x in saved_tids if x}
             for k, v in saved_sides.items():
                 if v in ("long", "short"):
                     last_closed_side[k] = v
@@ -978,36 +982,44 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
     df["HTF_BULL_SAFE"] = htf_bull_safe
     df["HTF_BEAR_SAFE"] = htf_bear_safe
 
+    trend_ok = df["ADX_14"] >= MIN_ADX_ENTRY
+
     if SOFT_ENTRY_MODE:
         long_cond = (
-            (df["HTF_BULL_SAFE"] >= 0.5)
+            trend_ok
+            & (df["HTF_BULL_SAFE"] >= 0.5)
             & (df["EMA_9"] >= df["EMA_21"])
             & (df["close"] >= df["EMA_21"])
-            & (df["RSI_7"].between(38.0, 64.0))
+            & (df["RSI_7"].between(40.0, 65.0))
         )
         short_cond = (
-            (df["HTF_BEAR_SAFE"] >= 0.5)
+            trend_ok
+            & (df["HTF_BEAR_SAFE"] >= 0.5)
             & (df["EMA_9"] <= df["EMA_21"])
             & (df["close"] <= df["EMA_21"])
-            & (df["RSI_7"].between(36.0, 62.0))
+            & (df["RSI_7"].between(35.0, 60.0))
         )
         df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
         df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
     else:
-        bull_score = (
-            (df["EMA_9"] >= df["EMA_21"]).astype(int)
-            + (df["close"] >= df["open"]).astype(int)
-            + (df["HTF_BULL_SAFE"] == 1.0).astype(int)
-            + (df["RSI_7"] <= 64.0).astype(int)
+        long_cond = (
+            trend_ok
+            & (df["HTF_BULL_SAFE"] == 1.0)
+            & (df["EMA_9"] > df["EMA_21"])
+            & (df["EMA_21"] >= df["EMA_50"])
+            & (df["close"] >= df["open"])
+            & (df["RSI_7"].between(42.0, 66.0))
         )
-        bear_score = (
-            (df["EMA_9"] < df["EMA_21"]).astype(int)
-            + (df["close"] < df["open"]).astype(int)
-            + (df["HTF_BEAR_SAFE"] == 1.0).astype(int)
-            + (df["RSI_7"] >= 36.0).astype(int)
+        short_cond = (
+            trend_ok
+            & (df["HTF_BEAR_SAFE"] == 1.0)
+            & (df["EMA_9"] < df["EMA_21"])
+            & (df["EMA_21"] <= df["EMA_50"])
+            & (df["close"] < df["open"])
+            & (df["RSI_7"].between(34.0, 58.0))
         )
-        df["LONG_SETUP"] = (bull_score == 4)
-        df["SHORT_SETUP"] = (bear_score == 4)
+        df["LONG_SETUP"] = long_cond
+        df["SHORT_SETUP"] = short_cond
 
     return df
 
@@ -1022,12 +1034,6 @@ def compute_real_pnl_usdc(pos, current_price, leverage=1):
     notional = contracts * entry
     eff_lev = max(float(leverage or 1.0), 1.0)
     margin = notional / eff_lev
-
-    exchange_upnl = pos.get("unrealized_pnl")
-    if exchange_upnl is not None:
-        pnl_usdc = float(exchange_upnl)
-        pnl_pct = (pnl_usdc / margin) if margin > 0 else 0.0
-        return pnl_pct, pnl_usdc
 
     if side == "long":
         pnl_usdc = (current_price - entry) * contracts
@@ -1372,6 +1378,7 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
     if DRY_RUN or spot_mode or not PLACE_EXCHANGE_SL_TP:
         return ["Suivi-Boucle"]
     placed = []
+    sl_ok = False
     close_side = "sell" if side == "long" else "buy"
     dex_key = _dex_key_for_symbol(symbol)
     base_params = {"reduceOnly": True}
@@ -1388,9 +1395,15 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
             resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
             if resp and (resp.get("id") or resp.get("info")):
                 placed.append(f"SL@{sl_price}")
+                sl_ok = True
                 break
         except Exception:
             continue
+
+    if not sl_ok:
+        warn_sl = f"⚠️ SL exchange non confirmé sur {symbol} (suivi logiciel actif)"
+        print(warn_sl, flush=True)
+        log_event(warn_sl, is_trade=False)
 
     tp_attempts = [
         ("limit", "limit", close_side, amount, tp_price, {**base_params, "postOnly": True}),
@@ -1672,9 +1685,9 @@ def is_daily_stop_hit():
 
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, cfg: ScalpingPairConfig, spot_mode: bool):
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
-    max_affordable_notional = free_usdc * eff_lev * 0.96
+    max_affordable_notional = free_usdc * eff_lev * 0.60
     notional_cap = MAX_OPEN_NOTIONAL_USDC if MAX_OPEN_NOTIONAL_USDC > 0 else cfg.target_notional
-    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.70, notional_cap, 100.0)
+    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.50, notional_cap, 50.0)
 
     if max_affordable_notional < min_notional_allowed:
         return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {min_notional_allowed:.2f} USDC)"
@@ -2290,7 +2303,7 @@ def bot_loop():
 
         _, initial_eq = get_free_and_total_usdc()
         with state_lock:
-            if daily_start_equity is None:
+            if daily_start_equity is None and initial_eq and initial_eq > 0:
                 daily_start_equity = initial_eq
     except Exception as e:
         err_init = f"⚠️ Erreur initialisation bot_loop : {e}"
@@ -2314,11 +2327,6 @@ def bot_loop():
                 daily_realized_pnl_usdc = 0.0
                 daily_start_equity = None
 
-        if daily_start_equity is None:
-            _, eq_now = get_free_and_total_usdc()
-            with state_lock:
-                daily_start_equity = eq_now
-
         free_usdc, total_eq = get_free_and_total_usdc()
 
         if total_eq is None:
@@ -2338,6 +2346,10 @@ def bot_loop():
             continue
         else:
             consecutive_network_errors = 0
+
+        with state_lock:
+            if daily_start_equity is None and total_eq > 0:
+                daily_start_equity = total_eq
 
         equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
         time.sleep(0.4)
@@ -2572,7 +2584,7 @@ DASHBOARD_HTML = """
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
         document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
         document.getElementById('losses').textContent = `${d.daily_losses}`;
-        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'AUCUN BLOCAGE (24/24)';
+        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'STOP ACTIF (-8% / 2 PERTES)';
 
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
