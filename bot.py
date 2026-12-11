@@ -60,12 +60,17 @@ MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "55.0"))
 
-# Marchés actifs : GOLD en semaine (Lun-Ven, 00h-24h) & BTC le week-end (Sam-Dim, 00h-24h)
+# Marchés actifs : GOLD en semaine (avec coupure avant fermeture / vendredi soir) & BTC le week-end (Sam-Dim, 00h-24h)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
+GOLD_UTC_START_HOUR = int(os.environ.get("GOLD_UTC_START_HOUR", "0"))
+GOLD_UTC_END_HOUR = int(os.environ.get("GOLD_UTC_END_HOUR", "22"))
+GOLD_FRIDAY_CUTOFF_UTC_HOUR = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_HOUR", "20"))
+GOLD_FRIDAY_CUTOFF_WEEKDAY = int(os.environ.get("GOLD_FRIDAY_CUTOFF_WEEKDAY", "4"))
+
 IMMEDIATE_REENTRY_ON_CLOSE = False
 COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "900"))
 ALWAYS_TRADE_ON_CLOSE = False
@@ -202,8 +207,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         fee_buffer_pct=0.0020,
         cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        utc_start_hour=0,
-        utc_end_hour=24,
+        utc_start_hour=GOLD_UTC_START_HOUR,
+        utc_end_hour=GOLD_UTC_END_HOUR,
         min_hold_bars=0,
         target_notional=GOLD_NOTIONAL,
         min_notional=GOLD_NOTIONAL,
@@ -240,12 +245,15 @@ def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
 
 
 def is_pair_allowed_for_schedule(cfg: ScalpingPairConfig, now_utc: pd.Timestamp | None = None) -> tuple[bool, str]:
-    weekend = is_weekend_utc(now_utc)
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    weekend = is_weekend_utc(ts)
     if cfg.asset_class == "gold":
         if weekend:
             return False, "GOLD réservé à la semaine (Lun-Ven)"
         if not WEEKDAY_TRADES_GOLD:
             return False, "GOLD désactivé en semaine"
+        if int(ts.weekday()) == GOLD_FRIDAY_CUTOFF_WEEKDAY and int(ts.hour) >= GOLD_FRIDAY_CUTOFF_UTC_HOUR:
+            return False, f"GOLD bloqué avant fermeture week-end (dès {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h UTC le vendredi)"
         return True, ""
     if cfg.asset_class == "major":
         if not weekend:
@@ -2284,7 +2292,7 @@ def bot_loop():
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - GOLD 24/24 en semaine (Lun-Ven) & BTC 24/24 le week-end (Sam-Dim)",
+        f"Démarrage ({mode_label}) - GOLD (coupure fin semaine) & BTC 24/24 le week-end (Sam-Dim)",
         is_trade=False,
     )
 
@@ -2370,7 +2378,7 @@ def bot_loop():
             used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        sched_mode_txt = "WEEK-END (BTC 24/24)" if is_weekend_utc(now_utc) else "SEMAINE (GOLD 24/24)"
+        sched_mode_txt = "WEEK-END (BTC 24/24)" if is_weekend_utc(now_utc) else "SEMAINE (GOLD coupure fin semaine)"
 
         with state_lock:
             last_scan_utc = now_str
