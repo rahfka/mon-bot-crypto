@@ -65,18 +65,19 @@ ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
+BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
 IMMEDIATE_REENTRY_ON_CLOSE = False
 COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "900"))
 ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "false").lower() == "true"
 MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "18.0"))
 
-# --- GESTION DU TRADE EN USDC ---
+# --- GESTION DU TRADE EN USDC (CIBLAGE GAINS SIGNIFICATIFS, SANS MICRO-SORTIES EN CENTIMES) ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "2.00"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.40"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.20"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "1.00"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.60"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.80"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.40"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "2.20"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "1.50"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -223,8 +224,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         utc_start_hour=0,
         utc_end_hour=24,
         min_hold_bars=0,
-        target_notional=UNIFORM_NOTIONAL,
-        min_notional=UNIFORM_NOTIONAL,
+        target_notional=BTC_NOTIONAL,
+        min_notional=BTC_NOTIONAL,
         slippage_pct=0.00025,
         enabled=True,
     ),
@@ -1903,7 +1904,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             if real_pnl_usdc <= 0:
                 sl_label = "Attente positif (SL initial)"
             elif not trailing_active:
-                sl_label = f"Attente frais nets (+{max(0.0, min_trail_activation_net - projected_net_pnl_usdc):.4f}$)"
+                sl_label = f"Attente seuil net +{min_trail_activation_net:.2f}$ (reste +{max(0.0, min_trail_activation_net - projected_net_pnl_usdc):.3f}$)"
             else:
                 sl_label = "Trail Net ACTIF"
 
@@ -1920,7 +1921,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     reversal_hit = (live_price <= new_trail) or pullback_from_peak_net
                     if new_trail > sl_price:
                         sl_price = new_trail
-                        sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
+                        sl_label = f"Trail Net ACTIF (+{locked_net_target:.2f}$)"
                         if last_synced_sl is None or sl_price > float(last_synced_sl) * 1.0015:
                             sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
                             with state_lock:
@@ -1934,7 +1935,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     reversal_hit = (live_price >= new_trail) or pullback_from_peak_net
                     if new_trail < sl_price:
                         sl_price = new_trail
-                        sl_label = f"Trail Net ACTIF (+{locked_net_target:.3f}$)"
+                        sl_label = f"Trail Net ACTIF (+{locked_net_target:.2f}$)"
                         if last_synced_sl is None or sl_price < float(last_synced_sl) * 0.9985:
                             sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
                             with state_lock:
@@ -1945,7 +1946,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     line = close_position(
                         symbol,
                         pos,
-                        f"Replis Trailing Net (pic +{new_peak_net:.3f}$ -> net≈{projected_net_pnl_usdc:+.3f}$)",
+                        f"Replis Trailing Net (pic +{new_peak_net:.2f}$ -> net≈{projected_net_pnl_usdc:+.2f}$)",
                         live_price,
                         pnl_pct,
                         real_pnl_usdc,
@@ -2584,7 +2585,7 @@ DASHBOARD_HTML = """
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
         document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
         document.getElementById('losses').textContent = `${d.daily_losses}`;
-        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'STOP ACTIF (-8% / 2 PERTES)';
+        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'ACTIF (seuil -8% / 2 pertes)';
 
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
