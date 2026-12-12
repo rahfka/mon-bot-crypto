@@ -1,7 +1,15 @@
 services:
   - type: web
     name: mon-bot-crypto
-    env: python
+    runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
+    startCommand: gunicorn bot:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: RUN_BOT_LOOP
+        value: "true"
+      - key: COPY_TRADING_ENABLED
+        value: "false"
