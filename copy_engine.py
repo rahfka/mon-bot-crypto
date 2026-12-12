@@ -207,3 +207,6 @@ def compute_copy_targets(
         "raw_positions_count": len(target_positions),
         "targets": targets,
     }
+
+
+load_target_trader_info = load_target_trader_for_asset
