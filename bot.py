@@ -11,6 +11,8 @@ import pandas as pd
 import requests
 from flask import Flask, Response, jsonify, render_template_string, request
 
+from copy_engine import compute_copy_targets, load_target_trader_info, normalize_coin_key
+
 app = Flask(__name__)
 
 # --- CONFIGURATION HYPERLIQUID ---
@@ -41,11 +43,18 @@ BRAIN_URL = os.environ.get(
     "BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook"
 ).strip()
 BRAIN_SCAN_URL = os.environ.get("BRAIN_SCAN_URL", "").strip()
+BRAIN_CONFIG_URL = os.environ.get("BRAIN_CONFIG_URL", "").strip()
 BRAIN_TOKEN = (
     os.environ.get("BRAIN_TOKEN", "").strip()
     or os.environ.get("ORCHESTRATOR_SECRET", "").strip()
     or os.environ.get("API_SECRET", "").strip()
 )
+
+# --- CONFIGURATION COPY-TRADING ON-CHAIN ---
+COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() == "true"
+COPY_AUTO_FOLLOW_SYMBOLS = os.environ.get("COPY_AUTO_FOLLOW_SYMBOLS", "true").lower() == "true"
+COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "12.0"))
+COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "25"))
@@ -260,7 +269,7 @@ def is_gold_window_active(now_utc: pd.Timestamp | None = None) -> bool:
     GOLD actif du lundi 00h01 au vendredi 23h59 (UTC).
     """
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    wd = int(ts.weekday())  # 0=Lun ... 4=Ven, 5=Sam, 6=Dim
+    wd = int(ts.weekday())
     mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
 
     if wd >= 5:
@@ -279,7 +288,7 @@ def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
     BTC actif du vendredi 23h00 au lundi matin 08h00 (UTC).
     """
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    wd = int(ts.weekday())  # 0=Lun ... 4=Ven, 5=Sam, 6=Dim
+    wd = int(ts.weekday())
     mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
 
     if wd == BTC_FRIDAY_UNLOCK_WEEKDAY:
@@ -354,6 +363,10 @@ consecutive_network_errors = 0
 brain_last_status = "jamais envoyé"
 brain_last_error = ""
 brain_last_ok_utc = None
+
+copy_active_target: dict | None = None
+copy_last_status = "Inactif"
+copy_last_targets: dict = {}
 
 last_trade_bar_ts = {sym: None for sym in cryptos}
 last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
@@ -460,6 +473,8 @@ def save_daily_state():
                 "consecutive_losses": int(consecutive_losses),
                 "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
                 "daily_start_equity": daily_start_equity,
+                "copy_trading_enabled": bool(COPY_TRADING_ENABLED),
+                "copy_active_target": copy_active_target,
                 "seen_trade_ids": list(seen_trade_ids)[-200:],
                 "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
                 "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
@@ -476,7 +491,9 @@ def save_daily_state():
 
 def load_daily_state():
     global current_day, daily_trades, daily_losses, consecutive_losses
-    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
+    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts
+    global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
+    global COPY_TRADING_ENABLED, copy_active_target
     try:
         if not os.path.exists(STATE_FILE):
             return
@@ -489,6 +506,10 @@ def load_daily_state():
         saved_close_sec = state.get("last_close_epoch_sec", {}) or {}
         saved_tids = state.get("seen_trade_ids", []) or []
         with state_lock:
+            if "copy_trading_enabled" in state and os.environ.get("COPY_TRADING_ENABLED") is None:
+                COPY_TRADING_ENABLED = bool(state["copy_trading_enabled"])
+            if isinstance(state.get("copy_active_target"), dict):
+                copy_active_target = state["copy_active_target"]
             seen_trade_ids = {str(x) for x in saved_tids if x}
             for k, v in saved_sides.items():
                 if v in ("long", "short"):
@@ -522,12 +543,38 @@ def load_daily_state():
         print(f"⚠️ Impossible de charger l'état journalier: {e}", flush=True)
 
 
+def fetch_optional_brain_config():
+    global COPY_TRADING_ENABLED, COPY_OVERRIDE_TARGET
+    cfg_url = BRAIN_CONFIG_URL
+    if not cfg_url and BRAIN_URL:
+        if "/api/crypto/webhook" in BRAIN_URL:
+            cfg_url = BRAIN_URL.replace("/api/crypto/webhook", "/api/crypto/config")
+    if not cfg_url:
+        return
+    headers = {}
+    if BRAIN_TOKEN:
+        headers["Authorization"] = f"Bearer {BRAIN_TOKEN}"
+        headers["X-Brain-Token"] = BRAIN_TOKEN
+    try:
+        resp = requests.get(cfg_url, headers=headers, timeout=5)
+        if 200 <= resp.status_code < 300:
+            data = resp.json() or {}
+            with state_lock:
+                if "copy_trading_enabled" in data and os.environ.get("COPY_TRADING_ENABLED") is None:
+                    COPY_TRADING_ENABLED = bool(data["copy_trading_enabled"])
+                if data.get("copy_target_address") and not os.environ.get("COPY_TARGET_ADDRESS"):
+                    COPY_OVERRIDE_TARGET = str(data["copy_target_address"]).strip()
+    except Exception:
+        pass
+
+
 @app.route("/health")
 def health():
     return jsonify({
         "status": "ok",
         "scan_phase": scan_phase,
         "last_scan_utc": last_scan_utc,
+        "copy_trading_enabled": COPY_TRADING_ENABLED,
         "brain_last_status": brain_last_status,
         "brain_last_error": brain_last_error,
     }), 200
@@ -707,6 +754,9 @@ def envoyer_scan_au_cerveau(
         scan_url = BRAIN_URL
 
     bal_val = round(float(free_usdc or 0.0), 2)
+    with state_lock:
+        copy_enabled_now = COPY_TRADING_ENABLED
+        copy_target_now = copy_active_target
     payload = {
         "type": "scan",
         "source": "bot.py",
@@ -724,6 +774,8 @@ def envoyer_scan_au_cerveau(
         "daily_pnl": round(float(pnl_day_now or 0.0), 2),
         "losses": int(losses_now or 0),
         "daily_losses": int(losses_now or 0),
+        "copy_trading_enabled": copy_enabled_now,
+        "copy_target": copy_target_now,
         "pairs": pair_results,
     }
 
@@ -899,6 +951,64 @@ def resolve_gold_symbol():
         msg = f"⚠️ Impossible de résoudre le symbole GOLD-USD : {e}"
         print(msg, flush=True)
         log_event(msg, is_trade=False)
+        return None
+
+
+def resolve_coin_market_symbol(coin: str) -> str | None:
+    c = normalize_coin_key(coin)
+    if not c:
+        return None
+    if c == "GOLD":
+        return resolve_gold_symbol()
+    if c == "BTC":
+        return resolve_btc_symbol()
+    try:
+        ensure_markets_loaded()
+        markets = exchange.markets or {}
+        for exact in (f"{c}-USD", f"{c}/USD", f"{c}/USDC:USDC", f"{c}-USDC", f"XYZ-{c}-USD"):
+            for s in markets.keys():
+                if s.upper() == exact:
+                    if s not in PAIR_CONFIGS:
+                        with state_lock:
+                            PAIR_CONFIGS[s] = _make_pair_cfg(
+                                symbol=s,
+                                asset_class="copy",
+                                base_tf=SCALP_BASE_TF,
+                                htf_tf=SCALP_HTF_TF,
+                                atr_sl_mult=DEFAULT_ATR_SL_MULT,
+                                atr_tp_mult=DEFAULT_ATR_TP_MULT,
+                                trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+                                fee_buffer_pct=0.0015,
+                                cooldown_bars=DEFAULT_COOLDOWN_BARS,
+                                max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+                                enabled=True,
+                            )
+                            if s not in cryptos:
+                                cryptos.append(s)
+                            last_trade_bar_ts.setdefault(s, None)
+                            last_close_epoch_sec.setdefault(s, 0.0)
+                            last_closed_side.setdefault(s, None)
+                            last_pair_lines.setdefault(s, "Copy-trading actif")
+                            last_pair_analysis.setdefault(
+                                s,
+                                {
+                                    "symbol": s,
+                                    "status": "Copy-Trading",
+                                    "price": None,
+                                    "rsi": None,
+                                    "vol_ratio": None,
+                                    "atr_pct": None,
+                                    "adx": None,
+                                    "ema9": None,
+                                    "ema21": None,
+                                    "ema50": None,
+                                    "setup": "Copy",
+                                    "detail": "Synchronisé avec le trader cible",
+                                },
+                            )
+                    return s
+        return None
+    except Exception:
         return None
 
 
@@ -1785,9 +1895,264 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     return amount, required_margin, ""
 
 
-def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, total_open_positions=0, positions_snapshot=None, used_margin_usdc=0.0):
+def open_position_with_side(
+    symbol: str,
+    chosen_side: str,
+    amount: float,
+    required_margin: float,
+    live_price: float,
+    eff_leverage: int,
+    spot_mode: bool,
+    sl_dist_ratio: float,
+    tp_dist_ratio: float,
+    current_bar_ts: int,
+    free_usdc: float,
+    used_margin_usdc: float,
+    total_open_positions: int,
+):
     global daily_trades
+    dex_key = _dex_key_for_symbol(symbol)
+    if chosen_side == "long":
+        sl_raw = compute_usdc_sl_price("long", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 - sl_dist_ratio)
+        tp_raw = live_price * (1.0 + tp_dist_ratio)
+    else:
+        sl_raw = compute_usdc_sl_price("short", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 + sl_dist_ratio)
+        tp_raw = live_price * (1.0 - tp_dist_ratio)
 
+    sl_val = float(exchange.price_to_precision(symbol, sl_raw)) if not DRY_RUN else round(sl_raw, 6)
+    tp_val = float(exchange.price_to_precision(symbol, tp_raw)) if not DRY_RUN else round(tp_raw, 6)
+    dir_up = "LONG" if chosen_side == "long" else "SHORT"
+    brain_act = "BUY" if chosen_side == "long" else "SELL"
+
+    if DRY_RUN:
+        with state_lock:
+            dry_run_positions[symbol] = {
+                "side": chosen_side,
+                "contracts": amount,
+                "entry_price": live_price,
+                "margin_used": required_margin,
+            }
+            active_position_meta[symbol] = {
+                "side": chosen_side,
+                "entry_price": live_price,
+                "entry_bar_ts": current_bar_ts,
+                "peak_price": live_price,
+                "trough_price": live_price,
+                "peak_pnl_usdc": 0.0,
+                "peak_net_pnl_usdc": 0.0,
+                "trailing_active": False,
+                "initial_sl_price": sl_val,
+                "last_synced_sl": sl_val,
+            }
+            daily_trades += 1
+        free_usdc = max(0.0, free_usdc - required_margin)
+        used_margin_usdc += required_margin
+        if not (spot_mode and chosen_side == "long"):
+            total_open_positions += 1
+        msg = f"🧪 [DRY_RUN] ENTRÉE {dir_up} sur {symbol} @ {live_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
+        save_daily_state()
+        avg_px = live_price
+        active_amt = amount
+    else:
+        ok, avg_px, active_amt, _, err = execute_entry_order(
+            symbol, chosen_side, amount, live_price, dex_key, spot_mode
+        )
+        if not ok:
+            return False, f"⏸️ Entrée {dir_up} abandonnée sur {symbol} ({err})", free_usdc, total_open_positions, used_margin_usdc
+
+        if chosen_side == "long":
+            sl_calc = compute_usdc_sl_price("long", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 - sl_dist_ratio)
+            tp_calc = avg_px * (1.0 + tp_dist_ratio)
+        else:
+            sl_calc = compute_usdc_sl_price("short", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 + sl_dist_ratio)
+            tp_calc = avg_px * (1.0 - tp_dist_ratio)
+
+        sl_val = float(exchange.price_to_precision(symbol, sl_calc))
+        tp_val = float(exchange.price_to_precision(symbol, tp_calc))
+        prot_tags = place_protection_orders(symbol, chosen_side, active_amt, sl_val, tp_val, spot_mode)
+        prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
+
+        with state_lock:
+            active_position_meta[symbol] = {
+                "side": chosen_side,
+                "entry_price": avg_px,
+                "entry_bar_ts": current_bar_ts,
+                "peak_price": max(avg_px, live_price),
+                "trough_price": min(avg_px, live_price),
+                "peak_pnl_usdc": 0.0,
+                "peak_net_pnl_usdc": 0.0,
+                "trailing_active": False,
+                "initial_sl_price": sl_val,
+                "last_synced_sl": sl_val,
+            }
+            daily_trades += 1
+        if not (spot_mode and chosen_side == "long"):
+            total_open_positions += 1
+        free_usdc = max(0.0, free_usdc - required_margin)
+        used_margin_usdc += required_margin
+        save_daily_state()
+
+        msg = (
+            f"⚡ ORDRE {dir_up} EXÉCUTÉ sur {symbol} @ {avg_px}$\n"
+            f"Taille: {active_amt} (~{active_amt * avg_px:.2f} USDC @ {eff_leverage}x)\n"
+            f"SL: {sl_val}$ | TP: {tp_val}${prot_txt}"
+        )
+
+    log_event(f"OUVERTURE {dir_up} {symbol} @ {avg_px}$ | Taille {active_amt} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
+    send_telegram_message(msg)
+    try:
+        free_now, total_now = get_free_and_total_usdc()
+        envoyer_au_cerveau(brain_act, symbol, f"Ouverture {dir_up} @ {avg_px}$", total_now if total_now else free_now)
+    except Exception as e:
+        print(f"⚠️ Erreur d'envoi au cerveau ({dir_up}) : {e}", flush=True)
+
+    return True, msg, free_usdc, total_open_positions, used_margin_usdc
+
+
+def execute_copy_trading_cycle(
+    equity_ref: float,
+    free_usdc: float,
+    used_margin_usdc: float,
+    positions_snapshot: dict,
+    total_open_positions: int,
+    daily_stop_active: bool,
+):
+    global copy_active_target, copy_last_status, copy_last_targets
+
+    with state_lock:
+        enabled = COPY_TRADING_ENABLED
+        override_addr = COPY_OVERRIDE_TARGET
+
+    if not enabled:
+        with state_lock:
+            copy_last_status = "Désactivé"
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    if daily_stop_active:
+        with state_lock:
+            copy_last_status = "Stop journalier actif"
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    try:
+        res = compute_copy_targets(
+            my_equity_usdc=float(equity_ref or free_usdc or 0.0),
+            max_leverage_cap=float(LEVERAGE),
+            max_notional_cap=float(MAX_OPEN_NOTIONAL_USDC),
+            target_address=override_addr or None,
+        )
+        with state_lock:
+            copy_active_target = res.get("trader_info") or (
+                {"address": res.get("target_address")} if res.get("target_address") else None
+            )
+            copy_last_targets = res.get("targets") or {}
+
+        if not res.get("ok"):
+            with state_lock:
+                copy_last_status = res.get("reason") or "En attente cible"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        targets = res.get("targets") or {}
+        desired_by_symbol = {}
+        for coin, t in targets.items():
+            sym = resolve_coin_market_symbol(coin)
+            if sym and (COPY_AUTO_FOLLOW_SYMBOLS or sym in PAIR_CONFIGS):
+                desired_by_symbol[sym] = t
+
+        # 1) Fermer les positions copiées qui ne sont plus dans les cibles du trader
+        for sym, pos in list(positions_snapshot.items()):
+            cfg_s = PAIR_CONFIGS.get(sym)
+            if cfg_s and cfg_s.asset_class == "copy" and sym not in desired_by_symbol:
+                lev_s = 1 if is_spot_symbol(sym) else max(cfg_s.leverage, LEVERAGE, 1)
+                px_s = get_current_price(sym, pos.get("entry_price"), fetch_ticker_allowed=True)
+                pnl_pct_s, pnl_usdc_s = compute_real_pnl_usdc(pos, px_s, leverage=lev_s)
+                close_position(
+                    sym,
+                    {**pos, "pnl_pct": pnl_pct_s, "pnl_usdc": pnl_usdc_s},
+                    "Copy-Target clôturé",
+                    px_s,
+                    pnl_pct_s,
+                    pnl_usdc_s,
+                    balance_hint=free_usdc,
+                )
+                positions_snapshot = fetch_positions_snapshot()
+                total_open_positions = len(positions_snapshot)
+                used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
+
+        # 2) Ouvrir les nouvelles positions proportionnelles au capital
+        now_bar_ts = int(pd.Timestamp.now("UTC").timestamp() * 1000)
+        for sym, t in desired_by_symbol.items():
+            if sym in positions_snapshot or sym in dry_run_positions:
+                continue
+            if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
+                break
+
+            cfg_s = PAIR_CONFIGS.get(sym) or _make_pair_cfg(
+                symbol=sym,
+                asset_class="copy",
+                base_tf=SCALP_BASE_TF,
+                htf_tf=SCALP_HTF_TF,
+                atr_sl_mult=DEFAULT_ATR_SL_MULT,
+                atr_tp_mult=DEFAULT_ATR_TP_MULT,
+                trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+                fee_buffer_pct=0.0015,
+                cooldown_bars=DEFAULT_COOLDOWN_BARS,
+                max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+                enabled=True,
+            )
+            spot_s = is_spot_symbol(sym)
+            eff_lev = 1 if spot_s else max(cfg_s.leverage, LEVERAGE, 1)
+            px_live = get_current_price(sym, t.get("reference_price"), fetch_ticker_allowed=True)
+            if px_live <= 0:
+                continue
+
+            desired_notional = float(t.get("desired_notional_usdc") or 0.0)
+            if desired_notional < COPY_MIN_DELTA_USDC:
+                continue
+
+            raw_amt = desired_notional / px_live
+            amt = round(raw_amt, 6) if DRY_RUN else float(exchange.amount_to_precision(sym, raw_amt))
+            if amt <= 0:
+                continue
+
+            actual_notional = amt * px_live
+            req_margin = 0.0 if spot_s else (actual_notional / eff_lev)
+            if free_usdc < req_margin:
+                continue
+
+            if not DRY_RUN:
+                set_initial_leverage(sym, eff_lev)
+
+            ok_open, msg_open, free_usdc, total_open_positions, used_margin_usdc = open_position_with_side(
+                symbol=sym,
+                chosen_side=t["side"],
+                amount=amt,
+                required_margin=req_margin,
+                live_price=px_live,
+                eff_leverage=eff_lev,
+                spot_mode=spot_s,
+                sl_dist_ratio=0.02,
+                tp_dist_ratio=0.04,
+                current_bar_ts=now_bar_ts,
+                free_usdc=free_usdc,
+                used_margin_usdc=used_margin_usdc,
+                total_open_positions=total_open_positions,
+            )
+            if ok_open:
+                print(f"[COPY] {msg_open}", flush=True)
+                positions_snapshot = fetch_positions_snapshot()
+
+        with state_lock:
+            short_addr = (res.get("target_address") or "")[:10]
+            copy_last_status = f"Actif -> {short_addr}... ({len(desired_by_symbol)} cibles)"
+    except Exception as e:
+        with state_lock:
+            copy_last_status = f"Erreur: {e}"
+        print(f"⚠️ Erreur copy-trading: {e}", flush=True)
+
+    return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+
+def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, total_open_positions=0, positions_snapshot=None, used_margin_usdc=0.0):
     analysis = {
         "symbol": symbol,
         "status": "Erreur",
@@ -2148,187 +2513,32 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        dex_key = _dex_key_for_symbol(symbol)
+        ok_open, msg_open, free_usdc, total_open_positions, used_margin_usdc = open_position_with_side(
+            symbol=symbol,
+            chosen_side=chosen_side,
+            amount=amount,
+            required_margin=required_margin,
+            live_price=live_price,
+            eff_leverage=eff_leverage,
+            spot_mode=spot_mode,
+            sl_dist_ratio=sl_dist_ratio,
+            tp_dist_ratio=tp_dist_ratio,
+            current_bar_ts=current_bar_ts,
+            free_usdc=free_usdc,
+            used_margin_usdc=used_margin_usdc,
+            total_open_positions=total_open_positions,
+        )
+        if not ok_open:
+            analysis["status"] = "Entrée non remplie"
+            analysis["detail"] = msg_open
+            log_event(msg_open, is_trade=False)
+            return msg_open, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        if chosen_side == "long":
-            sl_raw = compute_usdc_sl_price("long", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 - sl_dist_ratio)
-            tp_raw = live_price * (1.0 + tp_dist_ratio)
-            sl_val = float(exchange.price_to_precision(symbol, sl_raw)) if not DRY_RUN else round(sl_raw, 6)
-            tp_val = float(exchange.price_to_precision(symbol, tp_raw)) if not DRY_RUN else round(tp_raw, 6)
-
-            if DRY_RUN:
-                with state_lock:
-                    dry_run_positions[symbol] = {
-                        "side": "long",
-                        "contracts": amount,
-                        "entry_price": live_price,
-                        "margin_used": required_margin,
-                    }
-                    active_position_meta[symbol] = {
-                        "side": "long",
-                        "entry_price": live_price,
-                        "entry_bar_ts": current_bar_ts,
-                        "peak_price": live_price,
-                        "trough_price": live_price,
-                        "peak_pnl_usdc": 0.0,
-                        "peak_net_pnl_usdc": 0.0,
-                        "trailing_active": False,
-                        "initial_sl_price": sl_val,
-                        "last_synced_sl": sl_val,
-                    }
-                    daily_trades += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-                if not spot_mode:
-                    total_open_positions += 1
-                msg = f"🧪 [DRY_RUN] ENTRÉE LONG sur {symbol} @ {live_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
-                save_daily_state()
-                avg_px = live_price
-                active_amt = amount
-            else:
-                ok, avg_px, active_amt, order_id, err = execute_entry_order(
-                    symbol, "long", amount, live_price, dex_key, spot_mode
-                )
-                if not ok:
-                    line = f"⏸️ Entrée LONG abandonnée sur {symbol} ({err})"
-                    analysis["status"] = "Entrée non remplie"
-                    analysis["detail"] = line
-                    log_event(line, is_trade=False)
-                    return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-                sl_calc = compute_usdc_sl_price("long", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 - sl_dist_ratio)
-                sl_val = float(exchange.price_to_precision(symbol, sl_calc))
-                tp_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 + tp_dist_ratio)))
-                prot_tags = place_protection_orders(symbol, "long", active_amt, sl_val, tp_val, spot_mode)
-                prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
-
-                with state_lock:
-                    active_position_meta[symbol] = {
-                        "side": "long",
-                        "entry_price": avg_px,
-                        "entry_bar_ts": current_bar_ts,
-                        "peak_price": max(avg_px, live_price),
-                        "trough_price": min(avg_px, live_price),
-                        "peak_pnl_usdc": 0.0,
-                        "peak_net_pnl_usdc": 0.0,
-                        "trailing_active": False,
-                        "initial_sl_price": sl_val,
-                        "last_synced_sl": sl_val,
-                    }
-                    daily_trades += 1
-                if not spot_mode:
-                    total_open_positions += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-                save_daily_state()
-
-                msg = (
-                    f"⚡ ORDRE LONG EXÉCUTÉ sur {symbol} @ {avg_px}$\n"
-                    f"Taille: {active_amt} (~{active_amt * avg_px:.2f} USDC @ {eff_leverage}x)\n"
-                    f"SL: {sl_val}$ | TP: {tp_val}${prot_txt}"
-                )
-
-            log_event(f"OUVERTURE LONG {symbol} @ {avg_px}$ | Taille {active_amt} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
-            send_telegram_message(msg)
-            try:
-                free_now, total_now = get_free_and_total_usdc()
-                envoyer_au_cerveau("BUY", symbol, f"Ouverture LONG @ {avg_px}$", total_now if total_now else free_now)
-            except Exception as e:
-                print(f"⚠️ Erreur d'envoi au cerveau (Long) : {e}", flush=True)
-
-            analysis["status"] = "Trade LONG ouvert"
-            analysis["setup"] = f"LONG @ {avg_px}$"
-            analysis["detail"] = msg
-            return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        else:
-            sl_raw = compute_usdc_sl_price("short", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 + sl_dist_ratio)
-            tp_raw = live_price * (1.0 - tp_dist_ratio)
-            sl_val = float(exchange.price_to_precision(symbol, sl_raw)) if not DRY_RUN else round(sl_raw, 6)
-            tp_val = float(exchange.price_to_precision(symbol, tp_raw)) if not DRY_RUN else round(tp_raw, 6)
-
-            if DRY_RUN:
-                with state_lock:
-                    dry_run_positions[symbol] = {
-                        "side": "short",
-                        "contracts": amount,
-                        "entry_price": live_price,
-                        "margin_used": required_margin,
-                    }
-                    active_position_meta[symbol] = {
-                        "side": "short",
-                        "entry_price": live_price,
-                        "entry_bar_ts": current_bar_ts,
-                        "peak_price": live_price,
-                        "trough_price": live_price,
-                        "peak_pnl_usdc": 0.0,
-                        "peak_net_pnl_usdc": 0.0,
-                        "trailing_active": False,
-                        "initial_sl_price": sl_val,
-                        "last_synced_sl": sl_val,
-                    }
-                    daily_trades += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-                total_open_positions += 1
-                msg = f"🧪 [DRY_RUN] ENTRÉE SHORT sur {symbol} @ {live_price}$ | Taille: {amount} | SL {sl_val}$ / TP {tp_val}$"
-                save_daily_state()
-                avg_px = live_price
-                active_amt = amount
-            else:
-                ok, avg_px, active_amt, order_id, err = execute_entry_order(
-                    symbol, "short", amount, live_price, dex_key, spot_mode
-                )
-                if not ok:
-                    line = f"⏸️ Entrée SHORT abandonnée sur {symbol} ({err})"
-                    analysis["status"] = "Entrée non remplie"
-                    analysis["detail"] = line
-                    log_event(line, is_trade=False)
-                    return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-                sl_calc = compute_usdc_sl_price("short", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 + sl_dist_ratio)
-                sl_val = float(exchange.price_to_precision(symbol, sl_calc))
-                tp_val = float(exchange.price_to_precision(symbol, avg_px * (1.0 - tp_dist_ratio)))
-                prot_tags = place_protection_orders(symbol, "short", active_amt, sl_val, tp_val, spot_mode)
-                prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
-
-                with state_lock:
-                    active_position_meta[symbol] = {
-                        "side": "short",
-                        "entry_price": avg_px,
-                        "entry_bar_ts": current_bar_ts,
-                        "peak_price": max(avg_px, live_price),
-                        "trough_price": min(avg_px, live_price),
-                        "peak_pnl_usdc": 0.0,
-                        "peak_net_pnl_usdc": 0.0,
-                        "trailing_active": False,
-                        "initial_sl_price": sl_val,
-                        "last_synced_sl": sl_val,
-                    }
-                    daily_trades += 1
-                total_open_positions += 1
-                free_usdc = max(0.0, free_usdc - required_margin)
-                used_margin_usdc += required_margin
-                save_daily_state()
-
-                msg = (
-                    f"⚡ ORDRE SHORT EXÉCUTÉ sur {symbol} @ {avg_px}$\n"
-                    f"Taille: {active_amt} (~{active_amt * avg_px:.2f} USDC @ {eff_leverage}x)\n"
-                    f"SL: {sl_val}$ | TP: {tp_val}${prot_txt}"
-                )
-
-            log_event(f"OUVERTURE SHORT {symbol} @ {avg_px}$ | Taille {active_amt} | SL {sl_val}$ / TP {tp_val}$", is_trade=True)
-            send_telegram_message(msg)
-            try:
-                free_now, total_now = get_free_and_total_usdc()
-                envoyer_au_cerveau("SELL", symbol, f"Ouverture SHORT @ {avg_px}$", total_now if total_now else free_now)
-            except Exception as e:
-                print(f"⚠️ Erreur d'envoi au cerveau (Short) : {e}", flush=True)
-
-            analysis["status"] = "Trade SHORT ouvert"
-            analysis["setup"] = f"SHORT @ {avg_px}$"
-            analysis["detail"] = msg
-            return msg, free_usdc, total_open_positions, used_margin_usdc, analysis
+        dir_up = "LONG" if chosen_side == "long" else "SHORT"
+        analysis["status"] = f"Trade {dir_up} ouvert"
+        analysis["setup"] = f"{dir_up} @ {live_price}$"
+        analysis["detail"] = msg_open
+        return msg_open, free_usdc, total_open_positions, used_margin_usdc, analysis
 
     except Exception as e:
         line = f"❌ Erreur sur {symbol}: {e}"
@@ -2348,6 +2558,7 @@ def bot_loop():
     with state_lock:
         scan_phase = "Résolution symboles & leviers..."
 
+    fetch_optional_brain_config()
     resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
     resolved_btc = resolve_btc_symbol()
 
@@ -2436,6 +2647,21 @@ def bot_loop():
             positions_snapshot = fetch_positions_snapshot()
             total_open_positions = len(positions_snapshot)
             used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
+
+        # Exécution du moteur de copy-trading proportionnel si activé
+        with state_lock:
+            copy_on = COPY_TRADING_ENABLED
+        if copy_on and not stop_hit:
+            with state_lock:
+                scan_phase = "Sync Copy-Trading On-Chain..."
+            free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_copy_trading_cycle(
+                equity_ref=equity_ref,
+                free_usdc=free_usdc,
+                used_margin_usdc=used_margin_usdc,
+                positions_snapshot=positions_snapshot,
+                total_open_positions=total_open_positions,
+                daily_stop_active=stop_hit,
+            )
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
         gold_act = is_gold_window_active(now_utc)
@@ -2591,6 +2817,11 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
+      <h2>Copy-Trading On-Chain (Trader sélectionné & adaptation capital)</h2>
+      <div class="detail" id="copyStatus">Chargement du moteur copy-trading...</div>
+    </div>
+
+    <div class="panel">
       <h2>Trades pris / clôturés (historique récent)</h2>
       <div id="tradesList">Chargement...</div>
     </div>
@@ -2664,6 +2895,15 @@ DASHBOARD_HTML = """
         document.getElementById('losses').textContent = `${d.daily_losses}`;
         document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'ACTIF';
 
+        const ct = d.copy_trading || {};
+        const tInfo = ct.target || {};
+        const addrTxt = tInfo.address ? `${tInfo.address.slice(0, 8)}...${tInfo.address.slice(-6)}` : 'Aucun';
+        const scoreTxt = (tInfo.score !== null && tInfo.score !== undefined) ? ` | Score: ${tInfo.score}` : '';
+        const roiTxt = (tInfo.roi_month_pct !== null && tInfo.roi_month_pct !== undefined) ? ` | ROI 30j: ${tInfo.roi_month_pct}%` : '';
+        const wrTxt = (tInfo.win_rate_pct !== null && tInfo.win_rate_pct !== undefined) ? ` | WinRate: ${tInfo.win_rate_pct}%` : '';
+        document.getElementById('copyStatus').textContent =
+          `État: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'} (${ct.status || '-'}) | Cible: ${addrTxt}${scoreTxt}${roiTxt}${wrTxt}`;
+
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
           ? trades.map(t => `<div class="row">${escapeHtml(t)}</div>`).join('')
@@ -2722,6 +2962,41 @@ def dashboard():
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
+@app.route("/api/copy/target", methods=["POST"])
+def api_set_copy_target():
+    global copy_active_target, COPY_OVERRIDE_TARGET, COPY_TRADING_ENABLED
+    if not is_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    t_obj = body.get("target_trader") if isinstance(body.get("target_trader"), dict) else body
+    addr = str((t_obj or {}).get("address") or "").strip()
+    if not addr:
+        return jsonify({"error": "address required"}), 400
+    with state_lock:
+        COPY_OVERRIDE_TARGET = addr
+        copy_active_target = t_obj
+        if "enabled" in body:
+            COPY_TRADING_ENABLED = bool(body["enabled"])
+    save_daily_state()
+    return jsonify({"status": "ok", "target": copy_active_target, "enabled": COPY_TRADING_ENABLED}), 200
+
+
+@app.route("/api/copy/toggle", methods=["POST"])
+def api_toggle_copy():
+    global COPY_TRADING_ENABLED
+    if not is_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    with state_lock:
+        if "enabled" in body:
+            COPY_TRADING_ENABLED = bool(body["enabled"])
+        else:
+            COPY_TRADING_ENABLED = not COPY_TRADING_ENABLED
+        enabled_now = COPY_TRADING_ENABLED
+    save_daily_state()
+    return jsonify({"status": "ok", "copy_trading_enabled": enabled_now}), 200
+
+
 @app.route("/status")
 def status():
     start_bot_thread_once()
@@ -2729,6 +3004,7 @@ def status():
         return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
     with state_lock:
+        active_t = copy_active_target or load_target_trader_info()
         payload = {
             "pairs": list(cryptos),
             "leverage": LEVERAGE,
@@ -2749,6 +3025,12 @@ def status():
             "brain_last_status": brain_last_status,
             "brain_last_error": brain_last_error,
             "brain_last_ok_utc": brain_last_ok_utc,
+            "copy_trading": {
+                "enabled": COPY_TRADING_ENABLED,
+                "status": copy_last_status,
+                "target": active_t,
+                "targets_count": len(copy_last_targets or {}),
+            },
             "pairs_status": dict(last_pair_lines),
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
             "recent_trades": list(recent_trades),
