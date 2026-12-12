@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 from flask import Flask, Response, jsonify, render_template_string, request
 
-load_target_trader_info = load_target_trader_for_asset
+from copy_engine import compute_copy_targets, load_target_trader_for_asset, normalize_coin_key
 
 app = Flask(__name__)
 
