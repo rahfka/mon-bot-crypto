@@ -1,0 +1,72 @@
+[
+  {
+    "address": "0xdd18909b43c19ffcf3639fa4cef9ebf530646429",
+    "account_value": 28825.36,
+    "pnl_week": 1870.63,
+    "pnl_month": 26731.36,
+    "roi_month_pct": 1274.83,
+    "win_rate_pct": 56.97,
+    "profit_factor": 1.0,
+    "trades_per_day": 9.3,
+    "current_leverage": 0.0,
+    "score": 466.58,
+    "open_positions_count": 0,
+    "updated_at_utc": "2026-12-12T13:59:44.990524+00:00"
+  },
+  {
+    "address": "0x84b4c44327823b43d79c6ca485c9599e9dd6bea6",
+    "account_value": 123891.88,
+    "pnl_week": 17969.65,
+    "pnl_month": 112841.96,
+    "roi_month_pct": 817.7,
+    "win_rate_pct": 81.54,
+    "profit_factor": 4.14,
+    "trades_per_day": 36.9,
+    "current_leverage": 7.31,
+    "score": 324.32,
+    "open_positions_count": 1,
+    "updated_at_utc": "2026-12-12T13:59:50.088901+00:00"
+  },
+  {
+    "address": "0xf215c807672f168f6894bb2f5154000de11b4d85",
+    "account_value": 233899.65,
+    "pnl_week": 4705.37,
+    "pnl_month": 965772.43,
+    "roi_month_pct": 510.1,
+    "win_rate_pct": 91.95,
+    "profit_factor": 516.76,
+    "trades_per_day": 0.3,
+    "current_leverage": 10.07,
+    "score": 224.86,
+    "open_positions_count": 1,
+    "updated_at_utc": "2026-12-12T13:59:56.795393+00:00"
+  },
+  {
+    "address": "0x8e1bd5a78ea3d1dae101ae1695fbc1376b40e430",
+    "account_value": 14105.9,
+    "pnl_week": 5329.53,
+    "pnl_month": 11873.14,
+    "roi_month_pct": 528.85,
+    "win_rate_pct": 62.61,
+    "profit_factor": 0.82,
+    "trades_per_day": 6.2,
+    "current_leverage": 4.88,
+    "score": 206.62,
+    "open_positions_count": 1,
+    "updated_at_utc": "2026-12-12T13:59:54.997146+00:00"
+  },
+  {
+    "address": "0x7b29f8c0ea709b96b72214b3de5d85c3d9570794",
+    "account_value": 10021.75,
+    "pnl_week": 5221.13,
+    "pnl_month": 31388.92,
+    "roi_month_pct": 452.87,
+    "win_rate_pct": 78.67,
+    "profit_factor": 5.23,
+    "trades_per_day": 31.4,
+    "current_leverage": 8.43,
+    "score": 199.29,
+    "open_positions_count": 4,
+    "updated_at_utc": "2026-12-12T14:00:02.766283+00:00"
+  }
+]
