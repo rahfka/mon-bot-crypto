@@ -54,25 +54,34 @@ USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower(
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "150.0"))
-MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "180.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "340.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "400.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "55.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "95.0"))
 
-# Marchés actifs : GOLD en semaine (avec coupure avant fermeture / vendredi soir) & BTC dès la coupure du vendredi soir + week-end
+# Marchés actifs :
+# - GOLD : du lundi 00h01 au vendredi 23h59 (UTC)
+# - BTC  : du vendredi 23h00 au lundi matin 08h00 (UTC)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
+
 GOLD_UTC_START_HOUR = int(os.environ.get("GOLD_UTC_START_HOUR", "0"))
-GOLD_UTC_END_HOUR = int(os.environ.get("GOLD_UTC_END_HOUR", "22"))
-GOLD_FRIDAY_CUTOFF_UTC_HOUR = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_HOUR", "20"))
+GOLD_UTC_START_MINUTE = int(os.environ.get("GOLD_UTC_START_MINUTE", "1"))
+GOLD_UTC_END_HOUR = int(os.environ.get("GOLD_UTC_END_HOUR", "24"))
 GOLD_FRIDAY_CUTOFF_WEEKDAY = int(os.environ.get("GOLD_FRIDAY_CUTOFF_WEEKDAY", "4"))
-BTC_FRIDAY_UNLOCK_UTC_HOUR = int(
-    os.environ.get("BTC_FRIDAY_UNLOCK_UTC_HOUR", str(GOLD_FRIDAY_CUTOFF_UTC_HOUR))
-)
+GOLD_FRIDAY_CUTOFF_UTC_HOUR = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_HOUR", "23"))
+GOLD_FRIDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_MINUTE", "59"))
+
+BTC_FRIDAY_UNLOCK_WEEKDAY = int(os.environ.get("BTC_FRIDAY_UNLOCK_WEEKDAY", "4"))
+BTC_FRIDAY_UNLOCK_UTC_HOUR = int(os.environ.get("BTC_FRIDAY_UNLOCK_UTC_HOUR", "23"))
+BTC_FRIDAY_UNLOCK_UTC_MINUTE = int(os.environ.get("BTC_FRIDAY_UNLOCK_UTC_MINUTE", "0"))
+BTC_MONDAY_CUTOFF_WEEKDAY = int(os.environ.get("BTC_MONDAY_CUTOFF_WEEKDAY", "0"))
+BTC_MONDAY_CUTOFF_UTC_HOUR = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_HOUR", "8"))
+BTC_MONDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_MINUTE", "0"))
 
 IMMEDIATE_REENTRY_ON_CLOSE = False
 COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "900"))
@@ -81,11 +90,11 @@ SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "false").lower() == "true"
 MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "18.0"))
 
 # --- GESTION DU TRADE EN USDC (CIBLAGE GAINS SIGNIFICATIFS, SANS MICRO-SORTIES EN CENTIMES) ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "2.00"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.80"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.40"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "2.20"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "1.50"))
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "5.00"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "1.20"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.50"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "3.50"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "2.50"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -104,10 +113,10 @@ DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.20"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.10"))
 DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "3")))
 
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "10"))
-MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "3"))
-MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "2"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "8.0"))
+MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "15"))
+MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "4"))
+MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
+MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "15.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "true").lower() == "true"
 
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
@@ -242,35 +251,74 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
 cryptos = [s for s in PAIR_CONFIGS.keys() if PAIR_CONFIGS[s].enabled]
 
 
+def _minutes_since_midnight(hour: int, minute: int) -> int:
+    return int(hour) * 60 + int(minute)
+
+
+def is_gold_window_active(now_utc: pd.Timestamp | None = None) -> bool:
+    """
+    GOLD actif du lundi 00h01 au vendredi 23h59 (UTC).
+    """
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    wd = int(ts.weekday())  # 0=Lun ... 4=Ven, 5=Sam, 6=Dim
+    mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
+
+    if wd >= 5:
+        return False
+    if wd == 0:
+        start_mins = _minutes_since_midnight(GOLD_UTC_START_HOUR, GOLD_UTC_START_MINUTE)
+        return mins >= start_mins
+    if wd == GOLD_FRIDAY_CUTOFF_WEEKDAY:
+        cutoff_mins = _minutes_since_midnight(GOLD_FRIDAY_CUTOFF_UTC_HOUR, GOLD_FRIDAY_CUTOFF_UTC_MINUTE)
+        return mins <= cutoff_mins
+    return True
+
+
+def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
+    """
+    BTC actif du vendredi 23h00 au lundi matin 08h00 (UTC).
+    """
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    wd = int(ts.weekday())  # 0=Lun ... 4=Ven, 5=Sam, 6=Dim
+    mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
+
+    if wd == BTC_FRIDAY_UNLOCK_WEEKDAY:
+        unlock_mins = _minutes_since_midnight(BTC_FRIDAY_UNLOCK_UTC_HOUR, BTC_FRIDAY_UNLOCK_UTC_MINUTE)
+        return mins >= unlock_mins
+    if wd in (5, 6):
+        return True
+    if wd == BTC_MONDAY_CUTOFF_WEEKDAY:
+        cutoff_mins = _minutes_since_midnight(BTC_MONDAY_CUTOFF_UTC_HOUR, BTC_MONDAY_CUTOFF_UTC_MINUTE)
+        return mins < cutoff_mins
+    return False
+
+
 def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     return int(ts.weekday()) >= 5
 
 
-def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
-    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    if is_weekend_utc(ts):
-        return True
-    return int(ts.weekday()) == GOLD_FRIDAY_CUTOFF_WEEKDAY and int(ts.hour) >= BTC_FRIDAY_UNLOCK_UTC_HOUR
-
-
 def is_pair_allowed_for_schedule(cfg: ScalpingPairConfig, now_utc: pd.Timestamp | None = None) -> tuple[bool, str]:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    weekend = is_weekend_utc(ts)
-    btc_active = is_btc_window_active(ts)
     if cfg.asset_class == "gold":
-        if weekend:
-            return False, "GOLD réservé à la semaine (Lun-Ven)"
         if not WEEKDAY_TRADES_GOLD:
             return False, "GOLD désactivé en semaine"
-        if int(ts.weekday()) == GOLD_FRIDAY_CUTOFF_WEEKDAY and int(ts.hour) >= GOLD_FRIDAY_CUTOFF_UTC_HOUR:
-            return False, f"GOLD bloqué avant fermeture week-end (dès {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h UTC le vendredi)"
+        if not is_gold_window_active(ts):
+            return (
+                False,
+                f"GOLD actif Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d} -> "
+                f"Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC",
+            )
         return True, ""
     if cfg.asset_class == "major":
-        if not btc_active:
-            return False, f"BTC actif dès {BTC_FRIDAY_UNLOCK_UTC_HOUR:02d}h UTC le vendredi & tout le week-end (Sam-Dim)"
         if not WEEKEND_TRADES_BTC:
             return False, "BTC désactivé sur la fenêtre week-end/vendredi soir"
+        if not is_btc_window_active(ts):
+            return (
+                False,
+                f"BTC actif Ven {BTC_FRIDAY_UNLOCK_UTC_HOUR:02d}h{BTC_FRIDAY_UNLOCK_UTC_MINUTE:02d} -> "
+                f"Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC",
+            )
         return True, ""
     return True, ""
 
@@ -1705,9 +1753,10 @@ def is_daily_stop_hit():
 
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, cfg: ScalpingPairConfig, spot_mode: bool):
     eff_lev = 1 if spot_mode else max(cfg.leverage, LEVERAGE, 1)
-    max_affordable_notional = free_usdc * eff_lev * 0.60
+    margin_ratio = max(0.10, min(MAX_MARGIN_USAGE_PCT / 100.0, 0.98))
+    max_affordable_notional = free_usdc * eff_lev * margin_ratio
     notional_cap = MAX_OPEN_NOTIONAL_USDC if MAX_OPEN_NOTIONAL_USDC > 0 else cfg.target_notional
-    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.50, notional_cap, 50.0)
+    min_notional_allowed = 10.0 if spot_mode else min(cfg.min_notional * 0.25, notional_cap, 25.0)
 
     if max_affordable_notional < min_notional_allowed:
         return 0.0, 0.0, f"Marge insuffisante ({max_affordable_notional:.2f} < {min_notional_allowed:.2f} USDC)"
@@ -2303,7 +2352,7 @@ def bot_loop():
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - GOLD (coupure fin semaine) & BTC actif dès vendredi soir + week-end (Sam-Dim)",
+        f"Démarrage ({mode_label}) - GOLD (Lun 00h01->Ven 23h59 UTC) & BTC (Ven 23h->Lun 08h UTC)",
         is_trade=False,
     )
 
@@ -2389,7 +2438,16 @@ def bot_loop():
             used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        sched_mode_txt = "BTC ACTIF (FENÊTRE WEEK-END / VENDREDI SOIR)" if is_btc_window_active(now_utc) else "SEMAINE (GOLD)"
+        gold_act = is_gold_window_active(now_utc)
+        btc_act = is_btc_window_active(now_utc)
+        if gold_act and btc_act:
+            sched_mode_txt = "TRANSITION GOLD + BTC ACTIFS"
+        elif btc_act:
+            sched_mode_txt = "BTC ACTIF (FENÊTRE VEN 23H -> LUN 08H UTC)"
+        elif gold_act:
+            sched_mode_txt = "GOLD ACTIF (FENÊTRE LUN 00H01 -> VEN 23H59 UTC)"
+        else:
+            sched_mode_txt = "HORS FENÊTRE HORAIRE"
 
         with state_lock:
             last_scan_utc = now_str
@@ -2538,7 +2596,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (GOLD semaine / BTC dès vendredi soir & week-end)</h2>
+      <h2>Analyse technique par paire (GOLD Lun 00h01-Ven 23h59 / BTC Ven 23h-Lun 08h UTC)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
@@ -2604,7 +2662,7 @@ DASHBOARD_HTML = """
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
         document.getElementById('pnlDay').textContent = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDC`;
         document.getElementById('losses').textContent = `${d.daily_losses}`;
-        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'ACTIF (seuil -8% / 2 pertes)';
+        document.getElementById('stopStatus').textContent = d.daily_stop_active ? (d.daily_stop_reason || 'STOP ACTIF') : 'ACTIF';
 
         const trades = d.recent_trades || [];
         document.getElementById('tradesList').innerHTML = trades.length
