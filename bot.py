@@ -305,6 +305,13 @@ def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
     return "GOLD"
 
 
+def get_active_window_notional(now_utc: pd.Timestamp | None = None) -> float:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    mode = get_active_copy_asset_mode(ts)
+    raw = BTC_NOTIONAL if mode == "BTC" else GOLD_NOTIONAL
+    return min(float(raw), MAX_OPEN_NOTIONAL_USDC) if MAX_OPEN_NOTIONAL_USDC > 0 else float(raw)
+
+
 def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     return int(ts.weekday()) >= 5
@@ -763,13 +770,13 @@ def envoyer_scan_au_cerveau(
         scan_url = BRAIN_URL
 
     bal_val = round(float(free_usdc or 0.0), 2)
+    active_notional_val = round(get_active_window_notional(), 2)
     with state_lock:
         copy_enabled_now = COPY_TRADING_ENABLED
         copy_target_now = copy_active_target
         copy_status_now = copy_last_status
         copy_asset_now = copy_active_asset_mode
 
-    # Résumé humain prêt à afficher directement sur le dashboard de brainbot
     copy_summary_fr = "Copy-Trading désactivé"
     if copy_enabled_now and isinstance(copy_target_now, dict) and copy_target_now.get("address"):
         addr = copy_target_now["address"]
@@ -794,6 +801,7 @@ def envoyer_scan_au_cerveau(
         "positions_open": int(total_open_positions or 0),
         "max_positions": int(MAX_TOTAL_POSITIONS),
         "stake": float(UNIFORM_NOTIONAL),
+        "active_notional": active_notional_val,
         "trades": int(trades_now or 0),
         "daily_trades": int(trades_now or 0),
         "pnl_day": round(float(pnl_day_now or 0.0), 2),
@@ -1518,7 +1526,8 @@ def get_open_position(symbol, current_price=None, snapshot=None, leverage=1):
     return None
 
 
-def cancel_open_orders_for_symbol(symbol):
+def cancel_open_orders_for_symbol(symbol) -> bool:
+    all_cancelled = True
     try:
         dex_key = _dex_key_for_symbol(symbol)
         params = {"dex": dex_key} if dex_key else {}
@@ -1536,9 +1545,12 @@ def cancel_open_orders_for_symbol(symbol):
                 except TypeError:
                     call_with_429_retry(exchange.cancel_order, oid, symbol, max_retries=2, base_delay=3.0)
             except Exception as e:
+                all_cancelled = False
                 print(f"Erreur d'annulation de l'ordre {oid} sur {symbol}: {e}", flush=True)
     except Exception as cancel_err:
+        all_cancelled = False
         print(f"Note: Impossible de récupérer les ordres ouverts sur {symbol}: {cancel_err}", flush=True)
+    return all_cancelled
 
 
 def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode):
@@ -1589,17 +1601,21 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
     return placed if placed else ["Suivi-Boucle"]
 
 
-def sync_trailing_sl_on_exchange(symbol, side, amount, new_sl_price, tp_price, spot_mode):
+def sync_trailing_sl_on_exchange(symbol, side, amount, new_sl_price, tp_price, spot_mode) -> bool:
     if DRY_RUN or spot_mode or not PLACE_EXCHANGE_SL_TP:
-        return
+        return False
     try:
         sl_prec = float(exchange.price_to_precision(symbol, new_sl_price))
         tp_prec = float(exchange.price_to_precision(symbol, tp_price))
     except Exception:
         sl_prec = float(new_sl_price)
         tp_prec = float(tp_price)
-    cancel_open_orders_for_symbol(symbol)
+    cancelled_ok = cancel_open_orders_for_symbol(symbol)
+    if not cancelled_ok:
+        print(f"⚠️ Sync trailing SL sur {symbol} reportée : annulation incomplète des ordres ouverts", flush=True)
+        return False
     place_protection_orders(symbol, side, amount, sl_prec, tp_prec, spot_mode)
+    return True
 
 
 def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=None):
@@ -2156,10 +2172,28 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
     try:
         with state_lock:
             cfg = PAIR_CONFIGS.get(symbol) or next(iter(PAIR_CONFIGS.values()))
+            has_dry_pos = symbol in dry_run_positions
+            copy_enabled_now = COPY_TRADING_ENABLED
 
         if not cfg.enabled:
             line = f"⏸️ Paire désactivée ({symbol})"
             analysis["status"] = "Désactivée"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
+        has_open_pos = bool((positions_snapshot or {}).get(symbol)) or has_dry_pos
+        now_utc_ts = pd.Timestamp.now("UTC")
+        sched_ok, sched_reason = is_pair_allowed_for_schedule(cfg, now_utc_ts)
+        utc_win_ok = is_within_utc_window(int(now_utc_ts.hour), cfg.utc_start_hour, cfg.utc_end_hour)
+
+        # Économiser les appels OHLCV/HTF si aucune position ouverte et hors fenêtre active
+        if not has_open_pos and (not sched_ok or not utc_win_ok):
+            if not sched_ok:
+                line = f"📅 {sched_reason} ({symbol})"
+                analysis["status"] = "Repos calendaire"
+            else:
+                line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour:02d}h-{cfg.utc_end_hour:02d}h) sur {symbol}"
+                analysis["status"] = "Hors horaire"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -2199,9 +2233,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         forming_close = float(df.iloc[-1]["close"])
         closed_price = float(closed["close"])
 
-        with state_lock:
-            has_dry_pos = symbol in dry_run_positions
-        has_open_pos = bool((positions_snapshot or {}).get(symbol)) or has_dry_pos
         live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=True if has_open_pos else False)
 
         atr = float(closed["ATR_14"]) if pd.notna(closed["ATR_14"]) and float(closed["ATR_14"]) > 0 else max(closed_price * 0.0015, 0.01)
@@ -2342,10 +2373,10 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.2f}$)"
                         if last_synced_sl is None or sl_price > float(last_synced_sl) * 1.0015:
-                            sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
-                            with state_lock:
-                                meta["last_synced_sl"] = sl_price
-                            save_daily_state()
+                            if sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode):
+                                with state_lock:
+                                    meta["last_synced_sl"] = sl_price
+                                save_daily_state()
                 else:
                     atr_trail_px = trough_px + trail_dist_px
                     new_trail = min(atr_trail_px, usdc_trail_px)
@@ -2356,10 +2387,10 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                         sl_price = new_trail
                         sl_label = f"Trail Net ACTIF (+{locked_net_target:.2f}$)"
                         if last_synced_sl is None or sl_price < float(last_synced_sl) * 0.9985:
-                            sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode)
-                            with state_lock:
-                                meta["last_synced_sl"] = sl_price
-                            save_daily_state()
+                            if sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), sl_price, tp_price, spot_mode):
+                                with state_lock:
+                                    meta["last_synced_sl"] = sl_price
+                                save_daily_state()
 
                 if reversal_hit and projected_net_pnl_usdc >= min_net_exit_req:
                     line = close_position(
@@ -2404,24 +2435,15 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
+        if copy_enabled_now:
+            line = f"⏸️ Copy-trading actif : entrées techniques en pause sur {symbol}"
+            analysis["status"] = "Copy-Trading pilote"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
         if daily_stop_active:
             line = f"🛑 Stop journalier actif sur {symbol}"
             analysis["status"] = "Stop journalier"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        now_utc_ts = pd.Timestamp.now("UTC")
-        sched_ok, sched_reason = is_pair_allowed_for_schedule(cfg, now_utc_ts)
-        if not sched_ok:
-            line = f"📅 {sched_reason} ({symbol})"
-            analysis["status"] = "Repos calendaire"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        utc_hour_now = int(now_utc_ts.hour)
-        if not is_within_utc_window(utc_hour_now, cfg.utc_start_hour, cfg.utc_end_hour):
-            line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour:02d}h-{cfg.utc_end_hour:02d}h) sur {symbol}"
-            analysis["status"] = "Hors horaire"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -2999,6 +3021,7 @@ def status():
     if not is_authorized():
         return jsonify({"error": "unauthorized"}), 401
     stop_hit, stop_reason = is_daily_stop_hit()
+    active_notional_val = round(get_active_window_notional(), 2)
     with state_lock:
         asset_m = copy_active_asset_mode
         active_t = copy_active_target or load_target_trader_for_asset(asset_m)
@@ -3007,6 +3030,7 @@ def status():
             "leverage": LEVERAGE,
             "max_total_positions": MAX_TOTAL_POSITIONS,
             "uniform_notional": UNIFORM_NOTIONAL,
+            "active_notional": active_notional_val,
             "free_usdc": round(last_free_usdc, 2),
             "last_scan_utc": last_scan_utc,
             "scan_phase": scan_phase,
