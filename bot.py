@@ -54,6 +54,7 @@ BRAIN_TOKEN = (
 COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() == "true"
 COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "12.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
+BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
 
 # --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "25"))
@@ -69,24 +70,24 @@ MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
 MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "95.0"))
 
 # Marchés actifs :
-# - GOLD : du lundi 00h01 au vendredi 23h59 (UTC)
-# - BTC  : du vendredi 23h00 au lundi matin 08h00 (UTC)
+# - GOLD : du lundi 05h00 au vendredi 23h59 (UTC)
+# - BTC  : du samedi 00h01 au lundi matin 08h00 (UTC)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
 
-GOLD_UTC_START_HOUR = int(os.environ.get("GOLD_UTC_START_HOUR", "0"))
-GOLD_UTC_START_MINUTE = int(os.environ.get("GOLD_UTC_START_MINUTE", "1"))
+GOLD_UTC_START_HOUR = int(os.environ.get("GOLD_UTC_START_HOUR", "5"))
+GOLD_UTC_START_MINUTE = int(os.environ.get("GOLD_UTC_START_MINUTE", "0"))
 GOLD_UTC_END_HOUR = int(os.environ.get("GOLD_UTC_END_HOUR", "24"))
 GOLD_FRIDAY_CUTOFF_WEEKDAY = int(os.environ.get("GOLD_FRIDAY_CUTOFF_WEEKDAY", "4"))
 GOLD_FRIDAY_CUTOFF_UTC_HOUR = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_HOUR", "23"))
 GOLD_FRIDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_MINUTE", "59"))
 
-BTC_FRIDAY_UNLOCK_WEEKDAY = int(os.environ.get("BTC_FRIDAY_UNLOCK_WEEKDAY", "4"))
-BTC_FRIDAY_UNLOCK_UTC_HOUR = int(os.environ.get("BTC_FRIDAY_UNLOCK_UTC_HOUR", "23"))
-BTC_FRIDAY_UNLOCK_UTC_MINUTE = int(os.environ.get("BTC_FRIDAY_UNLOCK_UTC_MINUTE", "0"))
+BTC_SATURDAY_UNLOCK_WEEKDAY = int(os.environ.get("BTC_SATURDAY_UNLOCK_WEEKDAY", "5"))
+BTC_SATURDAY_UNLOCK_UTC_HOUR = int(os.environ.get("BTC_SATURDAY_UNLOCK_UTC_HOUR", "0"))
+BTC_SATURDAY_UNLOCK_UTC_MINUTE = int(os.environ.get("BTC_SATURDAY_UNLOCK_UTC_MINUTE", "1"))
 BTC_MONDAY_CUTOFF_WEEKDAY = int(os.environ.get("BTC_MONDAY_CUTOFF_WEEKDAY", "0"))
 BTC_MONDAY_CUTOFF_UTC_HOUR = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_HOUR", "8"))
 BTC_MONDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_MINUTE", "0"))
@@ -264,6 +265,9 @@ def _minutes_since_midnight(hour: int, minute: int) -> int:
 
 
 def is_gold_window_active(now_utc: pd.Timestamp | None = None) -> bool:
+    """
+    GOLD actif du lundi 05h00 au vendredi 23h59 UTC.
+    """
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     wd = int(ts.weekday())
     mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
@@ -280,14 +284,17 @@ def is_gold_window_active(now_utc: pd.Timestamp | None = None) -> bool:
 
 
 def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
+    """
+    BTC actif du samedi 00h01 au lundi 08h00 UTC.
+    """
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     wd = int(ts.weekday())
     mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
 
-    if wd == BTC_FRIDAY_UNLOCK_WEEKDAY:
-        unlock_mins = _minutes_since_midnight(BTC_FRIDAY_UNLOCK_UTC_HOUR, BTC_FRIDAY_UNLOCK_UTC_MINUTE)
+    if wd == BTC_SATURDAY_UNLOCK_WEEKDAY:
+        unlock_mins = _minutes_since_midnight(BTC_SATURDAY_UNLOCK_UTC_HOUR, BTC_SATURDAY_UNLOCK_UTC_MINUTE)
         return mins >= unlock_mins
-    if wd in (5, 6):
+    if wd == 6:
         return True
     if wd == BTC_MONDAY_CUTOFF_WEEKDAY:
         cutoff_mins = _minutes_since_midnight(BTC_MONDAY_CUTOFF_UTC_HOUR, BTC_MONDAY_CUTOFF_UTC_MINUTE)
@@ -297,7 +304,7 @@ def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
 
 def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
     """
-    Retourne 'BTC' pendant la fenêtre week-end (Ven 23h -> Lun 08h UTC), sinon 'GOLD' (semaine).
+    Retourne 'BTC' pendant la fenêtre week-end (Sam 00h01 -> Lun 08h00 UTC), sinon 'GOLD' (semaine).
     """
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     if is_btc_window_active(ts):
@@ -331,11 +338,11 @@ def is_pair_allowed_for_schedule(cfg: ScalpingPairConfig, now_utc: pd.Timestamp 
         return True, ""
     if cfg.asset_class == "major":
         if not WEEKEND_TRADES_BTC:
-            return False, "BTC désactivé sur la fenêtre week-end/vendredi soir"
+            return False, "BTC désactivé sur la fenêtre week-end"
         if not is_btc_window_active(ts):
             return (
                 False,
-                f"BTC actif Ven {BTC_FRIDAY_UNLOCK_UTC_HOUR:02d}h{BTC_FRIDAY_UNLOCK_UTC_MINUTE:02d} -> "
+                f"BTC actif Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d} -> "
                 f"Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC",
             )
         return True, ""
@@ -831,6 +838,34 @@ def ensure_markets_loaded():
         markets_loaded = True
 
 
+def _has_market(symbol: str) -> bool:
+    if not symbol:
+        return False
+    try:
+        ensure_markets_loaded()
+        return symbol in (exchange.markets or {})
+    except Exception:
+        return False
+
+
+def _safe_price_precision(symbol: str, raw_price: float) -> float:
+    if DRY_RUN or not _has_market(symbol):
+        return round(float(raw_price), 6)
+    try:
+        return float(exchange.price_to_precision(symbol, raw_price))
+    except Exception:
+        return round(float(raw_price), 6)
+
+
+def _safe_amount_precision(symbol: str, raw_amount: float) -> float:
+    if DRY_RUN or not _has_market(symbol):
+        return round(float(raw_amount), 6)
+    try:
+        return float(exchange.amount_to_precision(symbol, raw_amount))
+    except Exception:
+        return round(float(raw_amount), 6)
+
+
 def is_spot_symbol(symbol):
     try:
         ensure_markets_loaded()
@@ -844,8 +879,12 @@ def is_spot_symbol(symbol):
 
 def _dex_key_for_symbol(symbol: str) -> str:
     base = symbol.split("/")[0].upper()
+    if ":" in base:
+        return base.split(":", 1)[0].lower()
     if "-" in base:
-        return base.split("-", 1)[0].lower()
+        prefix = base.split("-", 1)[0].lower()
+        if prefix not in ("btc", "eth", "sol", "xau", "paxg"):
+            return prefix
     return ""
 
 
@@ -964,13 +1003,13 @@ def resolve_gold_symbol():
         ensure_markets_loaded()
         markets = exchange.markets or {}
         symbols = list(markets.keys())
-        for exact in ("GOLD-USD", "GOLD-USDC", "GOLD/USDC:USDC", "GOLD/USD"):
+        for exact in ("GOLD-USD", "GOLD-USDC", "GOLD/USDC:USDC", "GOLD/USD", "XYZ-GOLD/USDC:USDC", "XAU/USDC:USDC"):
             for s in symbols:
                 if s.upper() == exact:
                     return _replace_symbol_in_state((GOLD_SYMBOL_KEY,), s, "GOLD-USD", f"exact {exact}")
         gold_candidates = [
             s for s in symbols
-            if ("GOLD" in s.upper() or "XAU" in s.upper())
+            if any(k in s.upper() for k in ("GOLD", "XAU", "PAXG", "XAUT"))
         ]
         if not gold_candidates:
             msg = "ℹ️ Aucun symbole GOLD-USD trouvé sur Hyperliquid."
@@ -991,7 +1030,19 @@ def resolve_gold_symbol():
         return None
 
 
-def resolve_symbol_for_asset_mode(asset_mode: str) -> str | None:
+def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = None) -> str | None:
+    if preferred_coin:
+        pc_up = str(preferred_coin).strip().upper()
+        norm_pc = normalize_coin_key(pc_up).replace(":", "-")
+        try:
+            ensure_markets_loaded()
+            for s in (exchange.markets or {}).keys():
+                s_up = s.upper()
+                if s_up == pc_up or s_up.startswith(pc_up + "/") or s_up.startswith(norm_pc + "/"):
+                    return s
+        except Exception:
+            pass
+
     if asset_mode == "GOLD":
         with state_lock:
             for s, c in PAIR_CONFIGS.items():
@@ -1069,7 +1120,7 @@ def set_initial_leverage(symbol, leverage):
 
 
 def get_current_price(symbol, fallback_price, fetch_ticker_allowed=True):
-    if not fetch_ticker_allowed or not USE_TICKER_ON_OPEN_POS or DRY_RUN:
+    if not fetch_ticker_allowed or not USE_TICKER_ON_OPEN_POS or DRY_RUN or not _has_market(symbol):
         return float(fallback_price)
     try:
         ticker = call_with_429_retry(exchange.fetch_ticker, symbol, max_retries=2, base_delay=3.0)
@@ -1604,12 +1655,8 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
 def sync_trailing_sl_on_exchange(symbol, side, amount, new_sl_price, tp_price, spot_mode) -> bool:
     if DRY_RUN or spot_mode or not PLACE_EXCHANGE_SL_TP:
         return False
-    try:
-        sl_prec = float(exchange.price_to_precision(symbol, new_sl_price))
-        tp_prec = float(exchange.price_to_precision(symbol, tp_price))
-    except Exception:
-        sl_prec = float(new_sl_price)
-        tp_prec = float(tp_price)
+    sl_prec = _safe_price_precision(symbol, new_sl_price)
+    tp_prec = _safe_price_precision(symbol, tp_price)
     cancelled_ok = cancel_open_orders_for_symbol(symbol)
     if not cancelled_ok:
         print(f"⚠️ Sync trailing SL sur {symbol} reportée : annulation incomplète des ordres ouverts", flush=True)
@@ -1630,10 +1677,7 @@ def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=No
     else:
         raw_px = price * (1.0 + offset)
 
-    try:
-        limit_px = float(exchange.price_to_precision(symbol, raw_px))
-    except Exception:
-        limit_px = raw_px
+    limit_px = _safe_price_precision(symbol, raw_px)
 
     order_side = "buy" if side == "long" else "sell"
     params = {"postOnly": True}
@@ -1884,10 +1928,7 @@ def calculate_position_notional_and_size(symbol: str, live_price: float, free_us
     final_notional = min(desired_notional, notional_cap, max_affordable_notional)
 
     raw_amount = final_notional / live_price
-    if DRY_RUN:
-        amount = round(raw_amount, 6)
-    else:
-        amount = float(exchange.amount_to_precision(symbol, raw_amount))
+    amount = _safe_amount_precision(symbol, raw_amount)
 
     if amount <= 0:
         return 0.0, 0.0, f"Quantité arrondie à 0 sur {symbol}"
@@ -1928,8 +1969,8 @@ def open_position_with_side(
         sl_raw = compute_usdc_sl_price("short", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 + sl_dist_ratio)
         tp_raw = live_price * (1.0 - tp_dist_ratio)
 
-    sl_val = float(exchange.price_to_precision(symbol, sl_raw)) if not DRY_RUN else round(sl_raw, 6)
-    tp_val = float(exchange.price_to_precision(symbol, tp_raw)) if not DRY_RUN else round(tp_raw, 6)
+    sl_val = _safe_price_precision(symbol, sl_raw)
+    tp_val = _safe_price_precision(symbol, tp_raw)
     dir_up = "LONG" if chosen_side == "long" else "SHORT"
     brain_act = "BUY" if chosen_side == "long" else "SELL"
     tag_copy = "[COPY] " if is_copy_trade else ""
@@ -1979,8 +2020,8 @@ def open_position_with_side(
             sl_calc = compute_usdc_sl_price("short", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 + sl_dist_ratio)
             tp_calc = avg_px * (1.0 - tp_dist_ratio)
 
-        sl_val = float(exchange.price_to_precision(symbol, sl_calc))
-        tp_val = float(exchange.price_to_precision(symbol, tp_calc))
+        sl_val = _safe_price_precision(symbol, sl_calc)
+        tp_val = _safe_price_precision(symbol, tp_calc)
         prot_tags = place_protection_orders(symbol, chosen_side, active_amt, sl_val, tp_val, spot_mode)
         prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
 
@@ -2074,8 +2115,11 @@ def execute_copy_trading_cycle(
             return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
         targets = res.get("targets") or {}
-        target_sym = resolve_symbol_for_asset_mode(asset_mode)
-        desired_target = targets.get(asset_mode) if target_sym else None
+        desired_target = targets.get(asset_mode)
+        preferred_coin = (desired_target or {}).get("coin")
+        target_sym = resolve_symbol_for_asset_mode(asset_mode, preferred_coin=preferred_coin)
+        if not desired_target:
+            target_sym = None
 
         # 1) Fermer les positions copiées si le trader cible a fermé sa position ou si la fenêtre a changé
         with state_lock:
@@ -2111,7 +2155,7 @@ def execute_copy_trading_cycle(
 
                 if px_live > 0 and desired_notional >= COPY_MIN_DELTA_USDC:
                     raw_amt = desired_notional / px_live
-                    amt = round(raw_amt, 6) if DRY_RUN else float(exchange.amount_to_precision(target_sym, raw_amt))
+                    amt = _safe_amount_precision(target_sym, raw_amt)
                     actual_notional = amt * px_live
                     req_margin = 0.0 if spot_s else (actual_notional / eff_lev)
                     if amt > 0 and free_usdc >= req_margin:
@@ -2140,8 +2184,12 @@ def execute_copy_trading_cycle(
 
         short_addr = (res.get("target_address") or "")[:10]
         raw_cnt = res.get("raw_positions_count", 0)
+        raw_coins_txt = ",".join(res.get("raw_coins") or []) or "-"
         match_cnt = 1 if desired_target else 0
-        status_line = f"Spécialiste {asset_mode} -> {short_addr}... | Pos wallet: {raw_cnt} | Signal {asset_mode}: {match_cnt}"
+        status_line = (
+            f"Spécialiste {asset_mode} -> {short_addr}... | "
+            f"Pos wallet: {raw_cnt} ({raw_coins_txt}) | Signal {asset_mode}: {match_cnt}"
+        )
         with state_lock:
             copy_last_status = status_line
         print(f"[COPY] {status_line}", flush=True)
@@ -2572,7 +2620,7 @@ def bot_loop():
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - GOLD (Lun 00h01->Ven 23h59 UTC) & BTC (Ven 23h->Lun 08h UTC)",
+        f"Démarrage ({mode_label}) - GOLD (Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d}->Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC) & BTC (Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d}->Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)",
         is_trade=False,
     )
 
@@ -2676,9 +2724,9 @@ def bot_loop():
         if gold_act and btc_act:
             sched_mode_txt = "TRANSITION GOLD + BTC ACTIFS"
         elif btc_act:
-            sched_mode_txt = "BTC ACTIF (FENÊTRE VEN 23H -> LUN 08H UTC)"
+            sched_mode_txt = f"BTC ACTIF (FENÊTRE SAM {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}H{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d} -> LUN {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}H{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)"
         elif gold_act:
-            sched_mode_txt = "GOLD ACTIF (FENÊTRE LUN 00H01 -> VEN 23H59 UTC)"
+            sched_mode_txt = f"GOLD ACTIF (FENÊTRE LUN {GOLD_UTC_START_HOUR:02d}H{GOLD_UTC_START_MINUTE:02d} -> VEN {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}H{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC)"
         else:
             sched_mode_txt = "HORS FENÊTRE HORAIRE"
 
@@ -2834,7 +2882,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (GOLD Lun 00h01-Ven 23h59 / BTC Ven 23h-Lun 08h UTC)</h2>
+      <h2>Analyse technique par paire (GOLD Lun 05h00-Ven 23h59 / BTC Sam 00h01-Lun 08h00 UTC)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
@@ -2997,6 +3045,36 @@ def api_set_copy_target():
             COPY_TRADING_ENABLED = bool(body["enabled"])
     save_daily_state()
     return jsonify({"status": "ok", "target": copy_active_target, "enabled": COPY_TRADING_ENABLED}), 200
+
+
+@app.route("/api/copy/sync", methods=["POST"])
+def api_sync_copy_scanner():
+    global copy_active_target
+    if not is_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid payload"}), 400
+
+    try:
+        tmp_path = BEST_TRADER_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(body, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, BEST_TRADER_FILE)
+    except Exception as e:
+        print(f"⚠️ Impossible d'écrire {BEST_TRADER_FILE} via /api/copy/sync: {e}", flush=True)
+
+    asset_mode = get_active_copy_asset_mode()
+    key = "best_gold" if asset_mode == "GOLD" else "best_btc"
+    chosen = body.get(key) if isinstance(body.get(key), dict) else (
+        body.get("best_btc" if asset_mode == "GOLD" else "best_gold")
+    )
+    if isinstance(chosen, dict) and chosen.get("address"):
+        with state_lock:
+            copy_active_target = chosen
+        save_daily_state()
+
+    return jsonify({"status": "ok", "asset_mode": asset_mode, "target": copy_active_target}), 200
 
 
 @app.route("/api/copy/toggle", methods=["POST"])
