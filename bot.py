@@ -11,7 +11,13 @@ import pandas as pd
 import requests
 from flask import Flask, Response, jsonify, render_template_string, request
 
-from copy_engine import compute_copy_targets, load_target_trader_for_asset, normalize_coin_key
+from copy_engine import (
+    compute_copy_targets,
+    is_btc_coin,
+    is_gold_coin,
+    load_target_trader_for_asset,
+    normalize_coin_key,
+)
 
 app = Flask(__name__)
 
@@ -50,15 +56,14 @@ BRAIN_TOKEN = (
     or os.environ.get("API_SECRET", "").strip()
 )
 
-# --- CONFIGURATION COPY-TRADING ON-CHAIN ---
-# Désactivé par défaut pour éviter le blocage des entrées techniques et les erreurs spot (ex: asset=10142)
-COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() == "true"
-COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "15.0"))
+# --- CONFIGURATION COPY-TRADING ON-CHAIN (OR & BTC) ---
+COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "true").lower() == "true"
+COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "12.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
 COPY_ANY_ASSET = os.environ.get("COPY_ANY_ASSET", "false").lower() == "true"
 
-# --- PARAMÈTRES GLOBAUX D'EXÉCUTION (CALIBRÉS POUR ~73-109 USDC) ---
+# --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "25"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
@@ -68,12 +73,10 @@ LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "180.0"))
 MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "220.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
-MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "75.0"))
+MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "2"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "80.0"))
 
 # Marchés actifs :
-# - GOLD : du lundi 05h00 au vendredi 23h59 (UTC)
-# - BTC  : du samedi 00h01 au lundi matin 08h00 (UTC)
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
 WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
@@ -299,12 +302,7 @@ def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
 
 
 def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
-    if COPY_ANY_ASSET:
-        return "ALL"
-    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    if is_btc_window_active(ts):
-        return "BTC"
-    return "GOLD"
+    return "GOLD_OR_BTC"
 
 
 def get_active_window_notional(now_utc: pd.Timestamp | None = None) -> float:
@@ -1028,36 +1026,14 @@ def resolve_gold_symbol():
 
 
 def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = None) -> str | None:
-    if preferred_coin:
-        pc_up = str(preferred_coin).strip().upper()
-        norm_dash = pc_up.replace(":", "-")
-        base_only = normalize_coin_key(pc_up).split(":")[-1].split("-")[-1]
-        try:
-            ensure_markets_loaded()
-            markets = exchange.markets or {}
-            for s, m in markets.items():
-                if (m or {}).get("spot") is True:
-                    continue
-                s_up = s.upper()
-                if s_up == pc_up or s_up.startswith(pc_up + "/") or s_up.startswith(norm_dash + "/"):
-                    return s
-            for s, m in markets.items():
-                if (m or {}).get("spot") is True:
-                    continue
-                s_up = s.upper()
-                s_base = s_up.split("/")[0].split(":")[-1].split("-")[-1]
-                if s_base == base_only and ("USDC" in s_up or "USD" in s_up):
-                    return s
-        except Exception:
-            pass
-
-    if asset_mode == "GOLD":
+    coin_ref = str(preferred_coin or "").strip().upper()
+    if is_gold_coin(coin_ref):
         with state_lock:
             for s, c in PAIR_CONFIGS.items():
                 if c.asset_class == "gold":
                     return s
         return resolve_gold_symbol()
-    if asset_mode == "BTC":
+    if is_btc_coin(coin_ref):
         with state_lock:
             for s, c in PAIR_CONFIGS.items():
                 if c.asset_class == "major":
@@ -2107,7 +2083,7 @@ def execute_copy_trading_cycle(
             max_notional_cap=float(MAX_OPEN_NOTIONAL_USDC),
             allowed_asset=asset_mode,
             target_address=override_addr or None,
-            any_asset=COPY_ANY_ASSET,
+            any_asset=False,
         )
         with state_lock:
             copy_active_target = res.get("trader_info") or (
@@ -2129,7 +2105,6 @@ def execute_copy_trading_cycle(
             if sym_res and not is_spot_symbol(sym_res):
                 resolved_plan.append((sym_res, t_info))
 
-        # 1) Fermer les positions copiées si le trader cible a fermé cette position ou inversé son sens
         with state_lock:
             tracked_copy_syms = list(copy_opened_symbols)
         for sym in tracked_copy_syms:
@@ -2155,7 +2130,6 @@ def execute_copy_trading_cycle(
                     total_open_positions = len(positions_snapshot)
                     used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
-        # 2) Ouvrir les positions proportionnelles sur les actifs perp ouverts du wallet cible
         for target_sym, desired_target in resolved_plan:
             if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
                 break
@@ -2205,7 +2179,7 @@ def execute_copy_trading_cycle(
         match_cnt = len(resolved_plan)
         status_line = (
             f"Mode {asset_mode} -> {short_addr}... | "
-            f"Pos wallet: {raw_cnt} ({raw_coins_txt}) | Signaux actifs: {match_cnt}"
+            f"Pos Or/BTC wallet: {raw_cnt} ({raw_coins_txt}) | Copies actives: {match_cnt}"
         )
         with state_lock:
             copy_last_status = status_line
@@ -2500,8 +2474,8 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if copy_enabled_now:
-            line = f"⏸️ Copy-trading actif : entrées techniques en pause sur {symbol}"
-            analysis["status"] = "Copy-Trading pilote"
+            line = f"👁️ Copy-trading actif (Or/BTC) : en attente de position cible sur {symbol}"
+            analysis["status"] = "Copy-Trading actif"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -2636,7 +2610,7 @@ def bot_loop():
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - Copy-Trading={COPY_TRADING_ENABLED} | GOLD (Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d}->Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC) & BTC (Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d}->Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)",
+        f"Démarrage ({mode_label}) - Copy-Trading={COPY_TRADING_ENABLED} (Or/BTC) | GOLD (Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d}->Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC) & BTC (Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d}->Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)",
         is_trade=False,
     )
 
@@ -2887,7 +2861,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Copy-Trading On-Chain (Tous actifs / Tous jours)</h2>
+      <h2>Copy-Trading On-Chain (Or &amp; BTC)</h2>
       <div id="copyStatus" class="detail">Chargement du moteur copy-trading...</div>
     </div>
 
@@ -2971,7 +2945,7 @@ DASHBOARD_HTML = """
         document.getElementById('copyStatus').innerHTML = `
           <div class="pair-card">
             <div class="pair-head">
-              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'} | Cible: ${escapeHtml(ct.asset_mode || 'ALL')}</span>
+              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'} | Cible: ${escapeHtml(ct.asset_mode || 'GOLD_OR_BTC')}</span>
               <span class="badge">${escapeHtml(ct.status || '-')}</span>
             </div>
             <div class="metrics">
@@ -3080,12 +3054,10 @@ def api_sync_copy_scanner():
         print(f"⚠️ Impossible d'écrire {BEST_TRADER_FILE} via /api/copy/sync: {e}", flush=True)
 
     asset_mode = get_active_copy_asset_mode()
-    key = "best_gold" if asset_mode == "GOLD" else "best_btc"
     chosen = (
         body.get("best_trader")
-        or body.get(key)
-        or body.get("best_btc")
         or body.get("best_gold")
+        or body.get("best_btc")
     )
     if isinstance(chosen, dict) and chosen.get("address"):
         with state_lock:
