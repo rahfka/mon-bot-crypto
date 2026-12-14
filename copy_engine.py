@@ -12,12 +12,19 @@ COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "12.0"))
 
 def is_gold_coin(coin: str) -> bool:
     c = str(coin or "").upper()
-    return "GOLD" in c or "XAU" in c
+    return any(k in c for k in ("GOLD", "XAU", "PAXG", "XAUT"))
 
 
 def is_btc_coin(coin: str) -> bool:
     c = str(coin or "").upper()
-    return c == "BTC" or c.startswith("BTC-") or c.startswith("BTC/")
+    base = c.split(":")[-1].split("/")[0].split("-")[0]
+    return base == "BTC" or base == "WBTC"
+
+
+def hl_post(payload: dict, timeout: int = 12):
+    resp = requests.post(HL_INFO_URL, json=payload, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def load_target_trader_for_asset(asset_mode: str) -> dict | None:
@@ -38,7 +45,6 @@ def load_target_trader_for_asset(asset_mode: str) -> dict | None:
                 chosen = data.get(key)
                 if isinstance(chosen, dict) and chosen.get("address"):
                     return chosen
-                # Fallback si l'autre spécialiste est seul disponible
                 alt = data.get("best_btc" if asset_mode == "GOLD" else "best_gold")
                 if isinstance(alt, dict) and alt.get("address"):
                     return alt
@@ -50,19 +56,13 @@ def load_target_trader_for_asset(asset_mode: str) -> dict | None:
     return None
 
 
-def fetch_wallet_positions_and_equity(address: str) -> tuple[float, dict]:
-    resp = requests.post(
-        HL_INFO_URL,
-        json={"type": "clearinghouseState", "user": address},
-        timeout=12,
-    )
-    resp.raise_for_status()
-    data = resp.json() or {}
-    margin = data.get("marginSummary") or {}
+def _extract_positions_from_state(state: dict, positions_out: dict) -> float:
+    if not isinstance(state, dict):
+        return 0.0
+    margin = state.get("marginSummary") or state.get("crossMarginSummary") or {}
     equity = float(margin.get("accountValue") or 0.0)
 
-    positions = {}
-    for ap in data.get("assetPositions") or []:
+    for ap in state.get("assetPositions") or []:
         pos = (ap or {}).get("position") or {}
         coin = str(pos.get("coin") or "").strip().upper()
         szi = float(pos.get("szi") or 0.0)
@@ -70,26 +70,82 @@ def fetch_wallet_positions_and_equity(address: str) -> tuple[float, dict]:
             continue
         entry_px = float(pos.get("entryPx") or 0.0)
         pos_val = abs(float(pos.get("positionValue") or (abs(szi) * entry_px)))
-        positions[coin] = {
+        positions_out[coin] = {
             "coin": coin,
             "side": "long" if szi > 0 else "short",
             "size": szi,
             "entry_px": entry_px,
             "notional": pos_val,
         }
+    return equity
+
+
+def fetch_wallet_positions_and_equity(address: str) -> tuple[float, dict]:
+    positions = {}
+    main_state = hl_post({"type": "clearinghouseState", "user": address}, timeout=12)
+    equity = _extract_positions_from_state(main_state, positions)
+
+    # Vérifier également les éventuels DEX HIP-3 (ex: xyz pour GOLD/matières premières)
+    try:
+        dexs = hl_post({"type": "perpDexs"}, timeout=8)
+        if isinstance(dexs, list):
+            for dex_item in dexs:
+                dex_name = ""
+                if isinstance(dex_item, str):
+                    dex_name = dex_item.strip()
+                elif isinstance(dex_item, dict):
+                    dex_name = str(dex_item.get("name") or dex_item.get("dex") or "").strip()
+                if not dex_name:
+                    continue
+                try:
+                    sub_state = hl_post(
+                        {"type": "clearinghouseState", "user": address, "dex": dex_name},
+                        timeout=8,
+                    )
+                    sub_eq = _extract_positions_from_state(sub_state, positions)
+                    if equity <= 0 and sub_eq > 0:
+                        equity = sub_eq
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
     return equity, positions
 
 
 def fetch_all_mids() -> dict:
-    resp = requests.post(HL_INFO_URL, json={"type": "allMids"}, timeout=10)
-    resp.raise_for_status()
-    raw = resp.json() or {}
     mids = {}
-    for k, v in raw.items():
-        try:
-            mids[str(k).strip().upper()] = float(v)
-        except Exception:
-            continue
+    try:
+        raw = hl_post({"type": "allMids"}, timeout=10)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    mids[str(k).strip().upper()] = float(v)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    try:
+        dexs = hl_post({"type": "perpDexs"}, timeout=8)
+        if isinstance(dexs, list):
+            for dex_item in dexs:
+                dex_name = dex_item.strip() if isinstance(dex_item, str) else str((dex_item or {}).get("name") or "").strip()
+                if not dex_name:
+                    continue
+                try:
+                    sub_raw = hl_post({"type": "allMids", "dex": dex_name}, timeout=8)
+                    if isinstance(sub_raw, dict):
+                        for k, v in sub_raw.items():
+                            try:
+                                mids[str(k).strip().upper()] = float(v)
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
     return mids
 
 
@@ -143,24 +199,26 @@ def compute_copy_targets(
 
     mids = fetch_all_mids()
     targets = {}
+    matched_coins = []
 
     for coin, p in target_positions.items():
-        # Filtrer strictement selon la fenêtre horaire : GOLD en semaine, BTC le week-end
         if allowed_asset == "GOLD" and not is_gold_coin(coin):
             continue
         if allowed_asset == "BTC" and not is_btc_coin(coin):
             continue
 
+        matched_coins.append(coin)
         px = float(p.get("entry_px") or 0.0)
         if coin in mids and mids[coin] > 0:
             px = mids[coin]
+        elif coin.split(":")[-1] in mids and mids[coin.split(":")[-1]] > 0:
+            px = mids[coin.split(":")[-1]]
         if px <= 0:
             continue
 
         notional_target = float(p.get("notional") or (abs(float(p["size"])) * px))
         signed_notional_target = notional_target if float(p["size"]) > 0 else -notional_target
 
-        # Poids de la position par rapport au capital du trader cible
         weight = signed_notional_target / target_equity
         scaled_weight = weight * COPY_RISK_MULTIPLIER
 
@@ -174,8 +232,6 @@ def compute_copy_targets(
             elif desired_signed_notional < -max_notional_cap:
                 desired_signed_notional = -max_notional_cap
 
-        # Si le trader a une position sur l'actif autorisé mais que la part proportionnelle
-        # est sous le minimum Hyperliquid (12$), on assure le minimum si notre marge le permet
         if abs(desired_signed_notional) < COPY_MIN_ORDER_USDC:
             if my_equity_usdc * lev_cap * 0.85 >= COPY_MIN_ORDER_USDC:
                 desired_signed_notional = COPY_MIN_ORDER_USDC if signed_notional_target > 0 else -COPY_MIN_ORDER_USDC
@@ -198,13 +254,16 @@ def compute_copy_targets(
             "ts": int(time.time()),
         }
 
+    open_coins_list = list(target_positions.keys())
     return {
         "ok": True,
-        "reason": "OK",
+        "reason": "OK" if targets else f"Pos wallet ({','.join(open_coins_list) or 'aucune'}) hors filtre {allowed_asset}",
         "target_address": addr,
         "trader_info": trader_info,
         "target_equity": round(target_equity, 2),
         "raw_positions_count": len(target_positions),
+        "raw_coins": open_coins_list,
+        "matched_coins": matched_coins,
         "targets": targets,
     }
 
