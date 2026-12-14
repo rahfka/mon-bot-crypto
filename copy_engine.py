@@ -7,10 +7,8 @@ HL_INFO_URL = os.getenv("HL_INFO_URL", "https://api.hyperliquid.xyz/info").strip
 BEST_TRADER_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
 COPY_TARGET_ADDRESS_ENV = os.getenv("COPY_TARGET_ADDRESS", "").strip()
 COPY_RISK_MULTIPLIER = float(os.getenv("COPY_RISK_MULTIPLIER", "0.75"))
-COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "15.0"))
-COPY_ANY_ASSET = os.getenv("COPY_ANY_ASSET", "false").lower() == "true"
+COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "12.0"))
 
-# Actifs/identifiants à ignorer (spot @..., index numériques bruts comme 10142, etc.)
 IGNORED_COINS = {
     c.strip().upper()
     for c in os.getenv("COPY_IGNORED_COINS", "10142").split(",")
@@ -33,13 +31,18 @@ def is_ignored_or_spot_coin(coin: str) -> bool:
 
 def is_gold_coin(coin: str) -> bool:
     c = str(coin or "").upper()
-    return any(k in c for k in ("GOLD", "XAU", "PAXG", "XAUT"))
+    base = c.split(":")[-1].split("/")[0].split("-")[0]
+    return any(k in base for k in ("GOLD", "XAU", "PAXG", "XAUT"))
 
 
 def is_btc_coin(coin: str) -> bool:
     c = str(coin or "").upper()
     base = c.split(":")[-1].split("/")[0].split("-")[0]
     return base in ("BTC", "WBTC")
+
+
+def is_gold_or_btc_coin(coin: str) -> bool:
+    return is_gold_coin(coin) or is_btc_coin(coin)
 
 
 def _hl_post(payload: dict, timeout: int = 12):
@@ -66,14 +69,14 @@ def _list_perp_dexs() -> list[str]:
     return dex_names
 
 
-def load_target_trader_for_asset(asset_mode: str = "ALL") -> dict | None:
+def load_target_trader_for_asset(asset_mode: str = "GOLD_OR_BTC") -> dict | None:
     """
     Charge le wallet cible depuis COPY_TARGET_ADDRESS ou best_trader.json.
     """
     if COPY_TARGET_ADDRESS_ENV:
         return {
             "address": COPY_TARGET_ADDRESS_ENV,
-            "specialty": asset_mode or "ALL",
+            "specialty": asset_mode or "GOLD_OR_BTC",
         }
     try:
         if os.path.exists(BEST_TRADER_FILE):
@@ -82,13 +85,10 @@ def load_target_trader_for_asset(asset_mode: str = "ALL") -> dict | None:
             if isinstance(data, dict):
                 if isinstance(data.get("best_trader"), dict) and data["best_trader"].get("address"):
                     return data["best_trader"]
-                key = "best_gold" if asset_mode == "GOLD" else "best_btc"
-                chosen = data.get(key)
-                if isinstance(chosen, dict) and chosen.get("address"):
-                    return chosen
-                alt = data.get("best_btc" if asset_mode == "GOLD" else "best_gold")
-                if isinstance(alt, dict) and alt.get("address"):
-                    return alt
+                for k in ("best_gold", "best_btc"):
+                    chosen = data.get(k)
+                    if isinstance(chosen, dict) and chosen.get("address"):
+                        return chosen
             elif isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
                 if data[0].get("address"):
                     return data[0]
@@ -110,6 +110,8 @@ def _extract_positions_from_state(state: dict, positions_out: dict) -> float:
         if not coin or szi == 0.0:
             continue
         if is_ignored_or_spot_coin(coin):
+            continue
+        if not is_gold_or_btc_coin(coin):
             continue
         entry_px = float(pos.get("entryPx") or 0.0)
         pos_val = abs(float(pos.get("positionValue") or (abs(szi) * entry_px)))
@@ -180,15 +182,14 @@ def compute_copy_targets(
     my_equity_usdc: float,
     max_leverage_cap: float,
     max_notional_cap: float,
-    allowed_asset: str = "ALL",
+    allowed_asset: str = "GOLD_OR_BTC",
     target_address: str | None = None,
     any_asset: bool | None = None,
 ) -> dict:
     """
-    Calcule les positions perp proportionnelles depuis le wallet cible,
-    en filtrant les actifs spot ou exclus (ex: asset=10142).
+    Calcule les positions proportionnelles sur GOLD ou BTC uniquement
+    à partir du portefeuille du trader cible et de ton capital.
     """
-    allow_all = COPY_ANY_ASSET if any_asset is None else bool(any_asset)
     trader_info = load_target_trader_for_asset(allowed_asset)
     addr = (target_address or (trader_info or {}).get("address") or "").strip()
     if not addr:
@@ -230,14 +231,8 @@ def compute_copy_targets(
     targets = {}
 
     for coin, p in target_positions.items():
-        if is_ignored_or_spot_coin(coin):
+        if is_ignored_or_spot_coin(coin) or not is_gold_or_btc_coin(coin):
             continue
-
-        if not allow_all:
-            if allowed_asset == "GOLD" and not is_gold_coin(coin):
-                continue
-            if allowed_asset == "BTC" and not is_btc_coin(coin):
-                continue
 
         px = float(p.get("entry_px") or 0.0)
         base_coin = coin.split(":")[-1]
@@ -259,20 +254,18 @@ def compute_copy_targets(
 
         desired_signed_notional = my_equity_usdc * capped_weight
         if max_notional_cap and max_notional_cap > 0:
-            if desired_signed_notional > max_notional_cap:
-                desired_signed_notional = max_notional_cap
-            elif desired_signed_notional < -max_notional_cap:
-                desired_signed_notional = -max_notional_cap
+            desired_signed_notional = max(-max_notional_cap, min(max_notional_cap, desired_signed_notional))
 
         if abs(desired_signed_notional) < COPY_MIN_ORDER_USDC:
             continue
 
         side = "long" if desired_signed_notional > 0 else "short"
         desired_contracts = abs(desired_signed_notional) / px
+        asset_tag = "GOLD" if is_gold_coin(coin) else "BTC"
 
         targets[coin] = {
             "coin": coin,
-            "asset_mode": "ALL" if allow_all else allowed_asset,
+            "asset_mode": asset_tag,
             "side": side,
             "target_weight_pct": round(weight * 100.0, 2),
             "my_weight_pct": round((abs(desired_signed_notional) / my_equity_usdc) * 100.0, 2),
