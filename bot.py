@@ -51,24 +51,25 @@ BRAIN_TOKEN = (
 )
 
 # --- CONFIGURATION COPY-TRADING ON-CHAIN ---
+# Désactivé par défaut pour éviter le blocage des entrées techniques et les erreurs spot (ex: asset=10142)
 COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() == "true"
-COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "12.0"))
+COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "15.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
-COPY_ANY_ASSET = os.environ.get("COPY_ANY_ASSET", "true").lower() == "true"
+COPY_ANY_ASSET = os.environ.get("COPY_ANY_ASSET", "false").lower() == "true"
 
-# --- PARAMÈTRES GLOBAUX D'EXÉCUTION ---
+# --- PARAMÈTRES GLOBAUX D'EXÉCUTION (CALIBRÉS POUR ~73-109 USDC) ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "25"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.5"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 LEVERAGE = int(os.environ.get("LEVERAGE", "5"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "340.0"))
-MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "400.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "180.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "220.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "95.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "75.0"))
 
 # Marchés actifs :
 # - GOLD : du lundi 05h00 au vendredi 23h59 (UTC)
@@ -94,17 +95,17 @@ BTC_MONDAY_CUTOFF_UTC_HOUR = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_HOUR", "8
 BTC_MONDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_MINUTE", "0"))
 
 IMMEDIATE_REENTRY_ON_CLOSE = False
-COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "900"))
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "300"))
 ALWAYS_TRADE_ON_CLOSE = False
-SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "false").lower() == "true"
-MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "18.0"))
+SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
+MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "15.0"))
 
 # --- GESTION DU TRADE EN USDC ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "5.00"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "1.20"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.50"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "3.50"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "2.50"))
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "3.00"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.80"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.40"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "2.00"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "1.40"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
 MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
@@ -121,12 +122,12 @@ DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "24"))
 DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.60"))
 DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.20"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "1.10"))
-DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "3")))
+DEFAULT_COOLDOWN_BARS = max(2, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "2")))
 
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "15"))
-MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "4"))
-MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "15.0"))
+MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "20"))
+MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "5"))
+MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "4"))
+MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "18.0"))
 CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "true").lower() == "true"
 
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
@@ -1034,11 +1035,15 @@ def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = 
         try:
             ensure_markets_loaded()
             markets = exchange.markets or {}
-            for s in markets.keys():
+            for s, m in markets.items():
+                if (m or {}).get("spot") is True:
+                    continue
                 s_up = s.upper()
                 if s_up == pc_up or s_up.startswith(pc_up + "/") or s_up.startswith(norm_dash + "/"):
                     return s
-            for s in markets.keys():
+            for s, m in markets.items():
+                if (m or {}).get("spot") is True:
+                    continue
                 s_up = s.upper()
                 s_base = s_up.split("/")[0].split(":")[-1].split("-")[-1]
                 if s_base == base_only and ("USDC" in s_up or "USD" in s_up):
@@ -1065,8 +1070,8 @@ def get_free_and_total_usdc():
     if DRY_RUN:
         with state_lock:
             used_dry = sum(p.get("margin_used", 0.0) for p in dry_run_positions.values())
-        free_dry = max(0.0, 92.0 - used_dry)
-        return free_dry, 92.0
+        free_dry = max(0.0, 73.69 - used_dry)
+        return free_dry, 73.69
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         msg = "⚠️ HYPERLIQUID_PRIVATE_KEY ou HYPERLIQUID_WALLET_ADDRESS manquant dans les variables d'environnement."
         print(msg, flush=True)
@@ -1217,14 +1222,14 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
             & (df["HTF_BULL_SAFE"] >= 0.5)
             & (df["EMA_9"] >= df["EMA_21"])
             & (df["close"] >= df["EMA_21"])
-            & (df["RSI_7"].between(40.0, 65.0))
+            & (df["RSI_7"].between(38.0, 68.0))
         )
         short_cond = (
             trend_ok
             & (df["HTF_BEAR_SAFE"] >= 0.5)
             & (df["EMA_9"] <= df["EMA_21"])
             & (df["close"] <= df["EMA_21"])
-            & (df["RSI_7"].between(35.0, 60.0))
+            & (df["RSI_7"].between(32.0, 62.0))
         )
         df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
         df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
@@ -2087,7 +2092,6 @@ def execute_copy_trading_cycle(
     if not enabled:
         with state_lock:
             copy_last_status = f"Désactivé (mode {asset_mode})"
-        print(f"[COPY] Désactivé | Mode: {asset_mode} (activer COPY_TRADING_ENABLED=true sur Render)", flush=True)
         return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
     if daily_stop_active:
@@ -2122,7 +2126,7 @@ def execute_copy_trading_cycle(
         resolved_plan = []
         for coin_key, t_info in targets.items():
             sym_res = resolve_symbol_for_asset_mode(asset_mode, preferred_coin=t_info.get("coin") or coin_key)
-            if sym_res:
+            if sym_res and not is_spot_symbol(sym_res):
                 resolved_plan.append((sym_res, t_info))
 
         # 1) Fermer les positions copiées si le trader cible a fermé cette position ou inversé son sens
@@ -2151,7 +2155,7 @@ def execute_copy_trading_cycle(
                     total_open_positions = len(positions_snapshot)
                     used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
-        # 2) Ouvrir les positions proportionnelles sur les actifs ouverts du wallet cible
+        # 2) Ouvrir les positions proportionnelles sur les actifs perp ouverts du wallet cible
         for target_sym, desired_target in resolved_plan:
             if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
                 break
@@ -2160,7 +2164,9 @@ def execute_copy_trading_cycle(
 
             cfg_s = PAIR_CONFIGS.get(target_sym) or next(iter(PAIR_CONFIGS.values()))
             spot_s = is_spot_symbol(target_sym)
-            eff_lev = 1 if spot_s else max(cfg_s.leverage, LEVERAGE, 1)
+            if spot_s:
+                continue
+            eff_lev = max(cfg_s.leverage, LEVERAGE, 1)
             px_live = get_current_price(target_sym, desired_target.get("reference_price"), fetch_ticker_allowed=True)
             desired_notional = float(desired_target.get("desired_notional_usdc") or 0.0)
 
@@ -2168,7 +2174,7 @@ def execute_copy_trading_cycle(
                 raw_amt = desired_notional / px_live
                 amt = _safe_amount_precision(target_sym, raw_amt)
                 actual_notional = amt * px_live
-                req_margin = 0.0 if spot_s else (actual_notional / eff_lev)
+                req_margin = actual_notional / eff_lev
                 if amt > 0 and free_usdc >= req_margin:
                     if not DRY_RUN:
                         set_initial_leverage(target_sym, eff_lev)
@@ -2630,7 +2636,7 @@ def bot_loop():
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - Copy-Trading ANY_ASSET={COPY_ANY_ASSET} | GOLD (Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d}->Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC) & BTC (Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d}->Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)",
+        f"Démarrage ({mode_label}) - Copy-Trading={COPY_TRADING_ENABLED} | GOLD (Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d}->Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC) & BTC (Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d}->Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)",
         is_trade=False,
     )
 
