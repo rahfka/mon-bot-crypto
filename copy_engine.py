@@ -8,6 +8,7 @@ BEST_TRADER_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
 COPY_TARGET_ADDRESS_ENV = os.getenv("COPY_TARGET_ADDRESS", "").strip()
 COPY_RISK_MULTIPLIER = float(os.getenv("COPY_RISK_MULTIPLIER", "1.0"))
 COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "12.0"))
+COPY_ANY_ASSET = os.getenv("COPY_ANY_ASSET", "true").lower() == "true"
 
 
 def is_gold_coin(coin: str) -> bool:
@@ -45,25 +46,26 @@ def _list_perp_dexs() -> list[str]:
     return dex_names
 
 
-def load_target_trader_for_asset(asset_mode: str) -> dict | None:
+def load_target_trader_for_asset(asset_mode: str = "ALL") -> dict | None:
     """
-    asset_mode: 'GOLD' (semaine) ou 'BTC' (week-end)
+    Charge le wallet cible depuis COPY_TARGET_ADDRESS ou best_trader.json.
     """
     if COPY_TARGET_ADDRESS_ENV:
         return {
             "address": COPY_TARGET_ADDRESS_ENV,
-            "specialty": asset_mode,
+            "specialty": asset_mode or "ALL",
         }
     try:
         if os.path.exists(BEST_TRADER_FILE):
             with open(BEST_TRADER_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                if isinstance(data.get("best_trader"), dict) and data["best_trader"].get("address"):
+                    return data["best_trader"]
                 key = "best_gold" if asset_mode == "GOLD" else "best_btc"
                 chosen = data.get(key)
                 if isinstance(chosen, dict) and chosen.get("address"):
                     return chosen
-                # Fallback si l'autre spécialiste est seul disponible
                 alt = data.get("best_btc" if asset_mode == "GOLD" else "best_gold")
                 if isinstance(alt, dict) and alt.get("address"):
                     return alt
@@ -156,18 +158,21 @@ def compute_copy_targets(
     my_equity_usdc: float,
     max_leverage_cap: float,
     max_notional_cap: float,
-    allowed_asset: str,
+    allowed_asset: str = "ALL",
     target_address: str | None = None,
+    any_asset: bool | None = None,
 ) -> dict:
     """
-    allowed_asset: 'GOLD' (semaine) ou 'BTC' (week-end)
+    Calcule les positions à copier depuis le wallet cible.
+    Si any_asset est True (par défaut), copie tout actif ouvert quel que soit le jour.
     """
+    allow_all = COPY_ANY_ASSET if any_asset is None else bool(any_asset)
     trader_info = load_target_trader_for_asset(allowed_asset)
     addr = (target_address or (trader_info or {}).get("address") or "").strip()
     if not addr:
         return {
             "ok": False,
-            "reason": f"Aucun trader spécialiste {allowed_asset} trouvé dans best_trader.json",
+            "reason": "Aucun trader cible configuré dans best_trader.json ou COPY_TARGET_ADDRESS",
             "target_address": None,
             "trader_info": None,
             "raw_positions_count": 0,
@@ -203,11 +208,11 @@ def compute_copy_targets(
     targets = {}
 
     for coin, p in target_positions.items():
-        # Filtrer strictement selon la fenêtre horaire : GOLD en semaine, BTC le week-end
-        if allowed_asset == "GOLD" and not is_gold_coin(coin):
-            continue
-        if allowed_asset == "BTC" and not is_btc_coin(coin):
-            continue
+        if not allow_all:
+            if allowed_asset == "GOLD" and not is_gold_coin(coin):
+                continue
+            if allowed_asset == "BTC" and not is_btc_coin(coin):
+                continue
 
         px = float(p.get("entry_px") or 0.0)
         base_coin = coin.split(":")[-1]
@@ -221,7 +226,6 @@ def compute_copy_targets(
         notional_target = float(p.get("notional") or (abs(float(p["size"])) * px))
         signed_notional_target = notional_target if float(p["size"]) > 0 else -notional_target
 
-        # Poids de la position par rapport au capital du trader cible
         weight = signed_notional_target / target_equity
         scaled_weight = weight * COPY_RISK_MULTIPLIER
 
@@ -235,8 +239,6 @@ def compute_copy_targets(
             elif desired_signed_notional < -max_notional_cap:
                 desired_signed_notional = -max_notional_cap
 
-        # Si le trader a une position sur l'actif autorisé mais que la part proportionnelle
-        # est sous le minimum Hyperliquid (12$), on assure le minimum si notre marge le permet
         if abs(desired_signed_notional) < COPY_MIN_ORDER_USDC:
             if my_equity_usdc * lev_cap * 0.85 >= COPY_MIN_ORDER_USDC:
                 desired_signed_notional = COPY_MIN_ORDER_USDC if signed_notional_target > 0 else -COPY_MIN_ORDER_USDC
@@ -246,9 +248,9 @@ def compute_copy_targets(
         side = "long" if desired_signed_notional > 0 else "short"
         desired_contracts = abs(desired_signed_notional) / px
 
-        targets[allowed_asset] = {
+        targets[coin] = {
             "coin": coin,
-            "asset_mode": allowed_asset,
+            "asset_mode": "ALL" if allow_all else allowed_asset,
             "side": side,
             "target_weight_pct": round(weight * 100.0, 2),
             "my_weight_pct": round((abs(desired_signed_notional) / my_equity_usdc) * 100.0, 2),
