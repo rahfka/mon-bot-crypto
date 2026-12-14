@@ -34,12 +34,13 @@ TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "120"))
 
 def is_gold_coin(coin: str) -> bool:
     c = str(coin or "").upper()
-    return "GOLD" in c or "XAU" in c
+    return any(k in c for k in ("GOLD", "XAU", "PAXG", "XAUT"))
 
 
 def is_btc_coin(coin: str) -> bool:
     c = str(coin or "").upper()
-    return c == "BTC" or c.startswith("BTC-") or c.startswith("BTC/")
+    base = c.split(":")[-1].split("/")[0].split("-")[0]
+    return base == "BTC" or base == "WBTC"
 
 
 def hl_info(payload: dict, retries: int = 3):
