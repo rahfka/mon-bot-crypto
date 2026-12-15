@@ -68,8 +68,8 @@ def test_proportional_sizing(monkeypatch):
     monkeypatch.setattr(copy_engine, "is_weekend_utc", lambda now=None: False)
     monkeypatch.setattr(
         copy_engine,
-        "load_target_trader_for_asset",
-        lambda mode, now_utc=None: {"address": "0xabc", "specialty": "GOLD_ONLY"},
+        "load_target_traders",
+        lambda mode: [("GOLD", {"address": "0xabc", "specialty": "GOLD"})],
     )
     monkeypatch.setattr(
         copy_engine,
@@ -102,8 +102,8 @@ def test_proportional_sizing_refuses_unknown_trader_equity(monkeypatch):
     monkeypatch.setattr(copy_engine, "is_weekend_utc", lambda now=None: False)
     monkeypatch.setattr(
         copy_engine,
-        "load_target_trader_for_asset",
-        lambda mode, now_utc=None: {"address": "0xabc"},
+        "load_target_traders",
+        lambda mode: [("GOLD", {"address": "0xabc"})],
     )
     monkeypatch.setattr(
         copy_engine,
@@ -119,6 +119,65 @@ def test_proportional_sizing_refuses_unknown_trader_equity(monkeypatch):
     assert res["ok"] is False
 
 
+def test_mode_all_deux_traders_choisit_le_plus_gros_notionnel(monkeypatch):
+    # Mode ALL : le trader BTC (exposition 80 %) bat le trader or (20 %),
+    # et chaque trader ne propose que sa spécialité.
+    monkeypatch.setattr(
+        copy_engine,
+        "load_target_traders",
+        lambda mode: [
+            ("GOLD", {"address": "0xgold"}),
+            ("BTC", {"address": "0xbtc"}),
+        ],
+    )
+
+    def fake_state(addr):
+        if addr == "0xgold":
+            return {
+                "account_value": 10000.0,
+                "positions": [
+                    {"coin": "PAXG", "side": "long", "entry_price": 2600.0,
+                     "reference_price": 2600.0, "notional": 2000.0, "leverage": 5.0, "dex": ""},
+                    {"coin": "BTC", "side": "long", "entry_price": 45000.0,
+                     "reference_price": 45000.0, "notional": 9000.0, "leverage": 5.0, "dex": ""},
+                ],
+            }
+        return {
+            "account_value": 10000.0,
+            "positions": [
+                {"coin": "BTC", "side": "long", "entry_price": 45000.0,
+                 "reference_price": 45000.0, "notional": 8000.0, "leverage": 5.0, "dex": ""},
+            ],
+        }
+
+    monkeypatch.setattr(copy_engine, "fetch_wallet_state", fake_state)
+    res = copy_engine.compute_copy_targets(
+        my_equity_usdc=100.0, max_leverage_cap=10.0, allowed_asset="ALL"
+    )
+    assert res["ok"] is True
+    target = res["targets"]["BTC"]
+    assert target["trader_address"] == "0xbtc"
+    assert target["desired_notional"] == 80.0
+    assert len(res["candidates"]) == 2
+    # Le BTC du trader or (9 000) n'est pas un candidat : hors spécialité.
+    gold_cand = [c for c in res["candidates"] if c["trader_address"] == "0xgold"][0]
+    assert gold_cand["coin"] == "PAXG"
+
+
+def test_trader_holds_same_side_juge_le_bon_trader():
+    book = {
+        "0xgold": {"PAXG": "long"},
+        "0xbtc": {"BTC": "short"},
+    }
+    # Le trader BTC tient BTC short : la copie BTC short reste synchronisée
+    # même si le trader or n'a pas de BTC.
+    assert copy_engine.trader_holds_same_side(book, "0xbtc", "BTC", "short") is True
+    assert copy_engine.trader_holds_same_side(book, "0xbtc", "BTC", "long") is False
+    assert copy_engine.trader_holds_same_side(book, "0xgold", "BTC", "short") is False
+    # Sans adresse connue (ancienne position) : n'importe quel trader suivi.
+    assert copy_engine.trader_holds_same_side(book, "", "PAXG", "long") is True
+
+
 def test_bot_copy_guard_defaults():
     import bot
 
@@ -127,3 +186,8 @@ def test_bot_copy_guard_defaults():
     assert bot.COPY_SL_PCT == 0.5
     assert bot.COPY_MAX_ENTRY_DEVIATION_PCT == 0.25
     assert bot.COPY_EXIT_CONFIRMATIONS == 2
+    assert bot.COPY_BTC_EVERY_DAY is True
+    assert bot.get_active_copy_asset_mode() == "ALL"
+    assert bot.is_coin_allowed_for_copy("BTC") is True
+    assert bot.is_coin_allowed_for_copy("PAXG") is True
+    assert bot.is_coin_allowed_for_copy("ETH") is False

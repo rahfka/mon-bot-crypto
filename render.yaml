@@ -37,5 +37,7 @@ services:
         value: "0.25"
       - key: COPY_EXIT_CONFIRMATIONS
         value: "2"
+      - key: COPY_BTC_EVERY_DAY
+        value: "true"
       - key: REQUIRE_EXCHANGE_SL
         value: "true"

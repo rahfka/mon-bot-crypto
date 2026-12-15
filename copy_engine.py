@@ -35,11 +35,33 @@ def is_btc_coin(coin: str) -> bool:
     return c == "BTC" or c.startswith("BTC-") or c.startswith("BTC/") or c.endswith(":BTC")
 
 
-def is_coin_allowed_for_schedule(coin: str, now_utc: pd.Timestamp | None = None) -> bool:
+def is_coin_allowed_for_schedule(
+    coin: str,
+    now_utc: pd.Timestamp | None = None,
+    mode: str | None = None,
+) -> bool:
+    """Coin copiable selon le mode : GOLD_ONLY, BTC_ONLY ou ALL (or + BTC)."""
+    m = str(mode or "").upper()
+    if m == "ALL":
+        return is_gold_coin(coin) or is_btc_coin(coin)
+    if m == "BTC_ONLY":
+        return is_btc_coin(coin)
+    if m == "GOLD_ONLY":
+        return is_gold_coin(coin)
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     if is_weekend_utc(ts):
         return is_btc_coin(coin)
     return is_gold_coin(coin)
+
+
+def is_coin_for_asset(coin: str, asset: str) -> bool:
+    """Le coin appartient-il à la spécialité du trader (GOLD ou BTC) ?"""
+    a = str(asset or "").upper()
+    if a == "BTC":
+        return is_btc_coin(coin)
+    if a == "GOLD":
+        return is_gold_coin(coin)
+    return is_gold_coin(coin) or is_btc_coin(coin)
 
 
 def normalize_coin(coin: str) -> str:
@@ -53,15 +75,49 @@ def normalize_coin(coin: str) -> str:
 def select_copy_position(
     positions: list[dict[str, Any]],
     now_utc: pd.Timestamp | None = None,
+    mode: str | None = None,
+    asset: str | None = None,
 ) -> dict[str, Any] | None:
-    """Position à copier : autorisée par le planning, notionnel le plus élevé."""
+    """Position à copier : autorisée par le planning, notionnel le plus élevé.
+
+    Avec `asset`, seules les positions de la spécialité du trader comptent
+    (un trader or ne fait pas copier son éventuel BTC, et inversement).
+    """
     allowed = [
         p for p in (positions or [])
-        if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc)
+        if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc, mode=mode)
+        and (asset is None or is_coin_for_asset(p.get("coin") or "", asset))
     ]
     if not allowed:
         return None
     return max(allowed, key=lambda p: abs(float(p.get("notional") or 0.0)))
+
+
+def trader_holds_same_side(
+    positions_by_trader: dict[str, dict[str, str]] | None,
+    trader_address: str,
+    coin: str,
+    side: str,
+) -> bool:
+    """Le trader à l'origine de la copie tient-il toujours coin+sens ?
+
+    `positions_by_trader` : {adresse: {coin_normalisé: sens}}. Sans adresse
+    connue (position copiée avant ce suivi), on accepte n'importe quel
+    trader suivi tenant le même coin dans le même sens.
+    """
+    target_coin = normalize_coin(coin)
+    target_side = str(side or "").lower()
+    if not target_coin or not target_side:
+        return False
+    book = positions_by_trader or {}
+    addr = str(trader_address or "").strip().lower()
+    if addr:
+        coins = book.get(addr) or {}
+        return str(coins.get(target_coin) or "").lower() == target_side
+    return any(
+        str((coins or {}).get(target_coin) or "").lower() == target_side
+        for coins in book.values()
+    )
 
 
 def find_trader_position_for_coin(
@@ -158,6 +214,33 @@ def load_target_trader_for_asset(allowed_asset: str, now_utc: pd.Timestamp | Non
     return None
 
 
+def load_target_traders(mode: str) -> list[tuple[str, dict[str, Any]]]:
+    """Traders suivis selon le mode : [(spécialité, infos), ...].
+
+    ALL suit le trader or ET le trader BTC ; chaque trader ne fait copier
+    que les positions de sa spécialité.
+    """
+    payload = load_best_trader_payload()
+    if not payload:
+        return []
+    m = str(mode or "").upper()
+    wanted = []
+    if m in ("GOLD_ONLY", "ALL"):
+        wanted.append(("GOLD", payload.get("best_gold") or payload.get("best_trader")))
+    if m in ("BTC_ONLY", "ALL"):
+        wanted.append(("BTC", payload.get("best_btc") or payload.get("best_trader")))
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen: set = set()
+    for asset, cand in wanted:
+        if isinstance(cand, dict) and cand.get("address"):
+            addr = str(cand["address"]).strip().lower()
+            if addr in seen:
+                continue
+            seen.add(addr)
+            out.append((asset, cand))
+    return out
+
+
 def _hl_post(payload: dict[str, Any], timeout: float = 8.0) -> Any:
     resp = requests.post(HL_INFO_URL, json=payload, timeout=timeout)
     resp.raise_for_status()
@@ -252,68 +335,82 @@ def compute_copy_targets(
     any_asset: bool = False,
 ) -> dict[str, Any]:
     now_utc = pd.Timestamp.now("UTC")
-    effective_mode = "BTC_ONLY" if is_weekend_utc(now_utc) else "GOLD_ONLY"
+    effective_mode = str(allowed_asset or "").upper() or (
+        "BTC_ONLY" if is_weekend_utc(now_utc) else "GOLD_ONLY"
+    )
+    if effective_mode not in ("GOLD_ONLY", "BTC_ONLY", "ALL"):
+        effective_mode = "BTC_ONLY" if is_weekend_utc(now_utc) else "GOLD_ONLY"
 
-    trader_info = load_target_trader_for_asset(effective_mode, now_utc=now_utc)
-    addr = str(target_address or (trader_info or {}).get("address") or "").strip()
-    if not addr:
+    # Traders candidats : adresse forcée (override) ou traders du scanner.
+    if target_address:
+        traders: list[tuple[str | None, dict[str, Any] | None]] = [(None, None)]
+        forced_addr = str(target_address).strip()
+    else:
+        traders = [(asset, info) for asset, info in load_target_traders(effective_mode)]
+        forced_addr = ""
+    if not traders:
         return {
             "ok": False,
             "reason": "Aucun wallet cible configuré",
             "target_address": "",
-            "trader_info": trader_info,
+            "trader_info": None,
             "targets": {},
+            "candidates": [],
+            "positions_by_trader": {},
             "raw_positions_count": 0,
             "raw_coins": [],
         }
 
-    state = fetch_wallet_state(addr)
-    raw_positions = state.get("positions") or []
-    filtered_positions = [
-        p for p in raw_positions
-        if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc)
-    ]
+    candidates: list[dict[str, Any]] = []
+    positions_by_trader: dict[str, dict[str, str]] = {}
+    raw_coins: list[str] = []
+    raw_count = 0
+    unknown_size = False
 
-    raw_coins = [str(p.get("coin") or "") for p in filtered_positions if p.get("coin")]
-    p = select_copy_position(raw_positions, now_utc=now_utc)
-    if p is None:
-        return {
-            "ok": False,
-            "reason": f"Aucune position {effective_mode} sur le wallet suivi",
-            "target_address": addr,
-            "trader_info": trader_info,
-            "targets": {},
-            "raw_positions_count": 0,
-            "raw_coins": [],
-        }
+    for asset, trader_info in traders:
+        addr = forced_addr or str((trader_info or {}).get("address") or "").strip()
+        if not addr:
+            continue
+        state = fetch_wallet_state(addr)
+        raw_positions = state.get("positions") or []
+        book: dict[str, str] = {}
+        for p0 in raw_positions:
+            c0 = normalize_coin(p0.get("coin") or "")
+            if c0:
+                book[c0] = str(p0.get("side") or "")
+        positions_by_trader[addr.lower()] = book
 
-    coin = str(p.get("coin") or "").upper()
-    side = str(p.get("side") or "long")
-    ref_px = float(p.get("reference_price") or p.get("entry_price") or 0.0)
-    trader_entry_px = float(p.get("entry_price") or 0.0)
-    trader_notional = abs(float(p.get("notional") or 0.0))
-    trader_equity = float(state.get("account_value") or 0.0)
-    target_lev = min(float(max_leverage_cap or 40.0), max(1.0, float(p.get("leverage") or max_leverage_cap or 40.0)))
+        filtered_positions = [
+            p for p in raw_positions
+            if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc, mode=effective_mode)
+            and (asset is None or is_coin_for_asset(p.get("coin") or "", asset))
+        ]
+        raw_count += len(filtered_positions)
+        raw_coins.extend(str(p.get("coin") or "") for p in filtered_positions if p.get("coin"))
 
-    # Taille proportionnelle : même exposition relative que le trader,
-    # rapportée à mon capital (notionnel_trader / capital_trader * mon capital).
-    if trader_equity <= 0 or trader_notional <= 0:
-        return {
-            "ok": False,
-            "reason": "Capital ou notionnel du trader inconnu : copie refusée",
-            "target_address": addr,
-            "trader_info": trader_info,
-            "targets": {},
-            "raw_positions_count": len(filtered_positions),
-            "raw_coins": raw_coins,
-        }
-    exposure_ratio = trader_notional / trader_equity
-    desired_notional = max(0.0, float(my_equity_usdc or 0.0)) * exposure_ratio
-    if max_notional_cap and max_notional_cap > 0:
-        desired_notional = min(desired_notional, float(max_notional_cap))
+        p = select_copy_position(raw_positions, now_utc=now_utc, mode=effective_mode, asset=asset)
+        if p is None:
+            continue
 
-    targets = {
-        coin: {
+        coin = str(p.get("coin") or "").upper()
+        side = str(p.get("side") or "long")
+        ref_px = float(p.get("reference_price") or p.get("entry_price") or 0.0)
+        trader_entry_px = float(p.get("entry_price") or 0.0)
+        trader_notional = abs(float(p.get("notional") or 0.0))
+        trader_equity = float(state.get("account_value") or 0.0)
+        target_lev = min(float(max_leverage_cap or 40.0), max(1.0, float(p.get("leverage") or max_leverage_cap or 40.0)))
+
+        # Taille proportionnelle : même exposition relative que le trader,
+        # rapportée à mon capital (notionnel_trader / capital_trader * mon capital).
+        if trader_equity <= 0 or trader_notional <= 0:
+            unknown_size = True
+            continue
+        exposure_ratio = trader_notional / trader_equity
+        desired_notional = max(0.0, float(my_equity_usdc or 0.0)) * exposure_ratio
+        if max_notional_cap and max_notional_cap > 0:
+            desired_notional = min(desired_notional, float(max_notional_cap))
+
+        candidates.append({
             "coin": coin,
             "side": side,
             "reference_price": ref_px,
@@ -324,15 +421,42 @@ def compute_copy_targets(
             "trader_notional": round(trader_notional, 2),
             "trader_equity": round(trader_equity, 2),
             "exposure_ratio": round(exposure_ratio, 4),
+            "trader_address": addr,
+            "trader_asset": asset or "",
+            "trader_info": trader_info,
+        })
+
+    if not candidates:
+        reason = (
+            "Capital ou notionnel du trader inconnu : copie refusée"
+            if unknown_size
+            else f"Aucune position {effective_mode} sur les wallets suivis"
+        )
+        first_addr = forced_addr or str((traders[0][1] or {}).get("address") or "")
+        return {
+            "ok": False,
+            "reason": reason,
+            "target_address": first_addr,
+            "trader_info": traders[0][1],
+            "targets": {},
+            "candidates": [],
+            "positions_by_trader": positions_by_trader,
+            "raw_positions_count": raw_count,
+            "raw_coins": raw_coins,
         }
-    }
+
+    # Une seule position copiée à la fois : celle au notionnel visé le plus élevé.
+    chosen = max(candidates, key=lambda c: float(c.get("desired_notional") or 0.0))
+    targets = {str(chosen["coin"]): chosen}
 
     return {
         "ok": True,
         "reason": "",
-        "target_address": addr,
-        "trader_info": trader_info,
+        "target_address": str(chosen.get("trader_address") or ""),
+        "trader_info": chosen.get("trader_info"),
         "targets": targets,
-        "raw_positions_count": len(filtered_positions),
+        "candidates": candidates,
+        "positions_by_trader": positions_by_trader,
+        "raw_positions_count": raw_count,
         "raw_coins": raw_coins,
     }
