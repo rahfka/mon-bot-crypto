@@ -61,7 +61,7 @@ COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "10.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
 
-# --- PARAMÈTRES GLOBAUX : 1 SEUL TRADE À LA FOIS + CAPITAL TOTAL + LEVIER MAX ---
+# --- 1 SEUL TRADE À LA FOIS + TOTALITÉ DU CAPITAL + LEVIER MAX ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "20"))
 PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.0"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
@@ -71,13 +71,12 @@ PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() ==
 MAX_LEVERAGE = int(os.environ.get("MAX_LEVERAGE", os.environ.get("LEVERAGE", "40")))
 LEVERAGE = MAX_LEVERAGE
 USE_FULL_CAPITAL = os.environ.get("USE_FULL_CAPITAL", "true").lower() == "true"
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "95.0"))
-# 0 = pas de plafond fixe artificiel, utilise toute la capacité capital * levier max
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "90.0"))
 MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "0.0"))
 UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "180.0"))
 
 MAX_POSITIONS_PER_SYMBOL = 1
-MAX_TOTAL_POSITIONS = int(os.environ.get("MAX_TOTAL_POSITIONS", "1"))
+MAX_TOTAL_POSITIONS = 1
 
 # Marchés actifs :
 ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
@@ -100,21 +99,22 @@ BTC_MONDAY_CUTOFF_WEEKDAY = int(os.environ.get("BTC_MONDAY_CUTOFF_WEEKDAY", "0")
 BTC_MONDAY_CUTOFF_UTC_HOUR = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_HOUR", "8"))
 BTC_MONDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_MINUTE", "0"))
 
-IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "true").lower() == "true"
-COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "60"))
+# Anti-mitraillage : pause courte après clôture pour éviter de rentrer à contre-tendance
+IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "120"))
 ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
-MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "14.0"))
+MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "16.0"))
 
-# --- GESTION DU TRADE : SORTIE RAPIDE SI STAGNATION + TRAILING / SL ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "4.00"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.60"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.25"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "1.20"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.80"))
+# --- PROTECTION DES GAINS + SORTIE RAPIDE SI STAGNATION ---
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "1.50"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.25"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.10"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.60"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.35"))
 
-# Sortie rapide quand le trade ne bouge pas et bloque le petit capital
-STAGNATION_MAX_BARS = int(os.environ.get("STAGNATION_MAX_BARS", "5"))
+# Sortie rapide quand le trade stagne sans mouvement
+STAGNATION_MAX_BARS = int(os.environ.get("STAGNATION_MAX_BARS", "4"))
 MIN_MOVE_RATIO_FOR_STAGNATION = float(os.environ.get("MIN_MOVE_RATIO_FOR_STAGNATION", "0.0012"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
@@ -128,13 +128,13 @@ ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
 SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "5m").strip() or "5m"
 SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "30m").strip() or "30m"
-DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "8"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.50"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "3.00"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.90"))
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "7"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.20"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.40"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.70"))
 DEFAULT_COOLDOWN_BARS = max(1, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "1")))
 
-# Limites journalières désactivées par défaut (0 = illimité) pour ne pas bloquer le rattrapage
+# Pas de limite journalière bloquante par défaut
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
@@ -235,9 +235,9 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         asset_class="gold",
         base_tf=SCALP_BASE_TF,
         htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=max(1.50, DEFAULT_ATR_SL_MULT),
-        atr_tp_mult=max(3.00, DEFAULT_ATR_TP_MULT),
-        trailing_dist_mult=max(0.90, DEFAULT_TRAILING_DIST_MULT),
+        atr_sl_mult=max(1.20, DEFAULT_ATR_SL_MULT),
+        atr_tp_mult=max(2.40, DEFAULT_ATR_TP_MULT),
+        trailing_dist_mult=max(0.70, DEFAULT_TRAILING_DIST_MULT),
         fee_buffer_pct=0.0020,
         cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
@@ -315,7 +315,7 @@ def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
 
 def get_active_window_notional(now_utc: pd.Timestamp | None = None) -> float:
     eq = max(float(last_free_usdc or 0.0), float(daily_start_equity or 0.0), 10.0)
-    full = eq * max(MAX_LEVERAGE, 1) * (max(10.0, min(MAX_MARGIN_USAGE_PCT, 98.0)) / 100.0)
+    full = eq * max(MAX_LEVERAGE, 1) * (max(10.0, min(MAX_MARGIN_USAGE_PCT, 95.0)) / 100.0)
     if MAX_OPEN_NOTIONAL_USDC > 0:
         return min(full, MAX_OPEN_NOTIONAL_USDC)
     return round(full, 2)
@@ -808,7 +808,7 @@ def envoyer_scan_au_cerveau(
         "free_usdc": bal_val,
         "margin_used": round(float(used_margin_usdc or 0.0), 2),
         "positions_open": int(total_open_positions or 0),
-        "max_positions": int(MAX_TOTAL_POSITIONS),
+        "max_positions": 1,
         "stake": float(UNIFORM_NOTIONAL),
         "active_notional": active_notional_val,
         "trades": int(trades_now or 0),
@@ -901,13 +901,9 @@ def get_max_leverage_for_symbol(symbol: str, cfg: ScalpingPairConfig | None = No
         lev_lim = (limits.get("leverage") or {}).get("max")
         info = market.get("info") or {}
         info_max = info.get("maxLeverage")
-        candidates = [v for v in (max_allowed, lev_lim, info_max) if v is not None and float(v) > 0]
-        if candidates:
-            # Si l'exchange donne une limite inférieure au cap configuré, on la respecte ;
-            # sinon on prend le cap configuré.
-            ex_vals = [float(v) for v in (lev_lim, info_max) if v is not None and float(v) > 0]
-            if ex_vals:
-                return max(1, int(min(max_allowed, min(ex_vals))))
+        ex_vals = [float(v) for v in (lev_lim, info_max) if v is not None and float(v) > 0]
+        if ex_vals:
+            return max(1, int(min(max_allowed, min(ex_vals))))
     except Exception:
         pass
     return max(1, max_allowed)
@@ -1184,8 +1180,8 @@ def align_htf_bias_to_base(df_base: pd.DataFrame, df_htf: pd.DataFrame, htf_ema_
     htf = df_htf.copy()
     span_htf = min(htf_ema_period, max(5, len(htf)))
     htf["HTF_EMA"] = htf["close"].ewm(span=span_htf, adjust=False).mean()
-    htf["HTF_BULL"] = (htf["close"] >= htf["HTF_EMA"] * 0.997).astype(float)
-    htf["HTF_BEAR"] = (htf["close"] <= htf["HTF_EMA"] * 1.003).astype(float)
+    htf["HTF_BULL"] = (htf["close"] >= htf["HTF_EMA"] * 0.998).astype(float)
+    htf["HTF_BEAR"] = (htf["close"] <= htf["HTF_EMA"] * 1.002).astype(float)
 
     base_idx = pd.DatetimeIndex(pd.to_datetime(df_base["timestamp"], unit="ms", utc=True))
     htf_idx = pd.DatetimeIndex(pd.to_datetime(htf["timestamp"], unit="ms", utc=True))
@@ -1227,15 +1223,15 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
             trend_ok
             & (df["HTF_BULL_SAFE"] >= 0.5)
             & (df["EMA_9"] >= df["EMA_21"])
-            & (df["close"] >= df["EMA_21"])
-            & (df["RSI_7"].between(35.0, 70.0))
+            & (df["close"] >= df["EMA_9"] * 0.999)
+            & (df["RSI_7"].between(38.0, 68.0))
         )
         short_cond = (
             trend_ok
             & (df["HTF_BEAR_SAFE"] >= 0.5)
             & (df["EMA_9"] <= df["EMA_21"])
-            & (df["close"] <= df["EMA_21"])
-            & (df["RSI_7"].between(30.0, 65.0))
+            & (df["close"] <= df["EMA_9"] * 1.001)
+            & (df["RSI_7"].between(32.0, 62.0))
         )
         df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
         df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
@@ -1929,7 +1925,7 @@ def is_daily_stop_hit():
 
 def calculate_position_notional_and_size(symbol: str, live_price: float, free_usdc: float, cfg: ScalpingPairConfig, spot_mode: bool):
     eff_lev = 1 if spot_mode else get_max_leverage_for_symbol(symbol, cfg)
-    margin_ratio = max(0.10, min(MAX_MARGIN_USAGE_PCT / 100.0, 0.98))
+    margin_ratio = max(0.10, min(MAX_MARGIN_USAGE_PCT / 100.0, 0.95))
     max_affordable_notional = free_usdc * eff_lev * margin_ratio
     notional_cap = MAX_OPEN_NOTIONAL_USDC if MAX_OPEN_NOTIONAL_USDC > 0 else max_affordable_notional
     min_notional_allowed = 10.0
@@ -1978,6 +1974,9 @@ def open_position_with_side(
     is_copy_trade: bool = False,
 ):
     global daily_trades
+    if total_open_positions >= 1:
+        return False, "⏸️ 1 seul trade à la fois : position déjà ouverte", free_usdc, total_open_positions, used_margin_usdc
+
     dex_key = _dex_key_for_symbol(symbol)
     if chosen_side == "long":
         sl_raw = compute_usdc_sl_price("long", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 - sl_dist_ratio)
@@ -2017,8 +2016,7 @@ def open_position_with_side(
             daily_trades += 1
         free_usdc = max(0.0, free_usdc - required_margin)
         used_margin_usdc += required_margin
-        if not (spot_mode and chosen_side == "long"):
-            total_open_positions += 1
+        total_open_positions = 1
         msg = f"🧪 [DRY_RUN] {tag_copy}ENTRÉE {dir_up} sur {symbol} @ {live_price}$ | Taille: {amount} (~{amount * live_price:.2f}$ @ {eff_leverage}x) | SL {sl_val}$ / TP {tp_val}$"
         save_daily_state()
         avg_px = live_price
@@ -2058,8 +2056,7 @@ def open_position_with_side(
             if is_copy_trade:
                 copy_opened_symbols.add(symbol)
             daily_trades += 1
-        if not (spot_mode and chosen_side == "long"):
-            total_open_positions += 1
+        total_open_positions = 1
         free_usdc = max(0.0, free_usdc - required_margin)
         used_margin_usdc += required_margin
         save_daily_state()
@@ -2109,6 +2106,12 @@ def execute_copy_trading_cycle(
         print("[COPY] En pause : stop journalier actif", flush=True)
         return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
+    if total_open_positions >= 1:
+        with state_lock:
+            copy_last_status = f"Mode {asset_mode} | 1 trade déjà actif (pas de 2e trade)"
+        print("[COPY] 1 position déjà ouverte : pas d'ouverture copy supplémentaire", flush=True)
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
     try:
         res = compute_copy_targets(
             my_equity_usdc=float(equity_ref or free_usdc or 0.0),
@@ -2138,47 +2141,12 @@ def execute_copy_trading_cycle(
             if sym_res and not is_spot_symbol(sym_res):
                 resolved_plan.append((sym_res, t_info))
 
-        with state_lock:
-            tracked_copy_syms = list(copy_opened_symbols)
-        for sym in tracked_copy_syms:
-            if sym in positions_snapshot:
-                matching_target = next((t for s, t in resolved_plan if s == sym), None)
-                pos = positions_snapshot[sym]
-                side_mismatch = matching_target and (matching_target.get("side") != pos.get("side"))
-                if not matching_target or side_mismatch:
-                    cfg_s = PAIR_CONFIGS.get(sym) or next(iter(PAIR_CONFIGS.values()))
-                    lev_s = 1 if is_spot_symbol(sym) else get_max_leverage_for_symbol(sym, cfg_s)
-                    px_s = get_current_price(sym, pos.get("entry_price"), fetch_ticker_allowed=True)
-                    pnl_pct_s, pnl_usdc_s = compute_real_pnl_usdc(pos, px_s, leverage=lev_s)
-                    close_position(
-                        sym,
-                        {**pos, "pnl_pct": pnl_pct_s, "pnl_usdc": pnl_usdc_s},
-                        "Copy-Target clôturé ou inversion de sens",
-                        px_s,
-                        pnl_pct_s,
-                        pnl_usdc_s,
-                        balance_hint=free_usdc,
-                    )
-                    positions_snapshot = fetch_positions_snapshot()
-                    total_open_positions = len(positions_snapshot)
-                    used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
-
-        # Un seul trade à la fois : si une position est déjà ouverte, on n'en ouvre pas une 2e
-        if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
-            short_addr = (res.get("target_address") or "")[:10]
-            status_line = f"Mode {asset_mode} -> {short_addr}... | 1 trade déjà actif (attente clôture)"
-            with state_lock:
-                copy_last_status = status_line
-            print(f"[COPY] {status_line}", flush=True)
-            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
-
         for target_sym, desired_target in resolved_plan:
             if target_sym in positions_snapshot or target_sym in dry_run_positions:
                 continue
 
             cfg_s = PAIR_CONFIGS.get(target_sym) or next(iter(PAIR_CONFIGS.values()))
-            spot_s = is_spot_symbol(target_sym)
-            if spot_s:
+            if is_spot_symbol(target_sym):
                 continue
             eff_lev = get_max_leverage_for_symbol(target_sym, cfg_s)
             px_live = get_current_price(target_sym, desired_target.get("reference_price"), fetch_ticker_allowed=True)
@@ -2201,8 +2169,8 @@ def execute_copy_trading_cycle(
                     live_price=px_live,
                     eff_leverage=eff_lev,
                     spot_mode=False,
-                    sl_dist_ratio=0.02,
-                    tp_dist_ratio=0.04,
+                    sl_dist_ratio=0.015,
+                    tp_dist_ratio=0.030,
                     current_bar_ts=now_bar_ts,
                     free_usdc=free_usdc,
                     used_margin_usdc=used_margin_usdc,
@@ -2212,6 +2180,7 @@ def execute_copy_trading_cycle(
                 if ok_open:
                     print(msg_open, flush=True)
                     positions_snapshot = fetch_positions_snapshot()
+                    total_open_positions = len(positions_snapshot)
                     break
             elif size_err:
                 print(f"[COPY] {target_sym}: {size_err}", flush=True)
@@ -2542,6 +2511,12 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
+        if total_open_positions >= 1:
+            line = "⏸️ 1 seul trade à la fois : position déjà ouverte ailleurs"
+            analysis["status"] = "1 trade actif"
+            analysis["detail"] = line
+            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
         if copy_enabled_now:
             line = f"👁️ Copy-trading actif (Or/BTC) : en attente de position cible sur {symbol}"
             analysis["status"] = "Copy-Trading actif"
@@ -2551,12 +2526,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
         if daily_stop_active:
             line = f"🛑 Stop journalier actif sur {symbol}"
             analysis["status"] = "Stop journalier"
-            analysis["detail"] = line
-            return line, free_usdc, total_open_positions, used_margin_usdc, analysis
-
-        if MAX_TOTAL_POSITIONS > 0 and total_open_positions >= MAX_TOTAL_POSITIONS:
-            line = f"⏸️ 1 seul trade à la fois : position déjà ouverte"
-            analysis["status"] = "1 trade actif"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -2798,7 +2767,7 @@ def bot_loop():
 
         print(
             f"\n--- Scan [{mode_label} | {sched_mode_txt}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
-            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/{MAX_TOTAL_POSITIONS} | "
+            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/1 | "
             f"Trades jour: {trades_now} | PnL net jour: {pnl_day_now:+.2f} USDC ---",
             flush=True,
         )
@@ -3000,7 +2969,7 @@ DASHBOARD_HTML = """
         const nowLocal = new Date().toLocaleTimeString('fr-FR');
         setSyncState(true, `Synchro web OK à ${nowLocal} | Phase : ${d.scan_phase || 'Actif'}`);
 
-        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Trades jour : ${d.daily_trades} | Max pos : ${d.max_total_positions} | Levier max : ${d.leverage}x`;
+        document.getElementById('scanTime').textContent = `Dernier scan : ${d.last_scan_utc || 'en attente'} | Trades jour : ${d.daily_trades} | Max pos : 1 | Levier max : ${d.leverage}x`;
         document.getElementById('freeUsdc').textContent = `${Number(d.free_usdc || 0).toFixed(2)} USDC`;
 
         const pnl = Number(d.daily_realized_pnl_usdc || 0);
@@ -3165,7 +3134,7 @@ def status():
         payload = {
             "pairs": list(cryptos),
             "leverage": MAX_LEVERAGE,
-            "max_total_positions": MAX_TOTAL_POSITIONS,
+            "max_total_positions": 1,
             "uniform_notional": UNIFORM_NOTIONAL,
             "active_notional": active_notional_val,
             "free_usdc": round(last_free_usdc, 2),
