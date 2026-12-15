@@ -31,6 +31,16 @@ MIN_MONTH_PNL = float(os.getenv("SCAN_MIN_MONTH_PNL", "1000"))
 MIN_MONTH_ROI = float(os.getenv("SCAN_MIN_MONTH_ROI", "0.05"))
 TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "120"))
 
+# Critères « vrai scalper » : trades complets reconstruits depuis les fills,
+# jamais de métriques par fill.
+WINDOW_DAYS = float(os.getenv("SCAN_WINDOW_DAYS", "45"))
+MIN_COMPLETED_TRADES = int(os.getenv("SCAN_MIN_COMPLETED_TRADES", "20"))
+MAX_MEDIAN_HOLD_HOURS = float(os.getenv("SCAN_MAX_MEDIAN_HOLD_HOURS", "12"))
+MIN_TRADES_PER_DAY = float(os.getenv("SCAN_MIN_TRADES_PER_DAY", "0.5"))
+MAX_DRAWDOWN_PCT = float(os.getenv("SCAN_MAX_DRAWDOWN_PCT", "25"))
+MIN_ASSET_SHARE = float(os.getenv("SCAN_MIN_ASSET_SHARE", "0.30"))
+MAX_LAST_TRADE_AGE_DAYS = float(os.getenv("SCAN_MAX_LAST_TRADE_AGE_DAYS", "7"))
+
 
 def is_gold_coin(coin: str) -> bool:
     c = str(coin or "").upper()
@@ -92,65 +102,196 @@ def extract_window_metrics(row: dict) -> dict:
     }
 
 
-def _score_fills_subset(fills_subset: list, account_value: float, current_leverage: float, metrics: dict, address: str, asset_tag: str, open_pos_list: list) -> dict | None:
-    if len(fills_subset) < 5:
+def _fill_delta(fill: dict) -> float:
+    """Variation signée de position d'un fill (achat +, vente −)."""
+    try:
+        sz = float(fill.get("sz") or 0.0)
+    except Exception:
+        return 0.0
+    side = str(fill.get("side") or "").upper()
+    if side == "B":
+        return sz
+    if side == "A":
+        return -sz
+    direction = str(fill.get("dir") or "").lower()
+    if "buy" in direction or "long" in direction:
+        return sz
+    if "sell" in direction or "short" in direction:
+        return -sz
+    return 0.0
+
+
+def reconstruct_trades(fills: list) -> list:
+    """Reconstruit les trades complets (position 0 → 0) depuis les fills.
+
+    Chaque trade : PnL net (closedPnl − frais), durée, notionnel moyen.
+    Un retournement (passage par zéro) ferme le trade et en ouvre un autre.
+    Le premier trade peut être tronqué si la fenêtre commence en pleine
+    position : il est écarté (incomplet) sauf s'il part de zéro.
+    """
+    ordered = sorted(
+        [f for f in fills if isinstance(f, dict) and f.get("time")],
+        key=lambda f: int(f["time"]),
+    )
+    trades = []
+    position = 0.0
+    current = None
+
+    def _start(ts):
+        return {"open_ts": ts, "pnl": 0.0, "fees": 0.0, "notional_sum": 0.0, "fills": 0, "from_zero": True}
+
+    for f in ordered:
+        ts = int(f["time"])
+        delta = _fill_delta(f)
+        if delta == 0.0:
+            continue
+        try:
+            closed_pnl = float(f.get("closedPnl") or 0.0)
+        except Exception:
+            closed_pnl = 0.0
+        try:
+            fee = float(f.get("fee") or 0.0)
+        except Exception:
+            fee = 0.0
+        try:
+            notional = abs(float(f.get("px") or 0.0) * float(f.get("sz") or 0.0))
+        except Exception:
+            notional = 0.0
+
+        if current is None:
+            current = _start(ts)
+            current["from_zero"] = abs(position) < 1e-12
+
+        new_position = position + delta
+        crossed = (position > 0 and new_position < 0) or (position < 0 and new_position > 0)
+        current["pnl"] += closed_pnl
+        current["fees"] += fee
+        current["notional_sum"] += notional
+        current["fills"] += 1
+
+        if abs(new_position) < 1e-12 or crossed:
+            if current["from_zero"]:
+                trades.append({
+                    "open_ts": current["open_ts"],
+                    "close_ts": ts,
+                    "net_pnl": current["pnl"] - current["fees"],
+                    "gross_pnl": current["pnl"],
+                    "fees": current["fees"],
+                    "duration_hours": max((ts - current["open_ts"]) / 3600000.0, 0.0),
+                    "fills": current["fills"],
+                })
+            position = new_position
+            current = _start(ts) if crossed else None
+            if current is not None:
+                current["from_zero"] = True
+        else:
+            position = new_position
+
+    return trades
+
+
+def _median(values: list) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    mid = len(s) // 2
+    if len(s) % 2:
+        return float(s[mid])
+    return (float(s[mid - 1]) + float(s[mid])) / 2.0
+
+
+def compute_trade_metrics(trades: list, account_value: float, span_days: float) -> dict:
+    """Métriques honnêtes sur trades complets (jamais par fill)."""
+    pnls = [t["net_pnl"] for t in trades]
+    wins = [p for p in pnls if p > 0]
+    losses = [abs(p) for p in pnls if p < 0]
+    gross_win = sum(wins)
+    gross_loss = sum(losses)
+    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (5.0 if gross_win > 0 else 0.0)
+
+    cumulative = 0.0
+    peak = 0.0
+    max_dd_usd = 0.0
+    for t in sorted(trades, key=lambda x: x["close_ts"]):
+        cumulative += t["net_pnl"]
+        peak = max(peak, cumulative)
+        max_dd_usd = max(max_dd_usd, peak - cumulative)
+    max_dd_pct = (max_dd_usd / account_value * 100.0) if account_value > 0 else 0.0
+
+    active_days = len({datetime.fromtimestamp(t["close_ts"] / 1000.0, tz=timezone.utc).date() for t in trades})
+    return {
+        "completed_trades": len(trades),
+        "net_pnl": sum(pnls),
+        "win_rate": (len(wins) / len(pnls)) if pnls else 0.0,
+        "profit_factor": profit_factor,
+        "expectancy_usd": (sum(pnls) / len(pnls)) if pnls else 0.0,
+        "median_hold_hours": _median([t["duration_hours"] for t in trades]),
+        "trades_per_day": (len(trades) / span_days) if span_days > 0 else 0.0,
+        "max_drawdown_pct": max_dd_pct,
+        "active_days_ratio": (active_days / span_days) if span_days > 0 else 0.0,
+        "losing_trades": len(losses),
+    }
+
+
+def _score_fills_subset(fills_subset: list, account_value: float, current_leverage: float, metrics: dict, address: str, asset_tag: str, open_pos_list: list, total_net_pnl_all: float = 0.0) -> dict | None:
+    trades = reconstruct_trades(fills_subset)
+    if len(trades) < MIN_COMPLETED_TRADES:
         return None
 
-    timestamps = [int(f["time"]) for f in fills_subset if f.get("time")]
-    if len(timestamps) < 2:
+    now_ms = time.time() * 1000.0
+    last_close = max(t["close_ts"] for t in trades)
+    if (now_ms - last_close) / 86400000.0 > MAX_LAST_TRADE_AGE_DAYS:
         return None
 
-    # Vérifier que le trader a tradé cet actif récemment (moins de 14 jours)
-    age_days = (time.time() * 1000.0 - max(timestamps)) / (1000.0 * 86400.0)
-    if age_days > 14.0:
+    span_days = max((max(t["close_ts"] for t in trades) - min(t["open_ts"] for t in trades)) / 86400000.0, 1.0)
+    m = compute_trade_metrics(trades, account_value, span_days)
+
+    if m["net_pnl"] <= 0 or m["expectancy_usd"] <= 0:
+        return None
+    if m["win_rate"] < MIN_WIN_RATE:
+        return None
+    if m["median_hold_hours"] > MAX_MEDIAN_HOLD_HOURS:
+        return None
+    if not (MIN_TRADES_PER_DAY <= m["trades_per_day"] <= MAX_TRADES_PER_DAY):
+        return None
+    if m["max_drawdown_pct"] > MAX_DRAWDOWN_PCT:
         return None
 
-    span_days = max((max(timestamps) - min(timestamps)) / (1000.0 * 86400.0), 1.0)
-    trades_per_day = len(fills_subset) / span_days
-    if trades_per_day > MAX_TRADES_PER_DAY:
-        return None
+    asset_share = 1.0
+    if total_net_pnl_all > 0:
+        asset_share = m["net_pnl"] / total_net_pnl_all
+        if asset_share < MIN_ASSET_SHARE:
+            return None
 
-    closed_pnls = [float(f.get("closedPnl") or 0.0) for f in fills_subset if float(f.get("closedPnl") or 0.0) != 0.0]
-    if len(closed_pnls) < 4:
-        return None
-
-    asset_net_pnl = sum(closed_pnls)
-    if asset_net_pnl <= 0:
-        return None
-
-    wins = [p for p in closed_pnls if p > 0]
-    losses = [abs(p) for p in closed_pnls if p < 0]
-    win_rate = len(wins) / len(closed_pnls)
-    if win_rate < MIN_WIN_RATE:
-        return None
-
-    profit_factor = sum(wins) / (sum(losses) if losses else 1.0)
     roi_month = float(metrics.get("month_roi") or 0.0)
-
-    # Bonus si une position est déjà ouverte sur cet actif
-    active_bonus = 15.0 if len(open_pos_list) > 0 else 0.0
-
     score = (
-        (roi_month * 100.0) * 0.25
-        + (win_rate * 100.0) * 0.35
-        + (min(profit_factor, 5.0) * 15.0) * 0.25
-        + min(asset_net_pnl / max(account_value, 1.0) * 100.0, 100.0) * 0.15
-        + active_bonus
-        - (trades_per_day * 0.4)
+        min(m["profit_factor"], 5.0) * 12.0
+        + m["win_rate"] * 30.0
+        + min(m["expectancy_usd"] / max(account_value, 1.0) * 1000.0, 20.0)
+        + m["active_days_ratio"] * 15.0
+        + asset_share * 10.0
+        - m["max_drawdown_pct"] * 0.5
+        - min(m["median_hold_hours"], 24.0) * 0.3
     )
 
     return {
         "address": address,
         "specialty": asset_tag,
         "account_value": round(account_value, 2),
-        "asset_closed_pnl": round(asset_net_pnl, 2),
+        "asset_closed_pnl": round(m["net_pnl"], 2),
         "asset_fills_count": len(fills_subset),
+        "completed_trades": m["completed_trades"],
+        "median_hold_hours": round(m["median_hold_hours"], 2),
+        "expectancy_usd": round(m["expectancy_usd"], 2),
+        "max_drawdown_pct": round(m["max_drawdown_pct"], 2),
+        "asset_pnl_share_pct": round(asset_share * 100.0, 1),
+        "qualified": True,
         "pnl_week": round(float(metrics.get("week_pnl") or 0.0), 2),
         "pnl_month": round(float(metrics.get("month_pnl") or 0.0), 2),
         "roi_month_pct": round(roi_month * 100.0, 2),
-        "win_rate_pct": round(win_rate * 100.0, 2),
-        "profit_factor": round(profit_factor, 2),
-        "trades_per_day": round(trades_per_day, 1),
+        "win_rate_pct": round(m["win_rate"] * 100.0, 2),
+        "profit_factor": round(m["profit_factor"], 2),
+        "trades_per_day": round(m["trades_per_day"], 2),
         "current_leverage": round(current_leverage, 2),
         "open_positions": open_pos_list,
         "open_positions_count": len(open_pos_list),
@@ -195,15 +336,26 @@ def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict |
             elif is_btc_coin(coin):
                 open_btc.append(item)
 
-        fills = hl_info({"type": "userFills", "user": address})
+        start_ms = int((time.time() - WINDOW_DAYS * 86400.0) * 1000.0)
+        fills = hl_info({"type": "userFillsByTime", "user": address, "startTime": start_ms})
         if not isinstance(fills, list) or len(fills) < 5:
             return None, None
 
         gold_fills = [f for f in fills if isinstance(f, dict) and is_gold_coin(f.get("coin", ""))]
         btc_fills = [f for f in fills if isinstance(f, dict) and is_btc_coin(f.get("coin", ""))]
 
-        gold_profile = _score_fills_subset(gold_fills, account_value, current_leverage, metrics, address, "GOLD", open_gold)
-        btc_profile = _score_fills_subset(btc_fills, account_value, current_leverage, metrics, address, "BTC", open_btc)
+        # PnL net total (tous actifs) sur la fenêtre, pour la part de spécialité.
+        total_net_pnl_all = 0.0
+        for f in fills:
+            if not isinstance(f, dict):
+                continue
+            try:
+                total_net_pnl_all += float(f.get("closedPnl") or 0.0) - float(f.get("fee") or 0.0)
+            except Exception:
+                continue
+
+        gold_profile = _score_fills_subset(gold_fills, account_value, current_leverage, metrics, address, "GOLD", open_gold, total_net_pnl_all)
+        btc_profile = _score_fills_subset(btc_fills, account_value, current_leverage, metrics, address, "BTC", open_btc, total_net_pnl_all)
 
         return gold_profile, btc_profile
     except Exception as e:
@@ -241,7 +393,7 @@ def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
             gold_traders.append(g_prof)
         if b_prof:
             btc_traders.append(b_prof)
-        time.sleep(0.25)
+        time.sleep(0.4)
 
     gold_traders.sort(key=lambda x: x["score"], reverse=True)
     btc_traders.sort(key=lambda x: x["score"], reverse=True)
@@ -299,9 +451,31 @@ def push_target_to_bot(result: dict):
         print(f"[BOT SYNC WARN] {e}", flush=True)
 
 
+def _preserve_previous_targets(result: dict) -> dict:
+    """Si aucun trader qualifié n'est trouvé, conserve les cibles précédentes.
+
+    Évite de laisser le bot sans cible (ou de changer de trader) sur un scan
+    vide ; les anciennes cibles sont marquées "stale" pour traçabilité.
+    """
+    if result.get("best_gold") and result.get("best_btc"):
+        return result
+    try:
+        with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
+            previous = json.load(f)
+    except Exception:
+        return result
+    for key in ("best_gold", "best_btc"):
+        if not result.get(key) and previous.get(key):
+            kept = dict(previous[key])
+            kept["stale"] = True
+            result[key] = kept
+            print(f"[SCAN] Aucun trader {key} qualifié : cible précédente conservée ({kept.get('address', '')[:10]}...)", flush=True)
+    return result
+
+
 def main():
     print("Démarrage du scan on-chain Hyperliquid (spécialistes GOLD & BTC)...", flush=True)
-    result = run_scanner()
+    result = _preserve_previous_targets(run_scanner())
 
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
