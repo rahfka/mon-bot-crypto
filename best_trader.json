@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-15 18:45:25 UTC",
+  "updated_at_utc": "2026-12-15 22:20:57 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
@@ -46,5 +46,24 @@
     "stale": true
   },
   "top_gold": [],
-  "top_btc": []
+  "top_btc": [],
+  "near_miss_gold": [],
+  "near_miss_btc": [],
+  "scan_diagnostics": {
+    "leaderboard_rows": 48009,
+    "after_prefilter": 2681,
+    "analyzed": 120,
+    "gold_failures": {
+      "trades_insuffisants": 73,
+      "compte_hors_plage": 42,
+      "fills_insuffisants": 4,
+      "levier_eleve": 1
+    },
+    "btc_failures": {
+      "trades_insuffisants": 73,
+      "compte_hors_plage": 42,
+      "fills_insuffisants": 4,
+      "levier_eleve": 1
+    }
+  }
 }
