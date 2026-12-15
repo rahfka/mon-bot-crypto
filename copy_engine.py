@@ -42,6 +42,96 @@ def is_coin_allowed_for_schedule(coin: str, now_utc: pd.Timestamp | None = None)
     return is_gold_coin(coin)
 
 
+def normalize_coin(coin: str) -> str:
+    """Nom de base d'un coin Hyperliquid, sans préfixe de dex (xyz:GOLD -> GOLD)."""
+    c = str(coin or "").strip().upper()
+    if ":" in c:
+        c = c.split(":")[-1]
+    return c
+
+
+def select_copy_position(
+    positions: list[dict[str, Any]],
+    now_utc: pd.Timestamp | None = None,
+) -> dict[str, Any] | None:
+    """Position à copier : autorisée par le planning, notionnel le plus élevé."""
+    allowed = [
+        p for p in (positions or [])
+        if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc)
+    ]
+    if not allowed:
+        return None
+    return max(allowed, key=lambda p: abs(float(p.get("notional") or 0.0)))
+
+
+def find_trader_position_for_coin(
+    positions: list[dict[str, Any]],
+    coin: str,
+) -> dict[str, Any] | None:
+    """Retrouve la position du trader sur un coin donné (comparaison normalisée)."""
+    target = normalize_coin(coin)
+    if not target:
+        return None
+    for p in positions or []:
+        if normalize_coin(p.get("coin") or "") == target:
+            return p
+    return None
+
+
+def entry_deviation_pct(current_price: float, trader_entry_price: float) -> float | None:
+    """Écart (%) entre le prix actuel et le prix d'entrée du trader copié."""
+    try:
+        cur = float(current_price or 0.0)
+        entry = float(trader_entry_price or 0.0)
+    except Exception:
+        return None
+    if cur <= 0 or entry <= 0:
+        return None
+    return abs(cur - entry) / entry * 100.0
+
+
+def compute_risk_notional(
+    equity_usdc: float,
+    risk_pct: float,
+    stop_pct: float,
+    max_notional: float = 0.0,
+) -> float:
+    """Notionnel tel que la perte au stop vaut risk_pct % du capital.
+
+    notional = (equity * risk_pct/100) / (stop_pct/100)
+    """
+    try:
+        equity = float(equity_usdc or 0.0)
+        risk = float(risk_pct or 0.0)
+        stop = float(stop_pct or 0.0)
+    except Exception:
+        return 0.0
+    if equity <= 0 or risk <= 0 or stop <= 0:
+        return 0.0
+    notional = (equity * risk / 100.0) / (stop / 100.0)
+    if max_notional and float(max_notional) > 0:
+        notional = min(notional, float(max_notional))
+    return max(0.0, notional)
+
+
+def exit_confirmation_step(
+    current_count: int,
+    trader_has_same_side: bool,
+    required: int = 2,
+) -> tuple[int, bool]:
+    """Machine à états de la sortie synchronisée.
+
+    Tant que le trader garde la même position (même coin, même sens), le
+    compteur retombe à 0. Sinon il s'incrémente ; à `required`
+    confirmations consécutives, on sort.
+    """
+    req = max(1, int(required or 1))
+    if trader_has_same_side:
+        return 0, False
+    new_count = int(current_count or 0) + 1
+    return new_count, new_count >= req
+
+
 def load_best_trader_payload() -> dict[str, Any]:
     if not BEST_TRADER_FILE or not os.path.exists(BEST_TRADER_FILE):
         return {}
@@ -185,7 +275,8 @@ def compute_copy_targets(
     ]
 
     raw_coins = [str(p.get("coin") or "") for p in filtered_positions if p.get("coin")]
-    if not filtered_positions:
+    p = select_copy_position(raw_positions, now_utc=now_utc)
+    if p is None:
         return {
             "ok": False,
             "reason": f"Aucune position {effective_mode} sur le wallet suivi",
@@ -196,12 +287,28 @@ def compute_copy_targets(
             "raw_coins": [],
         }
 
-    p = filtered_positions[0]
     coin = str(p.get("coin") or "").upper()
     side = str(p.get("side") or "long")
     ref_px = float(p.get("reference_price") or p.get("entry_price") or 0.0)
+    trader_entry_px = float(p.get("entry_price") or 0.0)
+    trader_notional = abs(float(p.get("notional") or 0.0))
+    trader_equity = float(state.get("account_value") or 0.0)
     target_lev = min(float(max_leverage_cap or 40.0), max(1.0, float(p.get("leverage") or max_leverage_cap or 40.0)))
-    desired_notional = max(0.0, float(my_equity_usdc or 0.0)) * target_lev * 0.60
+
+    # Taille proportionnelle : même exposition relative que le trader,
+    # rapportée à mon capital (notionnel_trader / capital_trader * mon capital).
+    if trader_equity <= 0 or trader_notional <= 0:
+        return {
+            "ok": False,
+            "reason": "Capital ou notionnel du trader inconnu : copie refusée",
+            "target_address": addr,
+            "trader_info": trader_info,
+            "targets": {},
+            "raw_positions_count": len(filtered_positions),
+            "raw_coins": raw_coins,
+        }
+    exposure_ratio = trader_notional / trader_equity
+    desired_notional = max(0.0, float(my_equity_usdc or 0.0)) * exposure_ratio
     if max_notional_cap and max_notional_cap > 0:
         desired_notional = min(desired_notional, float(max_notional_cap))
 
@@ -210,8 +317,13 @@ def compute_copy_targets(
             "coin": coin,
             "side": side,
             "reference_price": ref_px,
+            "entry_price": trader_entry_px,
             "desired_notional": round(desired_notional, 2),
             "leverage": target_lev,
+            "dex": str(p.get("dex") or ""),
+            "trader_notional": round(trader_notional, 2),
+            "trader_equity": round(trader_equity, 2),
+            "exposure_ratio": round(exposure_ratio, 4),
         }
     }
 
