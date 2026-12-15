@@ -1,0 +1,12 @@
+# Secrets et état local : ne jamais versionner
+.env
+.env.*
+bot_state.json
+bot_state.json.tmp
+trades_log.csv
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
