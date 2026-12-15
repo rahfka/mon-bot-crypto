@@ -55,7 +55,7 @@ BRAIN_TOKEN = (
     or os.environ.get("API_SECRET", "").strip()
 )
 
-# --- CONFIGURATION COPY-TRADING ON-CHAIN (OR & BTC) ---
+# --- CONFIGURATION COPY-TRADING ON-CHAIN (OR SEMAINE / BTC WEEK-END) ---
 COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "true").lower() == "true"
 COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "10.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
@@ -78,42 +78,48 @@ UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "180.0"))
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = 1
 
-# Marchés actifs :
-ENABLE_GOLD = os.environ.get("ENABLE_GOLD", "true").lower() == "true"
-WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "true"
-WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
+# Règle stricte : OR du Lundi au Vendredi (00h00 à 23h59 UTC) ; BTC uniquement le Week-end (Samedi & Dimanche UTC)
+ENABLE_GOLD = True
+WEEKDAY_TRADES_GOLD = True
+WEEKEND_TRADES_GOLD = False
+
+ENABLE_BTC = True
+WEEKDAY_TRADES_BTC = False
+WEEKEND_TRADES_BTC = True
+
+CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
+
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
 
-GOLD_UTC_START_HOUR = int(os.environ.get("GOLD_UTC_START_HOUR", "5"))
-GOLD_UTC_START_MINUTE = int(os.environ.get("GOLD_UTC_START_MINUTE", "0"))
-GOLD_UTC_END_HOUR = int(os.environ.get("GOLD_UTC_END_HOUR", "24"))
-GOLD_FRIDAY_CUTOFF_WEEKDAY = int(os.environ.get("GOLD_FRIDAY_CUTOFF_WEEKDAY", "4"))
-GOLD_FRIDAY_CUTOFF_UTC_HOUR = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_HOUR", "23"))
-GOLD_FRIDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("GOLD_FRIDAY_CUTOFF_UTC_MINUTE", "59"))
+GOLD_UTC_START_HOUR = 0
+GOLD_UTC_START_MINUTE = 0
+GOLD_UTC_END_HOUR = 24
+GOLD_FRIDAY_CUTOFF_WEEKDAY = 4
+GOLD_FRIDAY_CUTOFF_UTC_HOUR = 23
+GOLD_FRIDAY_CUTOFF_UTC_MINUTE = 59
 
-BTC_SATURDAY_UNLOCK_WEEKDAY = int(os.environ.get("BTC_SATURDAY_UNLOCK_WEEKDAY", "5"))
-BTC_SATURDAY_UNLOCK_UTC_HOUR = int(os.environ.get("BTC_SATURDAY_UNLOCK_UTC_HOUR", "0"))
-BTC_SATURDAY_UNLOCK_UTC_MINUTE = int(os.environ.get("BTC_SATURDAY_UNLOCK_UTC_MINUTE", "1"))
-BTC_MONDAY_CUTOFF_WEEKDAY = int(os.environ.get("BTC_MONDAY_CUTOFF_WEEKDAY", "0"))
-BTC_MONDAY_CUTOFF_UTC_HOUR = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_HOUR", "8"))
-BTC_MONDAY_CUTOFF_UTC_MINUTE = int(os.environ.get("BTC_MONDAY_CUTOFF_UTC_MINUTE", "0"))
+BTC_SATURDAY_UNLOCK_WEEKDAY = 5
+BTC_SATURDAY_UNLOCK_UTC_HOUR = 0
+BTC_SATURDAY_UNLOCK_UTC_MINUTE = 0
+BTC_MONDAY_CUTOFF_WEEKDAY = 0
+BTC_MONDAY_CUTOFF_UTC_HOUR = 0
+BTC_MONDAY_CUTOFF_UTC_MINUTE = 0
 
-# Anti-mitraillage : pause courte après clôture pour éviter de rentrer à contre-tendance
+# Anti-mitraillage
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
 COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "120"))
 ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
 MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "16.0"))
 
-# --- PROTECTION DES GAINS + SORTIE RAPIDE SI STAGNATION ---
+# --- PROTECTION DES GAINS + COUPE-PERTE STRICT ---
 MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "1.50"))
 TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.25"))
 TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.10"))
 MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.60"))
 MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.35"))
 
-# Sortie rapide quand le trade stagne sans mouvement
 STAGNATION_MAX_BARS = int(os.environ.get("STAGNATION_MAX_BARS", "4"))
 MIN_MOVE_RATIO_FOR_STAGNATION = float(os.environ.get("MIN_MOVE_RATIO_FOR_STAGNATION", "0.0012"))
 
@@ -134,7 +140,6 @@ DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.40"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.70"))
 DEFAULT_COOLDOWN_BARS = max(1, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "1")))
 
-# Pas de limite journalière bloquante par défaut
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
 MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
 MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
@@ -241,8 +246,8 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         fee_buffer_pct=0.0020,
         cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
-        utc_start_hour=GOLD_UTC_START_HOUR,
-        utc_end_hour=GOLD_UTC_END_HOUR,
+        utc_start_hour=0,
+        utc_end_hour=24,
         min_hold_bars=0,
         target_notional=GOLD_NOTIONAL,
         min_notional=15.0,
@@ -266,7 +271,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         target_notional=BTC_NOTIONAL,
         min_notional=15.0,
         slippage_pct=0.00025,
-        enabled=True,
+        enabled=ENABLE_BTC,
     ),
 }
 
@@ -277,40 +282,36 @@ def _minutes_since_midnight(hour: int, minute: int) -> int:
     return int(hour) * 60 + int(minute)
 
 
+def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    return int(ts.weekday()) >= 5
+
+
 def is_gold_window_active(now_utc: pd.Timestamp | None = None) -> bool:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    wd = int(ts.weekday())
-    mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
-
-    if wd >= 5:
-        return False
-    if wd == 0:
-        start_mins = _minutes_since_midnight(GOLD_UTC_START_HOUR, GOLD_UTC_START_MINUTE)
-        return mins >= start_mins
-    if wd == GOLD_FRIDAY_CUTOFF_WEEKDAY:
-        cutoff_mins = _minutes_since_midnight(GOLD_FRIDAY_CUTOFF_UTC_HOUR, GOLD_FRIDAY_CUTOFF_UTC_MINUTE)
-        return mins <= cutoff_mins
-    return True
+    if is_weekend_utc(ts):
+        return bool(WEEKEND_TRADES_GOLD)
+    return bool(WEEKDAY_TRADES_GOLD)
 
 
 def is_btc_window_active(now_utc: pd.Timestamp | None = None) -> bool:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    wd = int(ts.weekday())
-    mins = _minutes_since_midnight(int(ts.hour), int(ts.minute))
-
-    if wd == BTC_SATURDAY_UNLOCK_WEEKDAY:
-        unlock_mins = _minutes_since_midnight(BTC_SATURDAY_UNLOCK_UTC_HOUR, BTC_SATURDAY_UNLOCK_UTC_MINUTE)
-        return mins >= unlock_mins
-    if wd == 6:
-        return True
-    if wd == BTC_MONDAY_CUTOFF_WEEKDAY:
-        cutoff_mins = _minutes_since_midnight(BTC_MONDAY_CUTOFF_UTC_HOUR, BTC_MONDAY_CUTOFF_UTC_MINUTE)
-        return mins < cutoff_mins
-    return False
+    if is_weekend_utc(ts):
+        return bool(WEEKEND_TRADES_BTC)
+    return bool(WEEKDAY_TRADES_BTC)
 
 
 def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
-    return "GOLD_OR_BTC"
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    return "BTC_ONLY" if is_weekend_utc(ts) else "GOLD_ONLY"
+
+
+def is_coin_allowed_for_copy(coin: str, now_utc: pd.Timestamp | None = None) -> bool:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    c = str(coin or "").strip().upper()
+    if is_weekend_utc(ts):
+        return is_btc_coin(c)
+    return is_gold_coin(c)
 
 
 def get_active_window_notional(now_utc: pd.Timestamp | None = None) -> float:
@@ -321,32 +322,20 @@ def get_active_window_notional(now_utc: pd.Timestamp | None = None) -> float:
     return round(full, 2)
 
 
-def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
-    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
-    return int(ts.weekday()) >= 5
-
-
 def is_pair_allowed_for_schedule(cfg: ScalpingPairConfig, now_utc: pd.Timestamp | None = None) -> tuple[bool, str]:
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    weekend = is_weekend_utc(ts)
     if cfg.asset_class == "gold":
+        if weekend:
+            return False, "OR bloqué le week-end (Sam/Dim : BTC uniquement)"
         if not WEEKDAY_TRADES_GOLD:
-            return False, "GOLD désactivé en semaine"
-        if not is_gold_window_active(ts):
-            return (
-                False,
-                f"GOLD actif Lun {GOLD_UTC_START_HOUR:02d}h{GOLD_UTC_START_MINUTE:02d} -> "
-                f"Ven {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}h{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC",
-            )
+            return False, "OR désactivé en semaine"
         return True, ""
     if cfg.asset_class == "major":
+        if not weekend:
+            return False, "BTC bloqué du Lundi au Vendredi (semaine : OR uniquement)"
         if not WEEKEND_TRADES_BTC:
-            return False, "BTC désactivé sur la fenêtre week-end"
-        if not is_btc_window_active(ts):
-            return (
-                False,
-                f"BTC actif Sam {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}h{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d} -> "
-                f"Lun {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}h{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC",
-            )
+            return False, "BTC désactivé le week-end"
         return True, ""
     return True, ""
 
@@ -1051,21 +1040,25 @@ def resolve_gold_symbol():
         return None
 
 
-def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = None) -> str | None:
+def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = None, now_utc: pd.Timestamp | None = None) -> str | None:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     coin_ref = str(preferred_coin or "").strip().upper()
-    if is_gold_coin(coin_ref):
-        with state_lock:
-            for s, c in PAIR_CONFIGS.items():
-                if c.asset_class == "gold":
-                    return s
-        return resolve_gold_symbol()
-    if is_btc_coin(coin_ref):
+    if is_weekend_utc(ts):
+        if not is_btc_coin(coin_ref):
+            return None
         with state_lock:
             for s, c in PAIR_CONFIGS.items():
                 if c.asset_class == "major":
                     return s
         return resolve_btc_symbol()
-    return None
+    else:
+        if not is_gold_coin(coin_ref):
+            return None
+        with state_lock:
+            for s, c in PAIR_CONFIGS.items():
+                if c.asset_class == "gold":
+                    return s
+        return resolve_gold_symbol()
 
 
 def get_free_and_total_usdc():
@@ -1977,6 +1970,12 @@ def open_position_with_side(
     if total_open_positions >= 1:
         return False, "⏸️ 1 seul trade à la fois : position déjà ouverte", free_usdc, total_open_positions, used_margin_usdc
 
+    cfg_check = PAIR_CONFIGS.get(symbol)
+    if cfg_check:
+        allowed_now, reason_block = is_pair_allowed_for_schedule(cfg_check, pd.Timestamp.now("UTC"))
+        if not allowed_now:
+            return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
+
     dex_key = _dex_key_for_symbol(symbol)
     if chosen_side == "long":
         sl_raw = compute_usdc_sl_price("long", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 - sl_dist_ratio)
@@ -2137,9 +2136,14 @@ def execute_copy_trading_cycle(
         targets = res.get("targets") or {}
         resolved_plan = []
         for coin_key, t_info in targets.items():
-            sym_res = resolve_symbol_for_asset_mode(asset_mode, preferred_coin=t_info.get("coin") or coin_key)
+            coin_val = t_info.get("coin") or coin_key
+            if not is_coin_allowed_for_copy(coin_val, now_utc):
+                continue
+            sym_res = resolve_symbol_for_asset_mode(asset_mode, preferred_coin=coin_val, now_utc=now_utc)
             if sym_res and not is_spot_symbol(sym_res):
-                resolved_plan.append((sym_res, t_info))
+                cfg_chk = PAIR_CONFIGS.get(sym_res)
+                if cfg_chk and is_pair_allowed_for_schedule(cfg_chk, now_utc)[0]:
+                    resolved_plan.append((sym_res, t_info))
 
         for target_sym, desired_target in resolved_plan:
             if target_sym in positions_snapshot or target_sym in dry_run_positions:
@@ -2191,7 +2195,7 @@ def execute_copy_trading_cycle(
         match_cnt = len(resolved_plan)
         status_line = (
             f"Mode {asset_mode} -> {short_addr}... | "
-            f"Pos Or/BTC wallet: {raw_cnt} ({raw_coins_txt}) | Cibles: {match_cnt}"
+            f"Pos cibles wallet: {raw_cnt} ({raw_coins_txt}) | Cibles: {match_cnt}"
         )
         with state_lock:
             copy_last_status = status_line
@@ -2226,21 +2230,22 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             has_dry_pos = symbol in dry_run_positions
             copy_enabled_now = COPY_TRADING_ENABLED
 
-        if not cfg.enabled:
+        now_utc_ts = pd.Timestamp.now("UTC")
+        sched_ok, sched_reason = is_pair_allowed_for_schedule(cfg, now_utc_ts)
+        utc_win_ok = is_within_utc_window(int(now_utc_ts.hour), cfg.utc_start_hour, cfg.utc_end_hour)
+
+        has_open_pos = bool((positions_snapshot or {}).get(symbol)) or has_dry_pos
+
+        if not cfg.enabled and not has_open_pos:
             line = f"⏸️ Paire désactivée ({symbol})"
             analysis["status"] = "Désactivée"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        has_open_pos = bool((positions_snapshot or {}).get(symbol)) or has_dry_pos
-        now_utc_ts = pd.Timestamp.now("UTC")
-        sched_ok, sched_reason = is_pair_allowed_for_schedule(cfg, now_utc_ts)
-        utc_win_ok = is_within_utc_window(int(now_utc_ts.hour), cfg.utc_start_hour, cfg.utc_end_hour)
-
         if not has_open_pos and (not sched_ok or not utc_win_ok):
             if not sched_ok:
-                line = f"📅 {sched_reason} ({symbol})"
-                analysis["status"] = "Repos calendaire"
+                line = f"🔒 {sched_reason} ({symbol})"
+                analysis["status"] = "Verrouillé"
             else:
                 line = f"🕒 Hors fenêtre UTC ({cfg.utc_start_hour:02d}h-{cfg.utc_end_hour:02d}h) sur {symbol}"
                 analysis["status"] = "Hors horaire"
@@ -2328,6 +2333,21 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             projected_net_pnl_usdc = real_pnl_usdc - est_fees_usdc
             min_net_exit_req = max(0.002, MIN_NET_PROFIT_EXIT_USDC)
             min_trail_activation_net = max(min_net_exit_req, MIN_TRAILING_ACTIVATION_NET_USDC)
+
+            if CLOSE_WRONG_WINDOW_POSITIONS and (not sched_ok or not utc_win_ok):
+                line = close_position(
+                    symbol,
+                    pos,
+                    f"Hors fenêtre ({sched_reason or 'horaire'})",
+                    live_price,
+                    pnl_pct,
+                    real_pnl_usdc,
+                    current_bar_ts,
+                    balance_hint=free_usdc,
+                )
+                analysis["status"] = "Clôturée (Hors fenêtre)"
+                analysis["detail"] = line
+                return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
             usdc_sl_px = compute_usdc_sl_price(side, entry, contracts, MAX_LOSS_PER_TRADE_USDC)
             default_init_sl = usdc_sl_px if MAX_LOSS_PER_TRADE_USDC > 0 else (
@@ -2471,7 +2491,6 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            # Sortie rapide sur stagnation / faible mouvement pour libérer le capital
             move_ratio = abs(live_price - entry) / entry if entry > 0 else 0.0
             if bars_elapsed >= STAGNATION_MAX_BARS and move_ratio < MIN_MOVE_RATIO_FOR_STAGNATION:
                 line = close_position(
@@ -2518,7 +2537,8 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
         if copy_enabled_now:
-            line = f"👁️ Copy-trading actif (Or/BTC) : en attente de position cible sur {symbol}"
+            mode_lbl = "BTC" if is_weekend_utc(now_utc_ts) else "OR"
+            line = f"👁️ Copy-trading actif ({mode_lbl}) : en attente de position cible sur {symbol}"
             analysis["status"] = "Copy-Trading actif"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
@@ -2644,17 +2664,17 @@ def bot_loop():
         scan_phase = "Résolution symboles & leviers max..."
 
     fetch_optional_brain_config()
-    resolved_gold = resolve_gold_symbol() if ENABLE_GOLD else None
+    resolved_gold = resolve_gold_symbol()
     resolved_btc = resolve_btc_symbol()
 
     log_event(
-        f"Démarrage ({mode_label}) - 1 trade max | Capital total + Levier max ({MAX_LEVERAGE}x) | Copy-Trading={COPY_TRADING_ENABLED} (Or/BTC)",
+        f"Démarrage ({mode_label}) - 1 trade max | Semaine: OR seul | Week-end: BTC seul | Levier max ({MAX_LEVERAGE}x)",
         is_trade=False,
     )
 
     try:
         with state_lock:
-            initial_symbols = [s for s in cryptos if (PAIR_CONFIGS.get(s).enabled if PAIR_CONFIGS.get(s) else True)]
+            initial_symbols = list(cryptos)
         for crypto in initial_symbols:
             cfg = PAIR_CONFIGS.get(crypto)
             set_initial_leverage(crypto, get_max_leverage_for_symbol(crypto, cfg))
@@ -2746,16 +2766,10 @@ def bot_loop():
         )
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        gold_act = is_gold_window_active(now_utc)
-        btc_act = is_btc_window_active(now_utc)
-        if gold_act and btc_act:
-            sched_mode_txt = "TRANSITION GOLD + BTC ACTIFS"
-        elif btc_act:
-            sched_mode_txt = f"BTC ACTIF (FENÊTRE SAM {BTC_SATURDAY_UNLOCK_UTC_HOUR:02d}H{BTC_SATURDAY_UNLOCK_UTC_MINUTE:02d} -> LUN {BTC_MONDAY_CUTOFF_UTC_HOUR:02d}H{BTC_MONDAY_CUTOFF_UTC_MINUTE:02d} UTC)"
-        elif gold_act:
-            sched_mode_txt = f"GOLD ACTIF (FENÊTRE LUN {GOLD_UTC_START_HOUR:02d}H{GOLD_UTC_START_MINUTE:02d} -> VEN {GOLD_FRIDAY_CUTOFF_UTC_HOUR:02d}H{GOLD_FRIDAY_CUTOFF_UTC_MINUTE:02d} UTC)"
+        if is_weekend_utc(now_utc):
+            sched_mode_txt = "WEEK-END : BTC UNIQUEMENT (OR BLOQUÉ)"
         else:
-            sched_mode_txt = "HORS FENÊTRE HORAIRE"
+            sched_mode_txt = "SEMAINE (LUN-VEN) : OR UNIQUEMENT (BTC BLOQUÉ)"
 
         with state_lock:
             last_scan_utc = now_str
@@ -2899,7 +2913,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Copy-Trading On-Chain (Or &amp; BTC)</h2>
+      <h2>Copy-Trading On-Chain (OR Semaine / BTC Week-end)</h2>
       <div id="copyStatus" class="detail">Chargement du moteur copy-trading...</div>
     </div>
 
@@ -2909,7 +2923,7 @@ DASHBOARD_HTML = """
     </div>
 
     <div class="panel">
-      <h2>Analyse technique par paire (GOLD Lun 05h00-Ven 23h59 / BTC Sam 00h01-Lun 08h00 UTC)</h2>
+      <h2>Analyse technique par paire (OR Lun-Ven / BTC Sam-Dim UTC)</h2>
       <div id="pairsAnalysis">Chargement...</div>
     </div>
 
@@ -2983,7 +2997,7 @@ DASHBOARD_HTML = """
         document.getElementById('copyStatus').innerHTML = `
           <div class="pair-card">
             <div class="pair-head">
-              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'} | Cible: ${escapeHtml(ct.asset_mode || 'GOLD_OR_BTC')}</span>
+              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'} | Cible: ${escapeHtml(ct.asset_mode || 'GOLD_ONLY')}</span>
               <span class="badge">${escapeHtml(ct.status || '-')}</span>
             </div>
             <div class="metrics">
@@ -3093,10 +3107,8 @@ def api_sync_copy_scanner():
 
     asset_mode = get_active_copy_asset_mode()
     chosen = (
-        body.get("best_trader")
-        or body.get("best_gold")
-        or body.get("best_btc")
-    )
+        body.get("best_gold") if asset_mode == "GOLD_ONLY" else body.get("best_btc")
+    ) or body.get("best_trader")
     if isinstance(chosen, dict) and chosen.get("address"):
         with state_lock:
             copy_active_target = chosen
