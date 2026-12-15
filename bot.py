@@ -80,6 +80,10 @@ PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "0.6"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
 MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0008"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
+# Protections fail-safe (PR Protections) : un SL exchange non confirmé
+# entraîne la fermeture immédiate de la position plutôt qu'un suivi logiciel seul.
+REQUIRE_EXCHANGE_SL = os.environ.get("REQUIRE_EXCHANGE_SL", "true").lower() == "true"
+PROTECTION_VERIFY_RETRIES = int(os.environ.get("PROTECTION_VERIFY_RETRIES", "2"))
 
 MAX_LEVERAGE = int(os.environ.get("MAX_LEVERAGE", os.environ.get("LEVERAGE", "40")))
 LEVERAGE = MAX_LEVERAGE
@@ -460,6 +464,7 @@ def save_daily_state():
                     "trailing_active": bool(m.get("trailing_active", False)),
                     "initial_sl_price": float(m.get("initial_sl_price") or 0.0),
                     "last_synced_sl": m.get("last_synced_sl"),
+                    "tp_price": float(m.get("tp_price") or 0.0),
                     "source": str(m.get("source") or "scalping"),
                     "copy_coin": str(m.get("copy_coin") or ""),
                     "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
@@ -1653,11 +1658,62 @@ def cancel_open_orders_for_symbol(symbol) -> bool:
     return all_cancelled
 
 
-def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode):
+def _order_trigger_price(order: dict) -> float:
+    info = order.get("info") or {}
+    for key in ("triggerPrice", "stopPrice", "stopLossPrice", "takeProfitPrice", "price"):
+        val = order.get("triggerPrice") if key == "triggerPrice" else None
+        if val is None:
+            val = order.get(key) if key in ("stopPrice", "price") else None
+        if val is None:
+            val = info.get(key)
+        try:
+            px = float(val or 0.0)
+        except Exception:
+            px = 0.0
+        if px > 0:
+            return px
+    return 0.0
+
+
+def _fetch_open_orders_safe(symbol) -> list:
+    dex_key = _dex_key_for_symbol(symbol)
+    params = {"dex": dex_key} if dex_key else {}
+    try:
+        orders = call_with_429_retry(exchange.fetch_open_orders, symbol, params=params, max_retries=2, base_delay=3.0)
+    except TypeError:
+        orders = call_with_429_retry(exchange.fetch_open_orders, symbol, max_retries=2, base_delay=3.0)
+    return orders or []
+
+
+def verify_protection_order(symbol, order_id, expected_price: float) -> bool:
+    """Confirme qu'un ordre de protection est bien ouvert sur l'exchange."""
+    for _attempt in range(max(1, PROTECTION_VERIFY_RETRIES)):
+        try:
+            orders = _fetch_open_orders_safe(symbol)
+        except Exception:
+            orders = []
+        for order in orders:
+            oid = str(order.get("id") or "")
+            if order_id and oid == str(order_id):
+                return True
+            trig = _order_trigger_price(order)
+            if expected_price > 0 and trig > 0 and abs(trig - expected_price) / expected_price <= 0.001:
+                return True
+        time.sleep(1.0)
+    return False
+
+
+def place_protection_orders_checked(symbol, side, amount, sl_price, tp_price, spot_mode) -> dict:
+    """Place SL/TP exchange et vérifie leur présence réelle.
+
+    Retourne {"sl_ok": bool, "tp_ok": bool, "tags": [...], "sl_order_id": ...}.
+    En DRY_RUN/spot/sans SL exchange, sl_ok vaut True (rien à confirmer).
+    """
+    result = {"sl_ok": True, "tp_ok": True, "tags": ["Suivi-Boucle"], "sl_order_id": None, "tp_order_id": None}
     if DRY_RUN or spot_mode or not PLACE_EXCHANGE_SL_TP:
-        return ["Suivi-Boucle"]
+        return result
+
     placed = []
-    sl_ok = False
     close_side = "sell" if side == "long" else "buy"
     dex_key = _dex_key_for_symbol(symbol)
     base_params = {"reduceOnly": True}
@@ -1665,52 +1721,133 @@ def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode)
         base_params["dex"] = dex_key
 
     sl_attempts = [
-        ("stopLoss", "market", close_side, amount, None, {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price}),
-        ("stopLoss", "market", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price, "stopPrice": sl_price}),
-        ("stop", "market", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price}),
+        ("stopLoss", close_side, amount, None, {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price}),
+        ("stopLoss", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price, "stopPrice": sl_price}),
+        ("stop", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price}),
     ]
-    for otype, omode, oside, oamt, opx, oparams in sl_attempts:
-        try:
-            resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
-            if resp and (resp.get("id") or resp.get("info")):
-                placed.append(f"SL@{sl_price}")
-                sl_ok = True
-                break
-        except Exception:
-            continue
+    sl_ok = False
+    sl_order_id = None
+    for round_idx in range(2):
+        for otype, oside, oamt, opx, oparams in sl_attempts:
+            try:
+                resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
+                if resp and (resp.get("id") or resp.get("info")):
+                    sl_order_id = resp.get("id")
+                    if verify_protection_order(symbol, sl_order_id, float(sl_price or 0.0)):
+                        sl_ok = True
+                        break
+                    print(f"⚠️ SL placé mais non retrouvé dans les ordres ouverts sur {symbol} (round {round_idx + 1})", flush=True)
+            except Exception:
+                continue
+        if sl_ok:
+            break
+        time.sleep(2.0)
 
-    if not sl_ok:
-        warn_sl = f"⚠️ SL exchange non confirmé sur {symbol} (suivi logiciel actif)"
+    if sl_ok:
+        placed.append(f"SL@{sl_price}")
+    else:
+        warn_sl = f"⚠️ SL exchange NON confirmé sur {symbol} après vérification"
         print(warn_sl, flush=True)
         log_event(warn_sl, is_trade=False)
 
     tp_attempts = [
-        ("limit", "limit", close_side, amount, tp_price, {**base_params, "postOnly": True}),
-        ("takeProfit", "market", close_side, amount, None, {**base_params, "takeProfitPrice": tp_price, "triggerPrice": tp_price}),
-        ("takeProfit", "market", close_side, amount, tp_price, {**base_params, "triggerPrice": tp_price}),
+        ("limit", close_side, amount, tp_price, {**base_params, "postOnly": True}),
+        ("takeProfit", close_side, amount, None, {**base_params, "takeProfitPrice": tp_price, "triggerPrice": tp_price}),
+        ("takeProfit", close_side, amount, tp_price, {**base_params, "triggerPrice": tp_price}),
     ]
-    for otype, omode, oside, oamt, opx, oparams in tp_attempts:
+    tp_ok = False
+    tp_order_id = None
+    for otype, oside, oamt, opx, oparams in tp_attempts:
         try:
             resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
             if resp and (resp.get("id") or resp.get("info")):
+                tp_order_id = resp.get("id")
+                tp_ok = True
                 placed.append(f"TP@{tp_price}")
                 break
         except Exception:
             continue
 
-    return placed if placed else ["Suivi-Boucle"]
+    result.update({
+        "sl_ok": sl_ok,
+        "tp_ok": tp_ok,
+        "tags": placed if placed else ["Suivi-Boucle"],
+        "sl_order_id": sl_order_id,
+        "tp_order_id": tp_order_id,
+    })
+    return result
+
+
+def place_protection_orders(symbol, side, amount, sl_price, tp_price, spot_mode):
+    return place_protection_orders_checked(symbol, side, amount, sl_price, tp_price, spot_mode)["tags"]
+
+
+def ensure_position_protected(symbol, pos) -> bool:
+    """Re-place les protections d'une position encore ouverte (après échec de fermeture)."""
+    if DRY_RUN or is_spot_symbol(symbol) or not PLACE_EXCHANGE_SL_TP:
+        return True
+    side = str(pos.get("side") or "")
+    contracts = float(pos.get("contracts") or 0.0)
+    entry = float(pos.get("entry_price") or 0.0)
+    if side not in ("long", "short") or contracts <= 0 or entry <= 0:
+        return False
+    with state_lock:
+        meta = dict(active_position_meta.get(symbol) or {})
+    sl_price = float(meta.get("last_synced_sl") or meta.get("initial_sl_price") or 0.0)
+    if sl_price <= 0:
+        loss_cap = float(meta.get("copy_risk_usdc") or 0.0) or float(MAX_LOSS_PER_TRADE_USDC)
+        sl_price = compute_usdc_sl_price(side, entry, contracts, loss_cap)
+    tp_price = float(meta.get("tp_price") or 0.0)
+    if tp_price <= 0:
+        tp_price = entry * 1.024 if side == "long" else entry * 0.976
+    sl_price = _safe_price_precision(symbol, sl_price)
+    tp_price = _safe_price_precision(symbol, tp_price)
+    checked = place_protection_orders_checked(symbol, side, contracts, sl_price, tp_price, False)
+    if checked["sl_ok"]:
+        with state_lock:
+            if symbol in active_position_meta:
+                active_position_meta[symbol]["last_synced_sl"] = sl_price
+        save_daily_state()
+        print(f"🛡️ Protections replacées sur {symbol} : SL {sl_price}$ / TP {tp_price}$", flush=True)
+        return True
+    alert = f"🚨 Position {symbol} toujours ouverte SANS SL exchange confirmé : intervention manuelle requise"
+    print(alert, flush=True)
+    log_event(alert, is_trade=True)
+    send_telegram_message(alert)
+    return False
 
 
 def sync_trailing_sl_on_exchange(symbol, side, amount, new_sl_price, tp_price, spot_mode) -> bool:
+    """Déplace le SL trailing sans trou de protection.
+
+    Le nouveau SL est placé et vérifié AVANT d'annuler les anciens ordres.
+    Si le nouveau SL échoue, les anciennes protections restent en place.
+    """
     if DRY_RUN or spot_mode or not PLACE_EXCHANGE_SL_TP:
         return False
     sl_prec = _safe_price_precision(symbol, new_sl_price)
     tp_prec = _safe_price_precision(symbol, tp_price)
-    cancelled_ok = cancel_open_orders_for_symbol(symbol)
-    if not cancelled_ok:
-        print(f"⚠️ Sync trailing SL sur {symbol} reportée : annulation incomplète des ordres ouverts", flush=True)
+    try:
+        old_ids = {str(o.get("id")) for o in _fetch_open_orders_safe(symbol) if o.get("id")}
+    except Exception:
+        old_ids = set()
+
+    checked = place_protection_orders_checked(symbol, side, amount, sl_prec, tp_prec, spot_mode)
+    if not checked["sl_ok"]:
+        print(f"⚠️ Sync trailing SL sur {symbol} abandonnée : nouveau SL non confirmé, anciennes protections conservées", flush=True)
         return False
-    place_protection_orders(symbol, side, amount, sl_prec, tp_prec, spot_mode)
+
+    new_ids = {str(x) for x in (checked.get("sl_order_id"), checked.get("tp_order_id")) if x}
+    dex_key = _dex_key_for_symbol(symbol)
+    params = {"dex": dex_key} if dex_key else {}
+    for oid in old_ids - new_ids:
+        try:
+            try:
+                call_with_429_retry(exchange.cancel_order, oid, symbol, params=params, max_retries=2, base_delay=3.0)
+            except TypeError:
+                call_with_429_retry(exchange.cancel_order, oid, symbol, max_retries=2, base_delay=3.0)
+        except Exception as e:
+            print(f"⚠️ Ancien ordre {oid} non annulé sur {symbol} : {e}", flush=True)
     return True
 
 
@@ -1781,6 +1918,27 @@ def place_limit_maker_entry(symbol, side, amount, price, dex_key, timeout_sec=No
     return False, price, 0.0, order_id
 
 
+def interpret_fill(filled_raw: float, position_contracts: float) -> tuple[float, bool]:
+    """Détermine la quantité réellement remplie, sans jamais la supposer.
+
+    Priorité à la quantité de l'ordre ; sinon à la position constatée sur
+    l'exchange. Sans preuve, le fill n'est pas confirmé.
+    """
+    try:
+        filled = float(filled_raw or 0.0)
+    except Exception:
+        filled = 0.0
+    if filled > 0:
+        return filled, True
+    try:
+        pos_amt = float(position_contracts or 0.0)
+    except Exception:
+        pos_amt = 0.0
+    if pos_amt > 0:
+        return pos_amt, True
+    return 0.0, False
+
+
 def execute_entry_order(symbol, side, amount, live_price, dex_key, spot_mode):
     if DRY_RUN:
         return True, live_price, amount, None, ""
@@ -1799,13 +1957,42 @@ def execute_entry_order(symbol, side, amount, live_price, dex_key, spot_mode):
     resp = call_with_429_retry(exchange.create_order, symbol, "market", order_side, amount, live_price, params=params)
     if not resp or (not resp.get("id") and not resp.get("info")):
         return False, live_price, 0.0, None, "Ordre market non confirmé"
-    avg = float(resp.get("average") or resp.get("price") or live_price)
+    order_id = resp.get("id")
+    avg = float(resp.get("average") or resp.get("price") or 0.0)
+    filled_raw = float(resp.get("filled") or 0.0)
+
+    # Vérification du fill : ordre relu, puis position constatée. Jamais supposé.
+    if filled_raw <= 0 and order_id:
+        for _attempt in range(3):
+            time.sleep(1.0)
+            try:
+                fetch_params = {"dex": dex_key} if dex_key else {}
+                fetched = call_with_429_retry(exchange.fetch_order, order_id, symbol, params=fetch_params, max_retries=1, base_delay=1.5)
+                filled_raw = float(fetched.get("filled") or 0.0)
+                fetched_avg = float(fetched.get("average") or fetched.get("price") or 0.0)
+                if fetched_avg > 0:
+                    avg = fetched_avg
+                if filled_raw > 0:
+                    break
+            except Exception:
+                continue
+
+    position_contracts = 0.0
+    position_entry = 0.0
+    if filled_raw <= 0:
+        live_pos = get_open_position(symbol, current_price=live_price, snapshot=None)
+        if live_pos:
+            position_contracts = float(live_pos.get("contracts") or 0.0)
+            position_entry = float(live_pos.get("entry_price") or 0.0)
+
+    filled, confirmed = interpret_fill(filled_raw, position_contracts)
+    if not confirmed:
+        return False, live_price, 0.0, order_id, "Fill non confirmé (ni ordre ni position constatés)"
     if avg <= 0:
-        avg = live_price
-    filled = float(resp.get("filled") or 0.0)
-    if filled <= 0:
-        filled = amount
-    return True, avg, filled, resp.get("id"), ""
+        avg = position_entry if position_entry > 0 else live_price
+    if filled < amount:
+        print(f"ℹ️ Fill partiel sur {symbol} : {filled} / {amount} demandé", flush=True)
+    return True, avg, filled, order_id, ""
 
 
 def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_bar_ts=None, balance_hint=None):
@@ -1860,6 +2047,19 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
                     save_daily_state()
                     return f"ℹ️ Position {symbol} déjà fermée sur Hyperliquid"
                 raise
+
+            # Vérification de la fermeture : la position doit avoir disparu.
+            still_open = get_open_position(symbol, current_price=price, snapshot=None)
+            if still_open and float(still_open.get("contracts") or 0.0) > 0:
+                fail_msg = (
+                    f"🚨 Fermeture NON confirmée sur {symbol} : position toujours ouverte "
+                    f"({float(still_open.get('contracts') or 0.0)} contrats). Protections replacées, nouvelle tentative au prochain cycle."
+                )
+                print(fail_msg, flush=True)
+                log_event(fail_msg, is_trade=True)
+                send_telegram_message(fail_msg)
+                ensure_position_protected(symbol, still_open)
+                return fail_msg
 
         net_real_pnl = real_pnl_usdc
         used_fee = 0.0
@@ -1938,6 +2138,14 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         print(error_msg, flush=True)
         log_event(error_msg, is_trade=True)
         send_telegram_message(error_msg)
+        # Les protections ont pu être annulées avant l'échec : on les replace.
+        if not DRY_RUN:
+            try:
+                remaining = get_open_position(symbol, current_price=price, snapshot=None)
+                if remaining and float(remaining.get("contracts") or 0.0) > 0:
+                    ensure_position_protected(symbol, remaining)
+            except Exception as protect_err:
+                print(f"⚠️ Re-protection impossible sur {symbol} : {protect_err}", flush=True)
         return error_msg
 
 
@@ -2061,6 +2269,7 @@ def open_position_with_side(
                 "trailing_active": False,
                 "initial_sl_price": sl_val,
                 "last_synced_sl": sl_val,
+                "tp_price": tp_val,
                 "source": "copy" if is_copy_trade else "scalping",
                 "copy_coin": copy_coin,
                 "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
@@ -2092,8 +2301,35 @@ def open_position_with_side(
 
         sl_val = _safe_price_precision(symbol, sl_calc)
         tp_val = _safe_price_precision(symbol, tp_calc)
-        prot_tags = place_protection_orders(symbol, chosen_side, active_amt, sl_val, tp_val, spot_mode)
+        checked = place_protection_orders_checked(symbol, chosen_side, active_amt, sl_val, tp_val, spot_mode)
+        prot_tags = checked["tags"]
         prot_txt = f" | Protections: {', '.join(prot_tags)}" if prot_tags else ""
+
+        if REQUIRE_EXCHANGE_SL and PLACE_EXCHANGE_SL_TP and not spot_mode and not checked["sl_ok"]:
+            # Fail-safe : pas de position sans SL exchange confirmé.
+            alert = f"🚨 {tag_copy}SL exchange non confirmé sur {symbol} : fermeture immédiate de la position"
+            print(alert, flush=True)
+            log_event(alert, is_trade=True)
+            send_telegram_message(alert)
+            with state_lock:
+                daily_trades += 1
+            emergency_pos = {
+                "side": chosen_side,
+                "contracts": active_amt,
+                "entry_price": avg_px,
+                "notional": active_amt * avg_px,
+            }
+            close_position(
+                symbol,
+                emergency_pos,
+                "SL exchange non confirmé (fermeture de sécurité)",
+                live_price,
+                0.0,
+                0.0,
+                current_bar_ts,
+                balance_hint=free_usdc,
+            )
+            return False, alert, free_usdc, total_open_positions, used_margin_usdc
 
         with state_lock:
             active_position_meta[symbol] = {
@@ -2107,6 +2343,7 @@ def open_position_with_side(
                 "trailing_active": False,
                 "initial_sl_price": sl_val,
                 "last_synced_sl": sl_val,
+                "tp_price": tp_val,
                 "source": "copy" if is_copy_trade else "scalping",
                 "copy_coin": copy_coin,
                 "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
