@@ -139,6 +139,22 @@ def test_near_miss_et_comptage():
     assert counts["win_rate_bas"] == 1
 
 
+def test_selection_union_pnl_et_roi():
+    # Une baleine (gros PnL, petit ROI) et un petit scalper (petit PnL, gros ROI) :
+    # l'union doit retenir les deux, là où le PnL seul écartait le scalper.
+    cands = [
+        {"address": "0xwhale", "month_pnl": 900000.0, "month_roi": 0.06},
+        {"address": "0xscalper", "month_pnl": 800.0, "month_roi": 0.85},
+        {"address": "0xmid", "month_pnl": 5000.0, "month_roi": 0.10},
+    ]
+    selected = hs._select_candidates(cands, 2)
+    assert {c["address"] for c in selected} == {"0xwhale", "0xscalper"}
+
+
+def test_plafond_compte_desactive_par_defaut():
+    assert hs.MAX_ACCOUNT_VALUE == 0
+
+
 def test_cibles_precedentes_conservees(tmp_path, monkeypatch):
     out = tmp_path / "best_trader.json"
     out.write_text('{"best_gold": {"address": "0xold"}, "best_btc": null}')

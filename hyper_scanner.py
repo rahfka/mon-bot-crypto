@@ -22,14 +22,22 @@ DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "").strip()
 OUTPUT_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
 
 MIN_ACCOUNT_VALUE = float(os.getenv("SCAN_MIN_ACCOUNT_USD", "5000"))
-MAX_ACCOUNT_VALUE = float(os.getenv("SCAN_MAX_ACCOUNT_USD", "10000000"))
+# Pas de plafond de taille de compte par défaut : le diagnostic du 2026-12-15
+# a montré que le plafond de 10 M$ rejetait 42 des 120 candidats (les plus
+# gros PnL du leaderboard sont des comptes énormes). La pertinence d'un trader
+# est jugée par la spécialité et les métriques par trade, pas par sa taille ;
+# le sizing de copie est proportionnel. SCAN_MAX_ACCOUNT_USD > 0 réactive un plafond.
+MAX_ACCOUNT_VALUE = float(os.getenv("SCAN_MAX_ACCOUNT_USD", "0"))
 MAX_TRADES_PER_DAY = float(os.getenv("SCAN_MAX_TRADES_PER_DAY", "45"))
 MAX_LEVERAGE = float(os.getenv("SCAN_MAX_LEVERAGE", "15"))
 MIN_WIN_RATE = float(os.getenv("SCAN_MIN_WIN_RATE", "0.50"))
-MIN_WEEK_PNL = float(os.getenv("SCAN_MIN_WEEK_PNL", "200"))
-MIN_MONTH_PNL = float(os.getenv("SCAN_MIN_MONTH_PNL", "1000"))
+# Planchers PnL abaissés : en valeur absolue, ils excluaient les petits
+# scalpers spécialisés (un compte de 20 k$ qui gagne 800 $/mois est excellent
+# mais passait sous les 1 000 $). Le ROI mensuel reste le garde-fou qualité.
+MIN_WEEK_PNL = float(os.getenv("SCAN_MIN_WEEK_PNL", "50"))
+MIN_MONTH_PNL = float(os.getenv("SCAN_MIN_MONTH_PNL", "250"))
 MIN_MONTH_ROI = float(os.getenv("SCAN_MIN_MONTH_ROI", "0.05"))
-TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "120"))
+TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "250"))
 
 # Critères « vrai scalper » : trades complets reconstruits depuis les fills,
 # jamais de métriques par fill.
@@ -375,7 +383,7 @@ def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict, 
         account_value = float(margin.get("accountValue") or 0.0)
         total_ntl_pos = float(margin.get("totalNtlPos") or 0.0)
 
-        if not (MIN_ACCOUNT_VALUE <= account_value <= MAX_ACCOUNT_VALUE):
+        if account_value < MIN_ACCOUNT_VALUE or (MAX_ACCOUNT_VALUE > 0 and account_value > MAX_ACCOUNT_VALUE):
             return _wallet_failure(address, "compte_hors_plage")
 
         current_leverage = (total_ntl_pos / account_value) if account_value > 0 else 0.0
@@ -428,6 +436,31 @@ def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict, 
         return _wallet_failure(address, "erreur_api")
 
 
+def _select_candidates(candidates: list, top_n: int) -> list:
+    """Union de deux classements : PnL mensuel absolu et ROI mensuel.
+
+    Un classement par PnL absolu seul ne retient que des baleines
+    multi-actifs ; les scalpers spécialisés (petits comptes, ROI élevé)
+    n'entrent jamais dans l'entonnoir. Diagnostic du 2026-12-15 : sur les
+    120 candidats par PnL, 73 avaient moins de 20 trades or complets et 42
+    étaient rejetés par le plafond de taille de compte — aucun n'atteignait
+    les critères de qualification.
+    """
+    by_pnl = sorted(candidates, key=lambda x: x["month_pnl"], reverse=True)
+    by_roi = sorted(candidates, key=lambda x: x["month_roi"], reverse=True)
+    half = max(top_n // 2, 1)
+    seen: set = set()
+    selected: list = []
+    for cand in by_pnl[:half] + by_roi[:half] + by_pnl[half:] + by_roi[half:]:
+        if cand["address"] in seen:
+            continue
+        seen.add(cand["address"])
+        selected.append(cand)
+        if len(selected) >= top_n:
+            break
+    return selected
+
+
 def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
     rows = fetch_leaderboard()
     candidates = []
@@ -446,9 +479,8 @@ def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
         ):
             candidates.append({"address": addr, **m})
 
-    candidates.sort(key=lambda x: x["month_pnl"], reverse=True)
     prefiltered = len(candidates)
-    candidates = candidates[:top_n_candidates]
+    candidates = _select_candidates(candidates, top_n_candidates)
 
     print(
         f"[SCAN DIAG] Leaderboard: {len(rows)} lignes, {prefiltered} après pré-filtre "
