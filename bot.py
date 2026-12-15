@@ -56,24 +56,24 @@ BRAIN_TOKEN = (
 )
 
 # --- CONFIGURATION COPY-TRADING ON-CHAIN ---
-COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "true").lower() == "true"
+COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() == "true"
 COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "10.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
 
-# --- 1 SEUL TRADE À LA FOIS + CALIBRAGE TAILLE & LEVIER ---
-LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "20"))
-PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "1.0"))
+# --- SCALPING CONTINU : PETITS GAINS FRÉQUENTS NETS DE FRAIS ---
+LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "12"))
+PAIR_SLEEP_SECONDS = float(os.environ.get("PAIR_SLEEP_SECONDS", "0.6"))
 USE_TICKER_ON_OPEN_POS = os.environ.get("USE_TICKER_ON_OPEN_POS", "true").lower() == "true"
-MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0010"))
+MARKET_SLIPPAGE = float(os.environ.get("MARKET_SLIPPAGE", "0.0008"))
 PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() == "true"
 
 MAX_LEVERAGE = int(os.environ.get("MAX_LEVERAGE", os.environ.get("LEVERAGE", "40")))
 LEVERAGE = MAX_LEVERAGE
 USE_FULL_CAPITAL = os.environ.get("USE_FULL_CAPITAL", "false").lower() == "true"
-MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "60.0"))
-MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "450.0"))
-UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "300.0"))
+MAX_MARGIN_USAGE_PCT = float(os.environ.get("MAX_MARGIN_USAGE_PCT", "65.0"))
+MAX_OPEN_NOTIONAL_USDC = float(os.environ.get("MAX_OPEN_NOTIONAL_USDC", "350.0"))
+UNIFORM_NOTIONAL = float(os.environ.get("UNIFORM_NOTIONAL", "250.0"))
 
 MAX_POSITIONS_PER_SYMBOL = 1
 MAX_TOTAL_POSITIONS = 1
@@ -91,25 +91,25 @@ CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "f
 GOLD_NOTIONAL = float(os.environ.get("GOLD_NOTIONAL", str(UNIFORM_NOTIONAL)))
 BTC_NOTIONAL = float(os.environ.get("BTC_NOTIONAL", str(UNIFORM_NOTIONAL)))
 
-# Anti-mitraillage
+# Rythme de scalping : réactif sans mitraillage sur la même bougie
 IMMEDIATE_REENTRY_ON_CLOSE = os.environ.get("IMMEDIATE_REENTRY_ON_CLOSE", "false").lower() == "true"
-COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "90"))
+COOLDOWN_SECONDS_AFTER_CLOSE = int(os.environ.get("COOLDOWN_SECONDS_AFTER_CLOSE", "30"))
 ALWAYS_TRADE_ON_CLOSE = False
 SOFT_ENTRY_MODE = os.environ.get("SOFT_ENTRY_MODE", "true").lower() == "true"
-MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "16.0"))
+MIN_ADX_ENTRY = float(os.environ.get("MIN_ADX_ENTRY", "14.0"))
 
-# --- PROTECTION DES GAINS + COUPE-PERTE STRICT ---
-MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "2.00"))
-TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.35"))
-TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.25"))
-MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.80"))
-MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.45"))
+# --- GESTION DU RISQUE & VERROUILLAGE DES PETITS GAINS NETS ---
+MAX_LOSS_PER_TRADE_USDC = float(os.environ.get("MAX_LOSS_PER_TRADE_USDC", "1.25"))
+TRAILING_CALLBACK_USDC = float(os.environ.get("TRAILING_CALLBACK_USDC", "0.18"))
+TRAILING_EXTRA_OVER_FEES_USDC = float(os.environ.get("TRAILING_EXTRA_OVER_FEES_USDC", "0.15"))
+MIN_TRAILING_ACTIVATION_NET_USDC = float(os.environ.get("MIN_TRAILING_ACTIVATION_NET_USDC", "0.45"))
+MIN_NET_PROFIT_EXIT_USDC = float(os.environ.get("MIN_NET_PROFIT_EXIT_USDC", "0.25"))
 
-STAGNATION_MAX_BARS = int(os.environ.get("STAGNATION_MAX_BARS", "8"))
-MIN_MOVE_RATIO_FOR_STAGNATION = float(os.environ.get("MIN_MOVE_RATIO_FOR_STAGNATION", "0.0008"))
+STAGNATION_MAX_BARS = int(os.environ.get("STAGNATION_MAX_BARS", "5"))
+MIN_MOVE_RATIO_FOR_STAGNATION = float(os.environ.get("MIN_MOVE_RATIO_FOR_STAGNATION", "0.0006"))
 
 USE_MAKER_ENTRY = os.environ.get("USE_MAKER_ENTRY", "false").lower() == "true"
-MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "6.0"))
+MAKER_ENTRY_TIMEOUT_SEC = float(os.environ.get("MAKER_ENTRY_TIMEOUT_SEC", "5.0"))
 MAKER_ENTRY_OFFSET_PCT = float(os.environ.get("MAKER_ENTRY_OFFSET_PCT", "0.00002"))
 MAKER_FALLBACK_MARKET = os.environ.get("MAKER_FALLBACK_MARKET", "true").lower() == "true"
 
@@ -118,11 +118,11 @@ MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ERROR_BACKOFF_SEC = int(os.environ.get("ERROR_BACKOFF_SEC", "300"))
 
 SCALP_BASE_TF = os.environ.get("SCALP_BASE_TF", "5m").strip() or "5m"
-SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "30m").strip() or "30m"
-DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "10"))
-DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "1.20"))
-DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "2.40"))
-DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.70"))
+SCALP_HTF_TF = os.environ.get("SCALP_HTF_TF", "15m").strip() or "15m"
+DEFAULT_MAX_HOLD_BARS = int(os.environ.get("DEFAULT_MAX_HOLD_BARS", "7"))
+DEFAULT_ATR_SL_MULT = float(os.environ.get("DEFAULT_ATR_SL_MULT", "0.95"))
+DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "1.85"))
+DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.55"))
 DEFAULT_COOLDOWN_BARS = max(1, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "1")))
 
 MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
@@ -164,7 +164,7 @@ class ScalpingPairConfig:
     utc_start_hour: int
     utc_end_hour: int
     taker_fee: float = 0.00045
-    slippage_pct: float = 0.0005
+    slippage_pct: float = 0.0004
     min_hold_bars: int = 0
     enabled: bool = True
 
@@ -186,7 +186,7 @@ def _make_pair_cfg(
     min_notional: float | None = None,
     leverage: int | None = None,
     taker_fee: float = 0.00045,
-    slippage_pct: float = 0.0005,
+    slippage_pct: float = 0.0004,
     min_hold_bars: int = 0,
     enabled: bool = True,
 ) -> ScalpingPairConfig:
@@ -206,8 +206,8 @@ def _make_pair_cfg(
         min_notional=min_notional_val,
         atr_sl_mult=atr_sl_mult,
         atr_tp_mult=atr_tp_mult,
-        trailing_dist_mult=max(0.25, trailing_dist_mult),
-        fee_buffer_pct=max(0.0012, fee_buffer_pct),
+        trailing_dist_mult=max(0.20, trailing_dist_mult),
+        fee_buffer_pct=max(0.0010, fee_buffer_pct),
         cooldown_bars=max(1, cooldown_bars),
         max_hold_bars=max(3, max_hold_bars),
         utc_start_hour=utc_start_hour,
@@ -225,10 +225,10 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         asset_class="gold",
         base_tf=SCALP_BASE_TF,
         htf_tf=SCALP_HTF_TF,
-        atr_sl_mult=max(1.20, DEFAULT_ATR_SL_MULT),
-        atr_tp_mult=max(2.40, DEFAULT_ATR_TP_MULT),
-        trailing_dist_mult=max(0.70, DEFAULT_TRAILING_DIST_MULT),
-        fee_buffer_pct=0.0020,
+        atr_sl_mult=DEFAULT_ATR_SL_MULT,
+        atr_tp_mult=DEFAULT_ATR_TP_MULT,
+        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+        fee_buffer_pct=0.0018,
         cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=0,
@@ -236,7 +236,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         min_hold_bars=0,
         target_notional=GOLD_NOTIONAL,
         min_notional=15.0,
-        slippage_pct=0.00050,
+        slippage_pct=0.00045,
         enabled=ENABLE_GOLD,
     ),
     BTC_SYMBOL_KEY: _make_pair_cfg(
@@ -247,7 +247,7 @@ PAIR_CONFIGS: dict[str, ScalpingPairConfig] = {
         atr_sl_mult=DEFAULT_ATR_SL_MULT,
         atr_tp_mult=DEFAULT_ATR_TP_MULT,
         trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
-        fee_buffer_pct=0.0015,
+        fee_buffer_pct=0.0014,
         cooldown_bars=DEFAULT_COOLDOWN_BARS,
         max_hold_bars=DEFAULT_MAX_HOLD_BARS,
         utc_start_hour=0,
@@ -1181,16 +1181,16 @@ def compute_scalping_indicators(df_base: pd.DataFrame, df_htf: pd.DataFrame, cfg
         long_cond = (
             trend_ok
             & (df["HTF_BULL_SAFE"] >= 0.5)
-            & (df["EMA_9"] >= df["EMA_21"])
-            & (df["close"] >= df["EMA_9"] * 0.999)
-            & (df["RSI_7"].between(38.0, 68.0))
+            & (df["EMA_9"] >= df["EMA_21"] * 0.9995)
+            & (df["close"] >= df["EMA_9"] * 0.9985)
+            & (df["RSI_7"].between(34.0, 72.0))
         )
         short_cond = (
             trend_ok
             & (df["HTF_BEAR_SAFE"] >= 0.5)
-            & (df["EMA_9"] <= df["EMA_21"])
-            & (df["close"] <= df["EMA_9"] * 1.001)
-            & (df["RSI_7"].between(32.0, 62.0))
+            & (df["EMA_9"] <= df["EMA_21"] * 1.0005)
+            & (df["close"] <= df["EMA_9"] * 1.0015)
+            & (df["RSI_7"].between(28.0, 66.0))
         )
         df["LONG_SETUP"] = long_cond & (~short_cond | (df["EMA_9"] >= df["EMA_21"]))
         df["SHORT_SETUP"] = short_cond & (~df["LONG_SETUP"])
@@ -1254,7 +1254,7 @@ def fetch_real_close_pnl(symbol, fallback_pnl):
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         return fallback_pnl, 0.0
     try:
-        time.sleep(0.8)
+        time.sleep(0.6)
         dex_key = _dex_key_for_symbol(symbol)
         params = {"dex": dex_key} if dex_key else {}
         try:
@@ -1442,7 +1442,7 @@ def fetch_positions_snapshot():
         ensure_markets_loaded()
         for idx, (dex_key, syms) in enumerate(groups.items()):
             if idx > 0:
-                time.sleep(0.5)
+                time.sleep(0.4)
             params = {"dex": dex_key} if dex_key else {}
             positions = call_with_429_retry(
                 exchange.fetch_positions,
@@ -2139,8 +2139,8 @@ def execute_copy_trading_cycle(
                     live_price=px_live,
                     eff_leverage=eff_lev,
                     spot_mode=False,
-                    sl_dist_ratio=0.015,
-                    tp_dist_ratio=0.030,
+                    sl_dist_ratio=0.012,
+                    tp_dist_ratio=0.024,
                     current_bar_ts=now_bar_ts,
                     free_usdc=free_usdc,
                     used_margin_usdc=used_margin_usdc,
@@ -2236,7 +2236,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         df_base = pd.DataFrame(ohlcv_base, columns=["timestamp", "open", "high", "low", "close", "volume"])
 
-        time.sleep(0.25)
+        time.sleep(0.2)
         ohlcv_htf = _fetch_ohlcv_safe(symbol, timeframe=cfg.htf_tf, limit=cfg.htf_ema_period + 20, dex_key=dex_key)
         if not ohlcv_htf or len(ohlcv_htf) < 3:
             df_htf = df_base.copy()
@@ -2252,7 +2252,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
         live_price = get_current_price(symbol, forming_close, fetch_ticker_allowed=True if has_open_pos else False)
 
-        atr = float(closed["ATR_14"]) if pd.notna(closed["ATR_14"]) and float(closed["ATR_14"]) > 0 else max(closed_price * 0.0015, 0.01)
+        atr = float(closed["ATR_14"]) if pd.notna(closed["ATR_14"]) and float(closed["ATR_14"]) > 0 else max(closed_price * 0.0012, 0.01)
         rsi7 = float(closed["RSI_7"]) if pd.notna(closed["RSI_7"]) else 50.0
         adx = float(closed["ADX_14"]) if pd.notna(closed["ADX_14"]) else 0.0
         vol_ratio = float(closed["VOL_RATIO"]) if pd.notna(closed["VOL_RATIO"]) else 1.0
@@ -2698,7 +2698,7 @@ def bot_loop():
                 daily_start_equity = total_eq
 
         equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
-        time.sleep(0.4)
+        time.sleep(0.3)
         positions_snapshot = fetch_positions_snapshot()
         total_open_positions = len(positions_snapshot)
         used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
