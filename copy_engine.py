@@ -8,7 +8,7 @@ import requests
 
 HL_INFO_URL = os.environ.get("HL_INFO_URL", "https://api.hyperliquid.xyz/info").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
-COPY_CACHE_TTL_SEC = float(os.environ.get("COPY_CACHE_TTL_SEC", "20.0"))
+COPY_CACHE_TTL_SEC = float(os.environ.get("COPY_CACHE_TTL_SEC", "15.0"))
 
 _CACHE: dict[str, Any] = {
     "ts": 0.0,
