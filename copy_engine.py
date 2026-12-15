@@ -1,295 +1,230 @@
 import json
 import os
 import time
+from typing import Any
+
+import pandas as pd
 import requests
 
-HL_INFO_URL = os.getenv("HL_INFO_URL", "https://api.hyperliquid.xyz/info").strip()
-BEST_TRADER_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
-COPY_TARGET_ADDRESS_ENV = os.getenv("COPY_TARGET_ADDRESS", "").strip()
-COPY_RISK_MULTIPLIER = float(os.getenv("COPY_RISK_MULTIPLIER", "1.0"))
-COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "10.0"))
-COPY_USE_FULL_CAPITAL = os.getenv("COPY_USE_FULL_CAPITAL", "true").lower() == "true"
+HL_INFO_URL = os.environ.get("HL_INFO_URL", "https://api.hyperliquid.xyz/info").strip()
+BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
+COPY_CACHE_TTL_SEC = float(os.environ.get("COPY_CACHE_TTL_SEC", "20.0"))
 
-IGNORED_COINS = {
-    c.strip().upper()
-    for c in os.getenv("COPY_IGNORED_COINS", "10142").split(",")
-    if c.strip()
+_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "data": None,
 }
 
 
-def is_ignored_or_spot_coin(coin: str) -> bool:
-    c = str(coin or "").strip().upper()
-    if not c:
-        return True
-    if c in IGNORED_COINS:
-        return True
-    if c.startswith("@") or c.isdigit() or c.startswith("ASSET="):
-        return True
-    if "/" in c and ":USDC" not in c and ":USD" not in c:
-        return True
-    return False
+def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    return int(ts.weekday()) >= 5
 
 
 def is_gold_coin(coin: str) -> bool:
-    c = str(coin or "").upper()
-    base = c.split(":")[-1].split("/")[0].split("-")[0]
-    return any(k in base for k in ("GOLD", "XAU", "PAXG", "XAUT"))
+    c = str(coin or "").strip().upper()
+    if not c:
+        return False
+    return any(k in c for k in ("GOLD", "XAU", "PAXG", "XAUT"))
 
 
 def is_btc_coin(coin: str) -> bool:
-    c = str(coin or "").upper()
-    base = c.split(":")[-1].split("/")[0].split("-")[0]
-    return base in ("BTC", "WBTC")
+    c = str(coin or "").strip().upper()
+    if not c:
+        return False
+    return c == "BTC" or c.startswith("BTC-") or c.startswith("BTC/") or c.endswith(":BTC")
 
 
-def is_gold_or_btc_coin(coin: str) -> bool:
-    return is_gold_coin(coin) or is_btc_coin(coin)
+def is_coin_allowed_for_schedule(coin: str, now_utc: pd.Timestamp | None = None) -> bool:
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    if is_weekend_utc(ts):
+        return is_btc_coin(coin)
+    return is_gold_coin(coin)
 
 
-def _hl_post(payload: dict, timeout: int = 12):
+def load_best_trader_payload() -> dict[str, Any]:
+    if not BEST_TRADER_FILE or not os.path.exists(BEST_TRADER_FILE):
+        return {}
+    try:
+        with open(BEST_TRADER_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_target_trader_for_asset(allowed_asset: str, now_utc: pd.Timestamp | None = None) -> dict[str, Any] | None:
+    payload = load_best_trader_payload()
+    if not payload:
+        return None
+
+    weekend = is_weekend_utc(now_utc)
+    mode = str(allowed_asset or ("BTC_ONLY" if weekend else "GOLD_ONLY")).upper()
+
+    if weekend or "BTC" in mode:
+        cand = payload.get("best_btc") or payload.get("best_trader")
+    else:
+        cand = payload.get("best_gold") or payload.get("best_trader")
+
+    if isinstance(cand, dict) and cand.get("address"):
+        return cand
+    return None
+
+
+def _hl_post(payload: dict[str, Any], timeout: float = 8.0) -> Any:
     resp = requests.post(HL_INFO_URL, json=payload, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
 
 
-def _list_perp_dexs() -> list[str]:
-    dex_names: list[str] = []
-    try:
-        raw_dexs = _hl_post({"type": "perpDexs"}, timeout=8)
-        if isinstance(raw_dexs, list):
-            for item in raw_dexs:
-                name = ""
-                if isinstance(item, str):
-                    name = item.strip()
-                elif isinstance(item, dict):
-                    name = str(item.get("name") or item.get("dex") or "").strip()
-                if name and name not in dex_names:
-                    dex_names.append(name)
-    except Exception:
-        pass
-    return dex_names
+def fetch_wallet_state(address: str) -> dict[str, Any]:
+    addr = str(address or "").strip()
+    if not addr:
+        return {"account_value": 0.0, "positions": []}
 
+    now_s = time.time()
+    cache_key = f"state:{addr.lower()}"
+    cached = _CACHE.get("data")
+    if cached and cached.get("key") == cache_key and (now_s - float(_CACHE.get("ts") or 0.0)) < COPY_CACHE_TTL_SEC:
+        return dict(cached.get("value") or {})
 
-def load_target_trader_for_asset(asset_mode: str = "GOLD_OR_BTC") -> dict | None:
-    """
-    Charge le wallet cible depuis COPY_TARGET_ADDRESS ou best_trader.json.
-    """
-    if COPY_TARGET_ADDRESS_ENV:
-        return {
-            "address": COPY_TARGET_ADDRESS_ENV,
-            "specialty": asset_mode or "GOLD_OR_BTC",
-        }
-    try:
-        if os.path.exists(BEST_TRADER_FILE):
-            with open(BEST_TRADER_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                if isinstance(data.get("best_trader"), dict) and data["best_trader"].get("address"):
-                    return data["best_trader"]
-                for k in ("best_gold", "best_btc"):
-                    chosen = data.get(k)
-                    if isinstance(chosen, dict) and chosen.get("address"):
-                        return chosen
-            elif isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
-                if data[0].get("address"):
-                    return data[0]
-    except Exception:
-        pass
-    return None
+    positions_out: list[dict[str, Any]] = []
+    account_value = 0.0
 
-
-def _extract_positions_from_state(state: dict, positions_out: dict) -> float:
-    if not isinstance(state, dict):
-        return 0.0
-    margin = state.get("marginSummary") or state.get("crossMarginSummary") or {}
-    equity = float(margin.get("accountValue") or 0.0)
-
-    for ap in state.get("assetPositions") or []:
-        pos = (ap or {}).get("position") or {}
-        coin = str(pos.get("coin") or "").strip().upper()
-        szi = float(pos.get("szi") or 0.0)
-        if not coin or szi == 0.0:
-            continue
-        if is_ignored_or_spot_coin(coin):
-            continue
-        if not is_gold_or_btc_coin(coin):
-            continue
-        entry_px = float(pos.get("entryPx") or 0.0)
-        pos_val = abs(float(pos.get("positionValue") or (abs(szi) * entry_px)))
-        positions_out[coin] = {
-            "coin": coin,
-            "side": "long" if szi > 0 else "short",
-            "size": szi,
-            "entry_px": entry_px,
-            "notional": pos_val,
-        }
-    return equity
-
-
-def fetch_wallet_positions_and_equity(address: str) -> tuple[float, dict]:
-    positions = {}
-    main_state = _hl_post({"type": "clearinghouseState", "user": address}, timeout=12)
-    equity = _extract_positions_from_state(main_state, positions)
-
-    for dex_name in _list_perp_dexs():
+    for dex_name in ("", "xyz"):
+        body: dict[str, Any] = {"type": "clearinghouseState", "user": addr}
+        if dex_name:
+            body["dex"] = dex_name
         try:
-            sub_state = _hl_post(
-                {"type": "clearinghouseState", "user": address, "dex": dex_name},
-                timeout=8,
-            )
-            sub_eq = _extract_positions_from_state(sub_state, positions)
-            if equity <= 0 and sub_eq > 0:
-                equity = sub_eq
+            raw = _hl_post(body)
         except Exception:
             continue
-
-    return equity, positions
-
-
-def fetch_all_mids() -> dict:
-    mids = {}
-    try:
-        raw = _hl_post({"type": "allMids"}, timeout=10)
-        if isinstance(raw, dict):
-            for k, v in raw.items():
-                try:
-                    mids[str(k).strip().upper()] = float(v)
-                except Exception:
-                    continue
-    except Exception:
-        pass
-
-    for dex_name in _list_perp_dexs():
-        try:
-            sub_raw = _hl_post({"type": "allMids", "dex": dex_name}, timeout=8)
-            if isinstance(sub_raw, dict):
-                for k, v in sub_raw.items():
-                    try:
-                        mids[str(k).strip().upper()] = float(v)
-                    except Exception:
-                        continue
-        except Exception:
+        if not isinstance(raw, dict):
             continue
 
-    return mids
+        margin_sum = raw.get("marginSummary") or raw.get("crossMarginSummary") or {}
+        try:
+            av = float(margin_sum.get("accountValue") or 0.0)
+            if av > account_value:
+                account_value = av
+        except Exception:
+            pass
 
+        for item in raw.get("assetPositions") or []:
+            pos = (item.get("position") if isinstance(item, dict) else None) or {}
+            coin = str(pos.get("coin") or "").strip().upper()
+            try:
+                szi = float(pos.get("szi") or 0.0)
+            except Exception:
+                szi = 0.0
+            if not coin or abs(szi) <= 0:
+                continue
 
-def normalize_coin_key(symbol_or_coin: str) -> str:
-    base = str(symbol_or_coin or "").split("/")[0].strip().upper()
-    return base
+            side = "long" if szi > 0 else "short"
+            size_abs = abs(szi)
+            try:
+                entry_px = float(pos.get("entryPx") or 0.0)
+            except Exception:
+                entry_px = 0.0
+            try:
+                pos_val = abs(float(pos.get("positionValue") or (size_abs * entry_px)))
+            except Exception:
+                pos_val = size_abs * entry_px
+            ref_px = (pos_val / size_abs) if size_abs > 0 and pos_val > 0 else entry_px
+
+            lev_obj = pos.get("leverage") or {}
+            try:
+                lev_val = float(lev_obj.get("value") or 1.0)
+            except Exception:
+                lev_val = 1.0
+
+            positions_out.append({
+                "coin": coin,
+                "side": side,
+                "szi": szi,
+                "size": size_abs,
+                "entry_price": entry_px,
+                "reference_price": ref_px,
+                "notional": pos_val,
+                "leverage": max(1.0, lev_val),
+                "dex": dex_name,
+            })
+
+    result = {"account_value": account_value, "positions": positions_out}
+    _CACHE["ts"] = now_s
+    _CACHE["data"] = {"key": cache_key, "value": result}
+    return result
 
 
 def compute_copy_targets(
     my_equity_usdc: float,
-    max_leverage_cap: float,
-    max_notional_cap: float,
-    allowed_asset: str = "GOLD_OR_BTC",
+    max_leverage_cap: float = 40.0,
+    max_notional_cap: float = 0.0,
+    allowed_asset: str | None = None,
     target_address: str | None = None,
-    any_asset: bool | None = None,
-) -> dict:
-    """
-    Calcule les cibles de copy-trading sur GOLD ou BTC uniquement.
-    Si COPY_USE_FULL_CAPITAL est actif, dimensionne la position unique
-    sur la totalité du capital disponible x levier max (borné par max_notional_cap si > 0).
-    """
-    trader_info = load_target_trader_for_asset(allowed_asset)
-    addr = (target_address or (trader_info or {}).get("address") or "").strip()
+    any_asset: bool = False,
+) -> dict[str, Any]:
+    now_utc = pd.Timestamp.now("UTC")
+    weekend = is_weekend_utc(now_utc)
+    effective_mode = "BTC_ONLY" if weekend else "GOLD_ONLY"
+
+    trader_info = load_target_trader_for_asset(effective_mode, now_utc=now_utc)
+    addr = str(target_address or (trader_info or {}).get("address") or "").strip()
     if not addr:
         return {
             "ok": False,
-            "reason": "Aucun trader cible configuré dans best_trader.json ou COPY_TARGET_ADDRESS",
-            "target_address": None,
-            "trader_info": None,
+            "reason": f"Aucun wallet cible configuré pour {effective_mode}",
+            "target_address": "",
+            "trader_info": trader_info,
+            "targets": {},
             "raw_positions_count": 0,
             "raw_coins": [],
-            "targets": {},
         }
 
-    if my_equity_usdc <= 0:
+    state = fetch_wallet_state(addr)
+    raw_positions = state.get("positions") or []
+    filtered_positions = [
+        p for p in raw_positions
+        if is_coin_allowed_for_schedule(p.get("coin") or "", now_utc=now_utc)
+    ]
+
+    raw_coins = [str(p.get("coin") or "") for p in filtered_positions if p.get("coin")]
+    if not filtered_positions:
         return {
             "ok": False,
-            "reason": "Capital personnel nul ou indisponible",
+            "reason": f"Aucune position {effective_mode} ouverte sur le wallet suivi",
             "target_address": addr,
             "trader_info": trader_info,
+            "targets": {},
             "raw_positions_count": 0,
             "raw_coins": [],
-            "targets": {},
         }
 
-    target_equity, target_positions = fetch_wallet_positions_and_equity(addr)
-    raw_coins = list(target_positions.keys())
-    if target_equity <= 0:
-        return {
-            "ok": False,
-            "reason": f"Capital du trader {addr[:10]}... indisponible",
-            "target_address": addr,
-            "trader_info": trader_info,
-            "raw_positions_count": len(target_positions),
-            "raw_coins": raw_coins,
-            "targets": {},
-        }
+    p = filtered_positions[0]
+    coin = str(p.get("coin") or "").upper()
+    side = str(p.get("side") or "long")
+    ref_px = float(p.get("reference_price") or p.get("entry_price") or 0.0)
+    target_lev = min(float(max_leverage_cap or 40.0), max(1.0, float(p.get("leverage") or max_leverage_cap or 40.0)))
+    desired_notional = max(0.0, float(my_equity_usdc or 0.0)) * target_lev * 0.90
+    if max_notional_cap and max_notional_cap > 0:
+        desired_notional = min(desired_notional, float(max_notional_cap))
 
-    mids = fetch_all_mids()
-    targets = {}
-    lev_cap = max(float(max_leverage_cap or 1.0), 1.0)
-
-    for coin, p in target_positions.items():
-        if is_ignored_or_spot_coin(coin) or not is_gold_or_btc_coin(coin):
-            continue
-
-        px = float(p.get("entry_px") or 0.0)
-        base_coin = coin.split(":")[-1]
-        if coin in mids and mids[coin] > 0:
-            px = mids[coin]
-        elif base_coin in mids and mids[base_coin] > 0:
-            px = mids[base_coin]
-        if px <= 0:
-            continue
-
-        notional_target = float(p.get("notional") or (abs(float(p["size"])) * px))
-        signed_notional_target = notional_target if float(p["size"]) > 0 else -notional_target
-        weight = signed_notional_target / target_equity
-        side = "long" if float(p["size"]) > 0 else "short"
-
-        if COPY_USE_FULL_CAPITAL:
-            desired_notional = my_equity_usdc * lev_cap * max(COPY_RISK_MULTIPLIER, 0.1)
-        else:
-            scaled_weight = weight * COPY_RISK_MULTIPLIER
-            capped_weight = max(-lev_cap, min(lev_cap, scaled_weight))
-            desired_notional = abs(my_equity_usdc * capped_weight)
-
-        if max_notional_cap and max_notional_cap > 0:
-            desired_notional = min(desired_notional, float(max_notional_cap))
-
-        if desired_notional < COPY_MIN_ORDER_USDC:
-            continue
-
-        desired_contracts = desired_notional / px
-        asset_tag = "GOLD" if is_gold_coin(coin) else "BTC"
-
-        targets[coin] = {
+    targets = {
+        coin: {
             "coin": coin,
-            "asset_mode": asset_tag,
             "side": side,
-            "target_weight_pct": round(weight * 100.0, 2),
-            "my_weight_pct": round((desired_notional / my_equity_usdc) * 100.0, 2),
-            "desired_notional_usdc": round(desired_notional, 2),
-            "desired_contracts": desired_contracts,
-            "reference_price": px,
-            "target_equity": round(target_equity, 2),
-            "ts": int(time.time()),
+            "reference_price": ref_px,
+            "desired_notional": round(desired_notional, 2),
+            "leverage": target_lev,
         }
+    }
 
     return {
         "ok": True,
-        "reason": "OK",
+        "reason": "",
         "target_address": addr,
         "trader_info": trader_info,
-        "target_equity": round(target_equity, 2),
-        "raw_positions_count": len(target_positions),
-        "raw_coins": raw_coins,
         "targets": targets,
+        "raw_positions_count": len(filtered_positions),
+        "raw_coins": raw_coins,
     }
-
-
-load_target_trader_info = load_target_trader_for_asset
