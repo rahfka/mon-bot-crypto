@@ -25,3 +25,13 @@ services:
         value: "5"
       - key: MAX_DAILY_TRADES
         value: "20"
+      - key: COPY_MAX_LEVERAGE
+        value: "10"
+      - key: COPY_RISK_PCT_PER_TRADE
+        value: "1.0"
+      - key: COPY_SL_PCT
+        value: "0.5"
+      - key: COPY_MAX_ENTRY_DEVIATION_PCT
+        value: "0.25"
+      - key: COPY_EXIT_CONFIRMATIONS
+        value: "2"

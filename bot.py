@@ -14,9 +14,13 @@ from flask import Flask, Response, jsonify, render_template_string, request
 
 from copy_engine import (
     compute_copy_targets,
+    compute_risk_notional,
+    entry_deviation_pct,
+    exit_confirmation_step,
     is_btc_coin,
     is_gold_coin,
     load_target_trader_for_asset,
+    normalize_coin,
 )
 
 app = Flask(__name__)
@@ -61,6 +65,14 @@ COPY_TRADING_ENABLED = os.environ.get("COPY_TRADING_ENABLED", "false").lower() =
 COPY_MIN_DELTA_USDC = float(os.environ.get("COPY_MIN_DELTA_USDC", "10.0"))
 COPY_OVERRIDE_TARGET = os.environ.get("COPY_TARGET_ADDRESS", "").strip()
 BEST_TRADER_FILE = os.environ.get("BEST_TRADER_FILE", "best_trader.json").strip()
+# Garde-fous copy (PR Copy fidèle) : risque par trade, levier plafonné,
+# refus d'entrée si le prix a trop bougé depuis l'entrée du trader,
+# sortie synchronisée après N confirmations d'absence/retournement.
+COPY_MAX_LEVERAGE = int(os.environ.get("COPY_MAX_LEVERAGE", "10"))
+COPY_RISK_PCT_PER_TRADE = float(os.environ.get("COPY_RISK_PCT_PER_TRADE", "1.0"))
+COPY_SL_PCT = float(os.environ.get("COPY_SL_PCT", "0.5"))
+COPY_MAX_ENTRY_DEVIATION_PCT = float(os.environ.get("COPY_MAX_ENTRY_DEVIATION_PCT", "0.25"))
+COPY_EXIT_CONFIRMATIONS = int(os.environ.get("COPY_EXIT_CONFIRMATIONS", "2"))
 
 # --- SCALPING CONTINU : PETITS GAINS FRÉQUENTS NETS DE FRAIS ---
 LOOP_INTERVAL = int(os.environ.get("LOOP_INTERVAL", "12"))
@@ -448,6 +460,10 @@ def save_daily_state():
                     "trailing_active": bool(m.get("trailing_active", False)),
                     "initial_sl_price": float(m.get("initial_sl_price") or 0.0),
                     "last_synced_sl": m.get("last_synced_sl"),
+                    "source": str(m.get("source") or "scalping"),
+                    "copy_coin": str(m.get("copy_coin") or ""),
+                    "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
+                    "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
                 }
             state = {
                 "current_day": str(current_day),
@@ -1024,6 +1040,71 @@ def resolve_symbol_for_asset_mode(asset_mode: str, preferred_coin: str | None = 
                     return s
         return resolve_gold_symbol()
     return None
+
+
+def resolve_symbol_for_coin(coin: str, dex: str = "") -> str | None:
+    """Symbole ccxt du coin exact détenu par le trader (PAXG -> PAXG/USDC:USDC).
+
+    Évite de copier un trader PAXG sur XYZ-GOLD (instrument différent).
+    """
+    raw = str(coin or "").strip().upper()
+    if not raw:
+        return None
+    base = normalize_coin(raw)
+    dex_name = str(dex or "").strip().lower()
+    if ":" in raw:
+        dex_name = raw.split(":")[0].lower() or dex_name
+    candidates = []
+    if dex_name:
+        candidates.append(f"{dex_name.upper()}-{base}/USDC:USDC")
+    candidates.append(f"{base}/USDC:USDC")
+    with state_lock:
+        for cand in candidates:
+            if cand in PAIR_CONFIGS:
+                return cand
+    try:
+        ensure_markets_loaded()
+        markets = exchange.markets or {}
+    except Exception:
+        markets = {}
+    for cand in candidates:
+        if cand in markets:
+            return cand
+    return candidates[0] if candidates else None
+
+
+def ensure_copy_pair_config(symbol: str, coin: str) -> ScalpingPairConfig | None:
+    """Config de paire pour un symbole copié non configuré au démarrage.
+
+    Clone les paramètres de la classe d'actif (or/BTC) avec le bon symbole.
+    """
+    with state_lock:
+        existing = PAIR_CONFIGS.get(symbol)
+        if existing:
+            return existing
+    asset_class = "major" if is_btc_coin(coin) else "gold"
+    cfg = _make_pair_cfg(
+        symbol=symbol,
+        asset_class=asset_class,
+        base_tf=SCALP_BASE_TF,
+        htf_tf=SCALP_HTF_TF,
+        atr_sl_mult=DEFAULT_ATR_SL_MULT,
+        atr_tp_mult=DEFAULT_ATR_TP_MULT,
+        trailing_dist_mult=DEFAULT_TRAILING_DIST_MULT,
+        fee_buffer_pct=0.0018 if asset_class == "gold" else 0.0014,
+        cooldown_bars=DEFAULT_COOLDOWN_BARS,
+        max_hold_bars=DEFAULT_MAX_HOLD_BARS,
+        utc_start_hour=0,
+        utc_end_hour=24,
+        min_hold_bars=0,
+        target_notional=GOLD_NOTIONAL if asset_class == "gold" else BTC_NOTIONAL,
+        min_notional=15.0,
+        slippage_pct=0.00045 if asset_class == "gold" else 0.00025,
+        enabled=True,
+    )
+    with state_lock:
+        PAIR_CONFIGS[symbol] = cfg
+    return cfg
 
 
 def get_free_and_total_usdc():
@@ -1930,6 +2011,8 @@ def open_position_with_side(
     used_margin_usdc: float,
     total_open_positions: int,
     is_copy_trade: bool = False,
+    max_loss_usdc: float | None = None,
+    copy_coin: str = "",
 ):
     global daily_trades
     if total_open_positions >= 1:
@@ -1941,12 +2024,16 @@ def open_position_with_side(
         if not allowed_now:
             return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
 
+    # Perte max du trade : valeur explicite (copy proportionnel au risque)
+    # ou plafond fixe historique pour le scalping autonome.
+    loss_cap_usdc = float(max_loss_usdc) if max_loss_usdc is not None else float(MAX_LOSS_PER_TRADE_USDC)
+
     dex_key = _dex_key_for_symbol(symbol)
     if chosen_side == "long":
-        sl_raw = compute_usdc_sl_price("long", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 - sl_dist_ratio)
+        sl_raw = compute_usdc_sl_price("long", live_price, amount, loss_cap_usdc) if loss_cap_usdc > 0 else live_price * (1.0 - sl_dist_ratio)
         tp_raw = live_price * (1.0 + tp_dist_ratio)
     else:
-        sl_raw = compute_usdc_sl_price("short", live_price, amount, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else live_price * (1.0 + sl_dist_ratio)
+        sl_raw = compute_usdc_sl_price("short", live_price, amount, loss_cap_usdc) if loss_cap_usdc > 0 else live_price * (1.0 + sl_dist_ratio)
         tp_raw = live_price * (1.0 - tp_dist_ratio)
 
     sl_val = _safe_price_precision(symbol, sl_raw)
@@ -1974,6 +2061,10 @@ def open_position_with_side(
                 "trailing_active": False,
                 "initial_sl_price": sl_val,
                 "last_synced_sl": sl_val,
+                "source": "copy" if is_copy_trade else "scalping",
+                "copy_coin": copy_coin,
+                "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
+                "copy_exit_confirmations": 0,
             }
             if is_copy_trade:
                 copy_opened_symbols.add(symbol)
@@ -1993,10 +2084,10 @@ def open_position_with_side(
             return False, f"⏸️ {tag_copy}Entrée {dir_up} abandonnée sur {symbol} ({err})", free_usdc, total_open_positions, used_margin_usdc
 
         if chosen_side == "long":
-            sl_calc = compute_usdc_sl_price("long", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 - sl_dist_ratio)
+            sl_calc = compute_usdc_sl_price("long", avg_px, active_amt, loss_cap_usdc) if loss_cap_usdc > 0 else avg_px * (1.0 - sl_dist_ratio)
             tp_calc = avg_px * (1.0 + tp_dist_ratio)
         else:
-            sl_calc = compute_usdc_sl_price("short", avg_px, active_amt, MAX_LOSS_PER_TRADE_USDC) if MAX_LOSS_PER_TRADE_USDC > 0 else avg_px * (1.0 + sl_dist_ratio)
+            sl_calc = compute_usdc_sl_price("short", avg_px, active_amt, loss_cap_usdc) if loss_cap_usdc > 0 else avg_px * (1.0 + sl_dist_ratio)
             tp_calc = avg_px * (1.0 - tp_dist_ratio)
 
         sl_val = _safe_price_precision(symbol, sl_calc)
@@ -2016,6 +2107,10 @@ def open_position_with_side(
                 "trailing_active": False,
                 "initial_sl_price": sl_val,
                 "last_synced_sl": sl_val,
+                "source": "copy" if is_copy_trade else "scalping",
+                "copy_coin": copy_coin,
+                "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
+                "copy_exit_confirmations": 0,
             }
             if is_copy_trade:
                 copy_opened_symbols.add(symbol)
@@ -2064,22 +2159,12 @@ def execute_copy_trading_cycle(
             copy_last_status = f"Désactivé (mode {asset_mode})"
         return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
-    if daily_stop_active:
-        with state_lock:
-            copy_last_status = "Stop journalier actif"
-        print("[COPY] En pause : stop journalier actif", flush=True)
-        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
-
-    if total_open_positions >= 1:
-        with state_lock:
-            copy_last_status = f"Mode {asset_mode} | 1 trade déjà actif (pas de 2e trade)"
-        print("[COPY] 1 position déjà ouverte : pas d'ouverture copy supplémentaire", flush=True)
-        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    equity = float(equity_ref or free_usdc or 0.0)
 
     try:
         res = compute_copy_targets(
-            my_equity_usdc=float(equity_ref or free_usdc or 0.0),
-            max_leverage_cap=float(MAX_LEVERAGE),
+            my_equity_usdc=equity,
+            max_leverage_cap=float(COPY_MAX_LEVERAGE),
             max_notional_cap=float(MAX_OPEN_NOTIONAL_USDC),
             allowed_asset=asset_mode,
             target_address=override_addr or None,
@@ -2091,76 +2176,195 @@ def execute_copy_trading_cycle(
             )
             copy_last_targets = res.get("targets") or {}
 
-        if not res.get("ok"):
+        targets = res.get("targets") or {}
+        target_info = next(iter(targets.values()), None) if targets else None
+
+        # --- 1) Sortie synchronisée : le trader décide de la sortie ---
+        with state_lock:
+            copy_symbols = [s for s in copy_opened_symbols if s in positions_snapshot]
+        for sym in copy_symbols:
+            pos = positions_snapshot.get(sym) or {}
+            bot_side = str(pos.get("side") or "")
+            with state_lock:
+                meta = dict(active_position_meta.get(sym) or {})
+            copy_coin = str(meta.get("copy_coin") or "")
+            trader_same_side = bool(
+                target_info
+                and normalize_coin(target_info.get("coin") or "") == normalize_coin(copy_coin)
+                and str(target_info.get("side") or "") == bot_side
+            )
+            new_count, should_exit = exit_confirmation_step(
+                int(meta.get("copy_exit_confirmations") or 0),
+                trader_same_side,
+                COPY_EXIT_CONFIRMATIONS,
+            )
+            with state_lock:
+                if sym in active_position_meta:
+                    active_position_meta[sym]["copy_exit_confirmations"] = new_count
+            if trader_same_side:
+                continue
+            print(
+                f"[COPY] Trader absent/retourné sur {copy_coin or sym} : confirmation {new_count}/{COPY_EXIT_CONFIRMATIONS}",
+                flush=True,
+            )
+            if not should_exit:
+                continue
+            entry = float(pos.get("entry_price") or 0.0)
+            contracts = float(pos.get("contracts") or 0.0)
+            px_live = get_current_price(sym, entry, fetch_ticker_allowed=True)
+            if px_live <= 0 or entry <= 0 or contracts <= 0:
+                continue
+            if bot_side == "long":
+                real_pnl = (px_live - entry) * contracts
+                pnl_pct = (px_live - entry) / entry * 100.0
+            else:
+                real_pnl = (entry - px_live) * contracts
+                pnl_pct = (entry - px_live) / entry * 100.0
+            now_bar_ts = int(pd.Timestamp.now("UTC").timestamp() * 1000)
+            line = close_position(
+                sym,
+                pos,
+                "Sortie synchronisée (trader sorti ou retourné)",
+                px_live,
+                pnl_pct,
+                real_pnl,
+                now_bar_ts,
+                balance_hint=free_usdc,
+            )
+            print(f"[COPY] {line}", flush=True)
+            positions_snapshot = fetch_positions_snapshot()
+            total_open_positions = len(positions_snapshot)
+            free_usdc, _total_now = get_free_and_total_usdc()
+            used_margin_usdc = max(0.0, equity - free_usdc) if equity > 0 else used_margin_usdc
+            with state_lock:
+                copy_last_status = f"Sortie synchronisée sur {sym} (mode {asset_mode})"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        # --- 2) Entrées : seulement si flat et stop journalier inactif ---
+        if daily_stop_active:
+            with state_lock:
+                copy_last_status = "Stop journalier actif (sorties synchronisées maintenues)"
+            print("[COPY] Entrées en pause : stop journalier actif", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        if total_open_positions >= 1:
+            with state_lock:
+                copy_last_status = f"Mode {asset_mode} | 1 trade déjà actif (pas de 2e trade)"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        if not res.get("ok") or not target_info:
             reason_txt = res.get("reason") or "En attente cible"
             with state_lock:
                 copy_last_status = reason_txt
             print(f"[COPY] {reason_txt}", flush=True)
             return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
-        targets = res.get("targets") or {}
-        resolved_plan = []
-        for coin_key, t_info in targets.items():
-            coin_val = t_info.get("coin") or coin_key
-            if not is_coin_allowed_for_copy(coin_val, now_utc):
-                continue
-            sym_res = resolve_symbol_for_asset_mode(asset_mode, preferred_coin=coin_val, now_utc=now_utc)
-            if sym_res and not is_spot_symbol(sym_res):
-                cfg_chk = PAIR_CONFIGS.get(sym_res)
-                if cfg_chk and is_pair_allowed_for_schedule(cfg_chk, now_utc)[0]:
-                    resolved_plan.append((sym_res, t_info))
+        coin_val = str(target_info.get("coin") or "")
+        if not is_coin_allowed_for_copy(coin_val, now_utc):
+            with state_lock:
+                copy_last_status = f"Coin {coin_val} hors planning {asset_mode}"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
-        for target_sym, desired_target in resolved_plan:
-            if target_sym in positions_snapshot or target_sym in dry_run_positions:
-                continue
+        target_sym = resolve_symbol_for_coin(coin_val, str(target_info.get("dex") or ""))
+        if not target_sym or is_spot_symbol(target_sym):
+            with state_lock:
+                copy_last_status = f"Symbole introuvable pour {coin_val}"
+            print(f"[COPY] Symbole introuvable pour {coin_val}", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
-            cfg_s = PAIR_CONFIGS.get(target_sym) or next(iter(PAIR_CONFIGS.values()))
-            if is_spot_symbol(target_sym):
-                continue
-            eff_lev = get_max_leverage_for_symbol(target_sym, cfg_s)
-            px_live = get_current_price(target_sym, desired_target.get("reference_price"), fetch_ticker_allowed=True)
-            amt, req_margin, size_err = calculate_position_notional_and_size(
-                symbol=target_sym,
-                live_price=px_live,
-                free_usdc=free_usdc,
-                cfg=cfg_s,
-                spot_mode=False,
+        cfg_s = ensure_copy_pair_config(target_sym, coin_val)
+        if cfg_s is None or not is_pair_allowed_for_schedule(cfg_s, now_utc)[0]:
+            with state_lock:
+                copy_last_status = f"{target_sym} hors fenêtre de trading"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        px_live = get_current_price(target_sym, target_info.get("reference_price"), fetch_ticker_allowed=True)
+        if px_live <= 0:
+            with state_lock:
+                copy_last_status = f"Prix indisponible sur {target_sym}"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        # Garde anti-entrée en retard : ne pas copier une position déjà partie.
+        deviation = entry_deviation_pct(px_live, float(target_info.get("entry_price") or 0.0))
+        if deviation is not None and deviation > COPY_MAX_ENTRY_DEVIATION_PCT:
+            msg = (
+                f"Entrée refusée sur {coin_val} : prix déjà à {deviation:.2f} % de l'entrée du trader "
+                f"(max {COPY_MAX_ENTRY_DEVIATION_PCT:.2f} %)"
             )
-            if px_live > 0 and amt > 0 and (amt * px_live) >= COPY_MIN_DELTA_USDC and free_usdc >= req_margin:
-                if not DRY_RUN:
-                    set_initial_leverage(target_sym, eff_lev)
-                now_bar_ts = int(pd.Timestamp.now("UTC").timestamp() * 1000)
-                ok_open, msg_open, free_usdc, total_open_positions, used_margin_usdc = open_position_with_side(
-                    symbol=target_sym,
-                    chosen_side=desired_target["side"],
-                    amount=amt,
-                    required_margin=req_margin,
-                    live_price=px_live,
-                    eff_leverage=eff_lev,
-                    spot_mode=False,
-                    sl_dist_ratio=0.012,
-                    tp_dist_ratio=0.024,
-                    current_bar_ts=now_bar_ts,
-                    free_usdc=free_usdc,
-                    used_margin_usdc=used_margin_usdc,
-                    total_open_positions=total_open_positions,
-                    is_copy_trade=True,
+            with state_lock:
+                copy_last_status = msg
+            print(f"[COPY] {msg}", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        # Taille : proportionnelle au trader, plafonnée par le risque par trade.
+        desired_notional = float(target_info.get("desired_notional") or 0.0)
+        risk_notional = compute_risk_notional(
+            equity, COPY_RISK_PCT_PER_TRADE, COPY_SL_PCT, MAX_OPEN_NOTIONAL_USDC
+        )
+        notional = min(desired_notional, risk_notional) if risk_notional > 0 else desired_notional
+        if notional < COPY_MIN_DELTA_USDC:
+            with state_lock:
+                copy_last_status = (
+                    f"Notionnel copié trop faible ({notional:.2f} USDC) : "
+                    f"proportionnel {desired_notional:.2f}, risque {risk_notional:.2f}"
                 )
-                if ok_open:
-                    print(msg_open, flush=True)
-                    positions_snapshot = fetch_positions_snapshot()
-                    total_open_positions = len(positions_snapshot)
-                    break
-            elif size_err:
-                print(f"[COPY] {target_sym}: {size_err}", flush=True)
+            print(f"[COPY] {copy_last_status}", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        symbol_max_lev = get_max_leverage_for_symbol(target_sym, cfg_s)
+        eff_lev = int(max(1, min(
+            float(target_info.get("leverage") or COPY_MAX_LEVERAGE),
+            float(COPY_MAX_LEVERAGE),
+            float(symbol_max_lev),
+        )))
+        amt = _safe_amount_precision(target_sym, notional / px_live)
+        if amt <= 0:
+            with state_lock:
+                copy_last_status = f"Quantité arrondie à 0 sur {target_sym}"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        actual_notional = amt * px_live
+        req_margin = actual_notional / eff_lev
+        if free_usdc < req_margin:
+            with state_lock:
+                copy_last_status = f"Marge insuffisante ({free_usdc:.2f} < {req_margin:.2f} USDC)"
+            print(f"[COPY] {copy_last_status}", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        risk_usdc = equity * COPY_RISK_PCT_PER_TRADE / 100.0
+        if not DRY_RUN:
+            set_initial_leverage(target_sym, eff_lev)
+        now_bar_ts = int(pd.Timestamp.now("UTC").timestamp() * 1000)
+        sl_ratio = max(0.0005, COPY_SL_PCT / 100.0)
+        ok_open, msg_open, free_usdc, total_open_positions, used_margin_usdc = open_position_with_side(
+            symbol=target_sym,
+            chosen_side=str(target_info.get("side") or "long"),
+            amount=amt,
+            required_margin=req_margin,
+            live_price=px_live,
+            eff_leverage=eff_lev,
+            spot_mode=False,
+            sl_dist_ratio=sl_ratio,
+            tp_dist_ratio=sl_ratio * 2.0,
+            current_bar_ts=now_bar_ts,
+            free_usdc=free_usdc,
+            used_margin_usdc=used_margin_usdc,
+            total_open_positions=total_open_positions,
+            is_copy_trade=True,
+            max_loss_usdc=risk_usdc,
+            copy_coin=coin_val,
+        )
+        if ok_open:
+            print(msg_open, flush=True)
+            positions_snapshot = fetch_positions_snapshot()
+            total_open_positions = len(positions_snapshot)
 
         short_addr = (res.get("target_address") or "")[:10]
         raw_cnt = res.get("raw_positions_count", 0)
         raw_coins_txt = ",".join(res.get("raw_coins") or []) or "-"
-        match_cnt = len(resolved_plan)
         status_line = (
             f"Mode {asset_mode} -> {short_addr}... | "
-            f"Pos cibles wallet: {raw_cnt} ({raw_coins_txt}) | Cibles: {match_cnt}"
+            f"Pos cibles wallet: {raw_cnt} ({raw_coins_txt}) | "
+            f"Notionnel visé: {actual_notional:.2f} USDC @ {eff_lev}x | Risque max: {risk_usdc:.2f} USDC"
         )
         with state_lock:
             copy_last_status = status_line
@@ -2172,7 +2376,6 @@ def execute_copy_trading_cycle(
         print(f"⚠️ [COPY] Erreur copy-trading: {e}", flush=True)
 
     return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
-
 
 def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, total_open_positions=0, positions_snapshot=None, used_margin_usdc=0.0):
     analysis = {
@@ -2340,18 +2543,26 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | Brut {real_pnl_usdc:+.4f}$ | Frais≈{est_fees_usdc:.4f}$ | Net≈{projected_net_pnl_usdc:+.4f}$"
 
-            if MAX_LOSS_PER_TRADE_USDC > 0 and real_pnl_usdc <= -abs(MAX_LOSS_PER_TRADE_USDC):
+            # Position copiée : le trader décide de la sortie (sortie synchronisée
+            # dans le cycle copy). Ici, seul le stop de sécurité au risque du
+            # trade s'applique ; pas de trailing/stagnation/temps max autonomes.
+            with state_lock:
+                is_copy_pos = symbol in copy_opened_symbols or str(meta.get("source") or "") == "copy"
+                copy_risk_usdc = float(meta.get("copy_risk_usdc") or 0.0)
+            effective_max_loss = copy_risk_usdc if (is_copy_pos and copy_risk_usdc > 0) else MAX_LOSS_PER_TRADE_USDC
+
+            if effective_max_loss > 0 and real_pnl_usdc <= -abs(effective_max_loss):
                 line = close_position(
                     symbol,
                     pos,
-                    f"Stop Loss -{abs(MAX_LOSS_PER_TRADE_USDC):.2f} USDC",
+                    f"Stop Loss -{abs(effective_max_loss):.2f} USDC",
                     live_price,
                     pnl_pct,
                     real_pnl_usdc,
                     current_bar_ts,
                     balance_hint=free_usdc,
                 )
-                analysis["status"] = f"Clôturée (SL -{abs(MAX_LOSS_PER_TRADE_USDC):.2f}$)"
+                analysis["status"] = f"Clôturée (SL -{abs(effective_max_loss):.2f}$)"
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
@@ -2389,7 +2600,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             else:
                 sl_label = "Trail Net ACTIF"
 
-            if trailing_active:
+            if trailing_active and not is_copy_pos:
                 locked_net_target = max(min_net_exit_req, new_peak_net - callback_usdc)
                 usdc_trail_px = compute_usdc_trailing_sl_price(side, entry, contracts, locked_net_target + est_fees_usdc)
                 pullback_from_peak_net = (new_peak_net - projected_net_pnl_usdc) >= callback_usdc
@@ -2439,7 +2650,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
             tp_hit = (live_price >= tp_price) if side == "long" else (live_price <= tp_price)
-            if tp_hit and projected_net_pnl_usdc >= min_net_exit_req:
+            if not is_copy_pos and tp_hit and projected_net_pnl_usdc >= min_net_exit_req:
                 line = close_position(symbol, pos, "Take-Profit Net", live_price, pnl_pct, real_pnl_usdc, current_bar_ts, balance_hint=free_usdc)
                 analysis["status"] = "Clôturée (TP Net)"
                 analysis["detail"] = line
@@ -2453,7 +2664,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
             move_ratio = abs(live_price - entry) / entry if entry > 0 else 0.0
-            if bars_elapsed >= STAGNATION_MAX_BARS and move_ratio < MIN_MOVE_RATIO_FOR_STAGNATION:
+            if not is_copy_pos and bars_elapsed >= STAGNATION_MAX_BARS and move_ratio < MIN_MOVE_RATIO_FOR_STAGNATION:
                 line = close_position(
                     symbol,
                     pos,
@@ -2468,7 +2679,7 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                 analysis["detail"] = line
                 return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
 
-            if bars_elapsed >= cfg.max_hold_bars:
+            if not is_copy_pos and bars_elapsed >= cfg.max_hold_bars:
                 line = close_position(
                     symbol,
                     pos,
