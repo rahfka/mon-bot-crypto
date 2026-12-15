@@ -21,6 +21,7 @@ from copy_engine import (
     is_gold_coin,
     load_target_trader_for_asset,
     normalize_coin,
+    trader_holds_same_side,
 )
 
 app = Flask(__name__)
@@ -106,6 +107,11 @@ WEEKEND_TRADES_GOLD = os.environ.get("WEEKEND_TRADES_GOLD", "false").lower() == 
 ENABLE_BTC = os.environ.get("ENABLE_BTC", "true").lower() == "true"
 WEEKDAY_TRADES_BTC = os.environ.get("WEEKDAY_TRADES_BTC", "false").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
+# Copie : suivre le trader or ET le trader BTC tous les jours (mode ALL).
+# Décidé le 2026-12-16 : le scanner a qualifié un scalper BTC mais aucun
+# scalper or ; limiter le BTC au week-end priverait le bot de trades.
+# COPY_BTC_EVERY_DAY=false restaure l'ancien planning (or en semaine, BTC le week-end).
+COPY_BTC_EVERY_DAY = os.environ.get("COPY_BTC_EVERY_DAY", "true").lower() == "true"
 
 CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
 
@@ -291,13 +297,17 @@ def is_weekend_utc(now_utc: pd.Timestamp | None = None) -> bool:
 
 
 def get_active_copy_asset_mode(now_utc: pd.Timestamp | None = None) -> str:
+    if COPY_BTC_EVERY_DAY:
+        return "ALL"
     ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     return "BTC_ONLY" if is_weekend_utc(ts) else "GOLD_ONLY"
 
 
 def is_coin_allowed_for_copy(coin: str, now_utc: pd.Timestamp | None = None) -> bool:
-    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     c = str(coin or "").strip().upper()
+    if COPY_BTC_EVERY_DAY:
+        return is_gold_coin(c) or is_btc_coin(c)
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
     if is_weekend_utc(ts):
         return is_btc_coin(c)
     return is_gold_coin(c)
@@ -471,6 +481,7 @@ def save_daily_state():
                     "tp_price": float(m.get("tp_price") or 0.0),
                     "source": str(m.get("source") or "scalping"),
                     "copy_coin": str(m.get("copy_coin") or ""),
+                    "copy_trader_address": str(m.get("copy_trader_address") or ""),
                     "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
                     "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
                 }
@@ -2232,13 +2243,16 @@ def open_position_with_side(
     is_copy_trade: bool = False,
     max_loss_usdc: float | None = None,
     copy_coin: str = "",
+    copy_trader_address: str = "",
 ):
     global daily_trades
     if total_open_positions >= 1:
         return False, "⏸️ 1 seul trade à la fois : position déjà ouverte", free_usdc, total_open_positions, used_margin_usdc
 
     cfg_check = PAIR_CONFIGS.get(symbol)
-    if cfg_check:
+    # Les copies suivent le planning de copie (is_coin_allowed_for_copy,
+    # vérifié par l'appelant), pas celui du scalping autonome.
+    if cfg_check and not is_copy_trade:
         allowed_now, reason_block = is_pair_allowed_for_schedule(cfg_check, pd.Timestamp.now("UTC"))
         if not allowed_now:
             return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
@@ -2283,6 +2297,7 @@ def open_position_with_side(
                 "tp_price": tp_val,
                 "source": "copy" if is_copy_trade else "scalping",
                 "copy_coin": copy_coin,
+                "copy_trader_address": copy_trader_address,
                 "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
                 "copy_exit_confirmations": 0,
             }
@@ -2357,6 +2372,7 @@ def open_position_with_side(
                 "tp_price": tp_val,
                 "source": "copy" if is_copy_trade else "scalping",
                 "copy_coin": copy_coin,
+                "copy_trader_address": copy_trader_address,
                 "copy_risk_usdc": loss_cap_usdc if is_copy_trade else 0.0,
                 "copy_exit_confirmations": 0,
             }
@@ -2436,10 +2452,14 @@ def execute_copy_trading_cycle(
             with state_lock:
                 meta = dict(active_position_meta.get(sym) or {})
             copy_coin = str(meta.get("copy_coin") or "")
-            trader_same_side = bool(
-                target_info
-                and normalize_coin(target_info.get("coin") or "") == normalize_coin(copy_coin)
-                and str(target_info.get("side") or "") == bot_side
+            # Sortie synchronisée jugée sur le trader à l'origine de la copie :
+            # en mode ALL, l'autre trader peut ouvrir une position plus grosse
+            # sans que cela signifie que « notre » trader est sorti.
+            trader_same_side = trader_holds_same_side(
+                res.get("positions_by_trader") or {},
+                str(meta.get("copy_trader_address") or ""),
+                copy_coin,
+                bot_side,
             )
             new_count, should_exit = exit_confirmation_step(
                 int(meta.get("copy_exit_confirmations") or 0),
@@ -2521,7 +2541,10 @@ def execute_copy_trading_cycle(
             return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
         cfg_s = ensure_copy_pair_config(target_sym, coin_val)
-        if cfg_s is None or not is_pair_allowed_for_schedule(cfg_s, now_utc)[0]:
+        # Le planning de copie est gouverné par is_coin_allowed_for_copy
+        # (vérifié ci-dessus), pas par le planning du scalping autonome :
+        # en mode ALL, le BTC est copiable en semaine et l'or le week-end.
+        if cfg_s is None:
             with state_lock:
                 copy_last_status = f"{target_sym} hors fenêtre de trading"
             return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
@@ -2600,6 +2623,7 @@ def execute_copy_trading_cycle(
             is_copy_trade=True,
             max_loss_usdc=risk_usdc,
             copy_coin=coin_val,
+            copy_trader_address=str(target_info.get("trader_address") or res.get("target_address") or ""),
         )
         if ok_open:
             print(msg_open, flush=True)
@@ -2746,7 +2770,16 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             min_net_exit_req = max(0.002, MIN_NET_PROFIT_EXIT_USDC)
             min_trail_activation_net = max(min_net_exit_req, MIN_TRAILING_ACTIVATION_NET_USDC)
 
-            if CLOSE_WRONG_WINDOW_POSITIONS and (not sched_ok or not utc_win_ok):
+            # Une position copiée dont le coin reste copiable (mode ALL :
+            # or et BTC tous les jours) n'est jamais fermée pour « hors
+            # fenêtre » du planning autonome : sa sortie est synchronisée
+            # sur le trader, avec le stop exchange en sécurité.
+            with state_lock:
+                _meta_ww = dict(active_position_meta.get(symbol) or {})
+                _is_copied_ww = symbol in copy_opened_symbols or str(_meta_ww.get("source") or "") == "copy"
+            _copy_coin_ww = str(_meta_ww.get("copy_coin") or symbol.split("/")[0].split("-")[-1])
+            _copy_window_ok = _is_copied_ww and is_coin_allowed_for_copy(_copy_coin_ww, now_utc_ts)
+            if CLOSE_WRONG_WINDOW_POSITIONS and (not sched_ok or not utc_win_ok) and not _copy_window_ok:
                 line = close_position(
                     symbol,
                     pos,
@@ -3193,7 +3226,7 @@ def bot_loop():
             pnl_day_now = daily_realized_pnl_usdc
             scan_symbols = list(cryptos)
 
-        win_label = "WEEK-END (BTC)" if is_weekend_utc(now_utc) else "SEMAINE (OR)"
+        win_label = "OR + BTC (tous les jours)" if COPY_BTC_EVERY_DAY else ("WEEK-END (BTC)" if is_weekend_utc(now_utc) else "SEMAINE (OR)")
         print(
             f"\n--- Scan [{mode_label} | {win_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
             f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/1 | "
@@ -3558,9 +3591,11 @@ def api_sync_copy_scanner():
         print(f"⚠️ Impossible d'écrire {BEST_TRADER_FILE} via /api/copy/sync: {e}", flush=True)
 
     asset_mode = get_active_copy_asset_mode()
-    chosen = (
-        body.get("best_gold") if asset_mode == "GOLD_ONLY" else body.get("best_btc")
-    ) or body.get("best_trader")
+    if asset_mode == "ALL":
+        chosen = body.get("best_btc") or body.get("best_gold")
+    else:
+        chosen = body.get("best_gold") if asset_mode == "GOLD_ONLY" else body.get("best_btc")
+    chosen = chosen or body.get("best_trader")
     if isinstance(chosen, dict) and chosen.get("address"):
         with state_lock:
             copy_active_target = chosen
@@ -3629,6 +3664,7 @@ def status():
                     "max_leverage": COPY_MAX_LEVERAGE,
                     "max_entry_deviation_pct": COPY_MAX_ENTRY_DEVIATION_PCT,
                     "exit_confirmations": COPY_EXIT_CONFIRMATIONS,
+                    "btc_every_day": COPY_BTC_EVERY_DAY,
                 },
             },
             "pairs_status": dict(last_pair_lines),
