@@ -36,7 +36,10 @@ def is_btc_coin(coin: str) -> bool:
 
 
 def is_coin_allowed_for_schedule(coin: str, now_utc: pd.Timestamp | None = None) -> bool:
-    return is_gold_coin(coin) or is_btc_coin(coin)
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    if is_weekend_utc(ts):
+        return is_btc_coin(coin)
+    return is_gold_coin(coin)
 
 
 def load_best_trader_payload() -> dict[str, Any]:
@@ -54,7 +57,12 @@ def load_target_trader_for_asset(allowed_asset: str, now_utc: pd.Timestamp | Non
     payload = load_best_trader_payload()
     if not payload:
         return None
-    cand = payload.get("best_trader") or payload.get("best_gold") or payload.get("best_btc")
+    ts = now_utc if now_utc is not None else pd.Timestamp.now("UTC")
+    mode = str(allowed_asset or ("BTC_ONLY" if is_weekend_utc(ts) else "GOLD_ONLY")).upper()
+    if mode == "BTC_ONLY":
+        cand = payload.get("best_btc") or payload.get("best_trader")
+    else:
+        cand = payload.get("best_gold") or payload.get("best_trader")
     if isinstance(cand, dict) and cand.get("address"):
         return cand
     return None
@@ -151,7 +159,7 @@ def compute_copy_targets(
     max_notional_cap: float = 0.0,
     allowed_asset: str | None = None,
     target_address: str | None = None,
-    any_asset: bool = True,
+    any_asset: bool = False,
 ) -> dict[str, Any]:
     now_utc = pd.Timestamp.now("UTC")
     effective_mode = "BTC_ONLY" if is_weekend_utc(now_utc) else "GOLD_ONLY"
@@ -180,7 +188,7 @@ def compute_copy_targets(
     if not filtered_positions:
         return {
             "ok": False,
-            "reason": "Aucune position ouverte sur le wallet suivi",
+            "reason": f"Aucune position {effective_mode} sur le wallet suivi",
             "target_address": addr,
             "trader_info": trader_info,
             "targets": {},
