@@ -6,8 +6,9 @@ import requests
 HL_INFO_URL = os.getenv("HL_INFO_URL", "https://api.hyperliquid.xyz/info").strip()
 BEST_TRADER_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
 COPY_TARGET_ADDRESS_ENV = os.getenv("COPY_TARGET_ADDRESS", "").strip()
-COPY_RISK_MULTIPLIER = float(os.getenv("COPY_RISK_MULTIPLIER", "0.75"))
-COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "12.0"))
+COPY_RISK_MULTIPLIER = float(os.getenv("COPY_RISK_MULTIPLIER", "1.0"))
+COPY_MIN_ORDER_USDC = float(os.getenv("COPY_MIN_ORDER_USDC", "10.0"))
+COPY_USE_FULL_CAPITAL = os.getenv("COPY_USE_FULL_CAPITAL", "true").lower() == "true"
 
 IGNORED_COINS = {
     c.strip().upper()
@@ -187,8 +188,9 @@ def compute_copy_targets(
     any_asset: bool | None = None,
 ) -> dict:
     """
-    Calcule les positions proportionnelles sur GOLD ou BTC uniquement
-    à partir du portefeuille du trader cible et de ton capital.
+    Calcule les cibles de copy-trading sur GOLD ou BTC uniquement.
+    Si COPY_USE_FULL_CAPITAL est actif, dimensionne la position unique
+    sur la totalité du capital disponible x levier max (borné par max_notional_cap si > 0).
     """
     trader_info = load_target_trader_for_asset(allowed_asset)
     addr = (target_address or (trader_info or {}).get("address") or "").strip()
@@ -229,6 +231,7 @@ def compute_copy_targets(
 
     mids = fetch_all_mids()
     targets = {}
+    lev_cap = max(float(max_leverage_cap or 1.0), 1.0)
 
     for coin, p in target_positions.items():
         if is_ignored_or_spot_coin(coin) or not is_gold_or_btc_coin(coin):
@@ -245,22 +248,23 @@ def compute_copy_targets(
 
         notional_target = float(p.get("notional") or (abs(float(p["size"])) * px))
         signed_notional_target = notional_target if float(p["size"]) > 0 else -notional_target
-
         weight = signed_notional_target / target_equity
-        scaled_weight = weight * COPY_RISK_MULTIPLIER
+        side = "long" if float(p["size"]) > 0 else "short"
 
-        lev_cap = max(float(max_leverage_cap or 1.0), 1.0)
-        capped_weight = max(-lev_cap, min(lev_cap, scaled_weight))
+        if COPY_USE_FULL_CAPITAL:
+            desired_notional = my_equity_usdc * lev_cap * max(COPY_RISK_MULTIPLIER, 0.1)
+        else:
+            scaled_weight = weight * COPY_RISK_MULTIPLIER
+            capped_weight = max(-lev_cap, min(lev_cap, scaled_weight))
+            desired_notional = abs(my_equity_usdc * capped_weight)
 
-        desired_signed_notional = my_equity_usdc * capped_weight
         if max_notional_cap and max_notional_cap > 0:
-            desired_signed_notional = max(-max_notional_cap, min(max_notional_cap, desired_signed_notional))
+            desired_notional = min(desired_notional, float(max_notional_cap))
 
-        if abs(desired_signed_notional) < COPY_MIN_ORDER_USDC:
+        if desired_notional < COPY_MIN_ORDER_USDC:
             continue
 
-        side = "long" if desired_signed_notional > 0 else "short"
-        desired_contracts = abs(desired_signed_notional) / px
+        desired_contracts = desired_notional / px
         asset_tag = "GOLD" if is_gold_coin(coin) else "BTC"
 
         targets[coin] = {
@@ -268,8 +272,8 @@ def compute_copy_targets(
             "asset_mode": asset_tag,
             "side": side,
             "target_weight_pct": round(weight * 100.0, 2),
-            "my_weight_pct": round((abs(desired_signed_notional) / my_equity_usdc) * 100.0, 2),
-            "desired_notional_usdc": round(abs(desired_signed_notional), 2),
+            "my_weight_pct": round((desired_notional / my_equity_usdc) * 100.0, 2),
+            "desired_notional_usdc": round(desired_notional, 2),
             "desired_contracts": desired_contracts,
             "reference_price": px,
             "target_equity": round(target_equity, 2),
