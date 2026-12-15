@@ -155,6 +155,28 @@ def test_plafond_compte_desactive_par_defaut():
     assert hs.MAX_ACCOUNT_VALUE == 0
 
 
+def test_defauts_entonnoir_round2():
+    assert hs.MIN_ACCOUNT_VALUE == 1000
+    assert hs.MIN_WEEK_PNL == 25
+    assert hs.MIN_MONTH_PNL == 100
+    assert hs.TOP_CANDIDATES == 400
+    assert hs.WINDOW_DAYS == 60
+    # Les critères de qualification, eux, ne bougent pas.
+    assert hs.MIN_COMPLETED_TRADES == 20
+    assert hs.MAX_MEDIAN_HOLD_HOURS == 12
+
+
+def test_near_miss_visible_des_10_trades():
+    evals = [
+        {"profile": None, "failures": ["trades_insuffisants"], "address": "0x12trades", "asset": "GOLD",
+         "metrics": {"completed_trades": 12, "expectancy_usd": 40.0}},
+        {"profile": None, "failures": ["trades_insuffisants"], "address": "0x5trades", "asset": "GOLD",
+         "metrics": {"completed_trades": 5, "expectancy_usd": 90.0}},
+    ]
+    near = hs._near_misses(evals)
+    assert [n["address"] for n in near] == ["0x12trades"]
+
+
 def test_cibles_precedentes_conservees(tmp_path, monkeypatch):
     out = tmp_path / "best_trader.json"
     out.write_text('{"best_gold": {"address": "0xold"}, "best_btc": null}')
