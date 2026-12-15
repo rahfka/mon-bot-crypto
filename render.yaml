@@ -11,5 +11,17 @@ services:
         value: 3.11.9
       - key: RUN_BOT_LOOP
         value: "true"
+      - key: DRY_RUN
+        value: "true"
       - key: COPY_TRADING_ENABLED
         value: "false"
+      - key: DASHBOARD_TOKEN
+        sync: false
+      - key: MAX_DAILY_LOSS_PCT
+        value: "3.0"
+      - key: MAX_CONSECUTIVE_LOSSES
+        value: "3"
+      - key: MAX_DAILY_LOSSES
+        value: "5"
+      - key: MAX_DAILY_TRADES
+        value: "20"
