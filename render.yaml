@@ -35,3 +35,5 @@ services:
         value: "0.25"
       - key: COPY_EXIT_CONFIRMATIONS
         value: "2"
+      - key: REQUIRE_EXCHANGE_SL
+        value: "true"
