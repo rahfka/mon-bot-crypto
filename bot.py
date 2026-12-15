@@ -1,3 +1,4 @@
+import hmac
 import json
 import os
 import threading
@@ -126,11 +127,12 @@ DEFAULT_ATR_TP_MULT = float(os.environ.get("DEFAULT_ATR_TP_MULT", "1.85"))
 DEFAULT_TRAILING_DIST_MULT = float(os.environ.get("DEFAULT_TRAILING_DIST_MULT", "0.55"))
 DEFAULT_COOLDOWN_BARS = max(1, int(os.environ.get("DEFAULT_COOLDOWN_BARS", "1")))
 
-MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "0"))
-MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "0"))
-MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "0"))
-MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "0.0"))
-CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "false").lower() == "true"
+# Limites journalières actives par défaut (mettre 0 dans l'environnement pour désactiver explicitement)
+MAX_DAILY_TRADES = int(os.environ.get("MAX_DAILY_TRADES", "20"))
+MAX_DAILY_LOSSES = int(os.environ.get("MAX_DAILY_LOSSES", "5"))
+MAX_CONSECUTIVE_LOSSES = int(os.environ.get("MAX_CONSECUTIVE_LOSSES", "3"))
+MAX_DAILY_LOSS_PCT = float(os.environ.get("MAX_DAILY_LOSS_PCT", "3.0"))
+CLOSE_POSITIONS_ON_DAILY_SL = os.environ.get("CLOSE_POSITIONS_ON_DAILY_SL", "true").lower() == "true"
 
 STATE_FILE = os.environ.get("STATE_FILE", "bot_state.json")
 
@@ -554,14 +556,10 @@ def fetch_optional_brain_config():
 
 @app.route("/health")
 def health():
+    # Endpoint public pour le health check Render : informations minimales uniquement.
     return jsonify({
         "status": "ok",
-        "scan_phase": scan_phase,
         "last_scan_utc": last_scan_utc,
-        "copy_trading_enabled": COPY_TRADING_ENABLED,
-        "copy_active_asset_mode": copy_active_asset_mode,
-        "brain_last_status": brain_last_status,
-        "brain_last_error": brain_last_error,
     }), 200
 
 
@@ -2805,10 +2803,18 @@ def start_bot_thread_once():
 
 
 def is_authorized():
+    # Fail-closed : sans token configuré, aucun accès aux données ni aux API.
     if not DASHBOARD_TOKEN:
-        return True
-    token = request.args.get("token") or request.headers.get("X-Dashboard-Token", "")
-    return token == DASHBOARD_TOKEN
+        return False
+    auth = request.headers.get("Authorization", "")
+    token = ""
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    if not token:
+        token = request.headers.get("X-Dashboard-Token", "")
+    if not token:
+        return False
+    return hmac.compare_digest(token, DASHBOARD_TOKEN)
 
 
 DASHBOARD_HTML = """
@@ -2898,9 +2904,25 @@ DASHBOARD_HTML = """
       }).catch(() => {});
     }
 
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('token') || '';
-    const qs = token ? `token=${encodeURIComponent(token)}` : '';
+    function getToken() {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('token');
+      if (fromUrl) {
+        // Migration douce : on range le token puis on le retire de l'URL visible.
+        sessionStorage.setItem('dashboard_token', fromUrl);
+        params.delete('token');
+        const rest = params.toString();
+        window.history.replaceState({}, '', window.location.pathname + (rest ? `?${rest}` : ''));
+        return fromUrl;
+      }
+      let t = sessionStorage.getItem('dashboard_token') || '';
+      if (!t) {
+        t = window.prompt('Token du dashboard :') || '';
+        if (t) sessionStorage.setItem('dashboard_token', t);
+      }
+      return t;
+    }
+    let token = getToken();
 
     function escapeHtml(str) {
       return String(str ?? '')
@@ -2930,9 +2952,17 @@ DASHBOARD_HTML = """
     }
 
     async function loadStatus() {
-      const bust = `${qs ? qs + '&' : '?'}_t=${Date.now()}`;
       try {
-        const res = await fetch(`/status${bust}`, { cache: 'no-store' });
+        const res = await fetch(`/status?_t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'X-Dashboard-Token': token }
+        });
+        if (res.status === 401) {
+          sessionStorage.removeItem('dashboard_token');
+          token = '';
+          setSyncState(false, 'Token refusé : recharge la page pour le ressaisir');
+          return;
+        }
         if (!res.ok) {
           setSyncState(false, `Erreur HTTP ${res.status} sur /status`);
           return;
@@ -3014,16 +3044,13 @@ DASHBOARD_HTML = """
 @app.route("/")
 def home():
     start_bot_thread_once()
-    if not is_authorized():
-        return "Accès refusé", 401
+    # La page elle-même ne contient aucune donnée : /status et les API exigent le token en en-tête.
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/dashboard")
 def dashboard():
     start_bot_thread_once()
-    if not is_authorized():
-        return "Accès refusé", 401
     return Response(render_template_string(DASHBOARD_HTML), mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
@@ -3118,7 +3145,6 @@ def status():
             "daily_start_equity": daily_start_equity,
             "daily_stop_active": stop_hit,
             "daily_stop_reason": stop_reason,
-            "brain_url": BRAIN_URL,
             "brain_last_status": brain_last_status,
             "brain_last_error": brain_last_error,
             "brain_last_ok_utc": brain_last_ok_utc,
