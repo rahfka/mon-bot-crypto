@@ -1,121 +1,82 @@
 {
-  "updated_at_utc": "2026-12-15 00:21:10 UTC",
+  "updated_at_utc": "2026-12-15 18:05:14 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
-    "account_value": 1340583.26,
-    "asset_closed_pnl": 16588.52,
-    "asset_fills_count": 802,
-    "pnl_week": 271847.18,
-    "pnl_month": 1606311.33,
-    "roi_month_pct": 50.79,
+    "account_value": 683961.14,
+    "asset_closed_pnl": 26082.86,
+    "asset_fills_count": 1255,
+    "pnl_week": 138116.55,
+    "pnl_month": 1612221.55,
+    "roi_month_pct": 50.98,
     "win_rate_pct": 100.0,
-    "profit_factor": 16588.52,
-    "trades_per_day": 3.7,
-    "current_leverage": 4.23,
-    "open_positions": [
-      {
-        "coin": "PAXG",
-        "side": "short",
-        "size": -84.626,
-        "entry_px": 3888.668
-      }
-    ],
-    "open_positions_count": 1,
-    "score": 80.14,
-    "updated_at_utc": "2026-12-15T00:20:11.581726+00:00"
+    "profit_factor": 26082.86,
+    "trades_per_day": 18.2,
+    "current_leverage": 7.58,
+    "open_positions": [],
+    "open_positions_count": 0,
+    "score": 59.79,
+    "updated_at_utc": "2026-12-15T18:04:08.323018+00:00"
   },
   "best_btc": {
-    "address": "0x8e096995c3e4a3f0bc5b3ea1cba94de2aa4d70c9",
+    "address": "0xdfe5195e7cc1a2eca9b0df09d4646472a8c4a402",
     "specialty": "BTC",
-    "account_value": 1362362.33,
-    "asset_closed_pnl": 1330036.3,
-    "asset_fills_count": 598,
-    "pnl_week": 523388.12,
-    "pnl_month": 5957699.47,
-    "roi_month_pct": 204.15,
-    "win_rate_pct": 100.0,
-    "profit_factor": 1330036.3,
-    "trades_per_day": 42.6,
-    "current_leverage": 7.81,
+    "account_value": 429095.15,
+    "asset_closed_pnl": 458608.27,
+    "asset_fills_count": 1999,
+    "pnl_week": 149055.03,
+    "pnl_month": 1508929.7,
+    "roi_month_pct": 196.02,
+    "win_rate_pct": 77.81,
+    "profit_factor": 1.87,
+    "trades_per_day": 10.9,
+    "current_leverage": 5.9,
     "open_positions": [
       {
         "coin": "BTC",
         "side": "short",
-        "size": -232.70483,
-        "entry_px": 64360.6
+        "size": -56.0,
+        "entry_px": 69719.1
       }
     ],
     "open_positions_count": 1,
-    "score": 117.39,
-    "updated_at_utc": "2026-12-15T00:19:04.026371+00:00"
+    "score": 108.89,
+    "updated_at_utc": "2026-12-15T18:04:11.814738+00:00"
   },
   "top_gold": [
     {
       "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
       "specialty": "GOLD",
-      "account_value": 1340583.26,
-      "asset_closed_pnl": 16588.52,
-      "asset_fills_count": 802,
-      "pnl_week": 271847.18,
-      "pnl_month": 1606311.33,
-      "roi_month_pct": 50.79,
+      "account_value": 683961.14,
+      "asset_closed_pnl": 26082.86,
+      "asset_fills_count": 1255,
+      "pnl_week": 138116.55,
+      "pnl_month": 1612221.55,
+      "roi_month_pct": 50.98,
       "win_rate_pct": 100.0,
-      "profit_factor": 16588.52,
-      "trades_per_day": 3.7,
-      "current_leverage": 4.23,
-      "open_positions": [
-        {
-          "coin": "PAXG",
-          "side": "short",
-          "size": -84.626,
-          "entry_px": 3888.668
-        }
-      ],
-      "open_positions_count": 1,
-      "score": 80.14,
-      "updated_at_utc": "2026-12-15T00:20:11.581726+00:00"
+      "profit_factor": 26082.86,
+      "trades_per_day": 18.2,
+      "current_leverage": 7.58,
+      "open_positions": [],
+      "open_positions_count": 0,
+      "score": 59.79,
+      "updated_at_utc": "2026-12-15T18:04:08.323018+00:00"
     }
   ],
   "top_btc": [
     {
-      "address": "0x8e096995c3e4a3f0bc5b3ea1cba94de2aa4d70c9",
-      "specialty": "BTC",
-      "account_value": 1362362.33,
-      "asset_closed_pnl": 1330036.3,
-      "asset_fills_count": 598,
-      "pnl_week": 523388.12,
-      "pnl_month": 5957699.47,
-      "roi_month_pct": 204.15,
-      "win_rate_pct": 100.0,
-      "profit_factor": 1330036.3,
-      "trades_per_day": 42.6,
-      "current_leverage": 7.81,
-      "open_positions": [
-        {
-          "coin": "BTC",
-          "side": "short",
-          "size": -232.70483,
-          "entry_px": 64360.6
-        }
-      ],
-      "open_positions_count": 1,
-      "score": 117.39,
-      "updated_at_utc": "2026-12-15T00:19:04.026371+00:00"
-    },
-    {
       "address": "0xdfe5195e7cc1a2eca9b0df09d4646472a8c4a402",
       "specialty": "BTC",
-      "account_value": 405330.54,
+      "account_value": 429095.15,
       "asset_closed_pnl": 458608.27,
       "asset_fills_count": 1999,
-      "pnl_week": 113648.86,
-      "pnl_month": 1466365.43,
-      "roi_month_pct": 190.49,
+      "pnl_week": 149055.03,
+      "pnl_month": 1508929.7,
+      "roi_month_pct": 196.02,
       "win_rate_pct": 77.81,
       "profit_factor": 1.87,
       "trades_per_day": 10.9,
-      "current_leverage": 6.3,
+      "current_leverage": 5.9,
       "open_positions": [
         {
           "coin": "BTC",
@@ -125,22 +86,47 @@
         }
       ],
       "open_positions_count": 1,
-      "score": 107.51,
-      "updated_at_utc": "2026-12-15T00:20:14.029746+00:00"
+      "score": 108.89,
+      "updated_at_utc": "2026-12-15T18:04:11.814738+00:00"
+    },
+    {
+      "address": "0x0514f2f3e0277c47117e3f33d9390efb0acfbdfe",
+      "specialty": "BTC",
+      "account_value": 452794.04,
+      "asset_closed_pnl": 316429.09,
+      "asset_fills_count": 580,
+      "pnl_week": 264846.3,
+      "pnl_month": 913549.3,
+      "roi_month_pct": 145.81,
+      "win_rate_pct": 100.0,
+      "profit_factor": 316429.09,
+      "trades_per_day": 17.8,
+      "current_leverage": 10.29,
+      "open_positions": [
+        {
+          "coin": "BTC",
+          "side": "short",
+          "size": -64.0,
+          "entry_px": 55547.7
+        }
+      ],
+      "open_positions_count": 1,
+      "score": 108.55,
+      "updated_at_utc": "2026-12-15T18:05:13.419615+00:00"
     },
     {
       "address": "0xbfc79c444c41a74516bf31237ebf586a231480b4",
       "specialty": "BTC",
-      "account_value": 1153777.12,
+      "account_value": 1157072.7,
       "asset_closed_pnl": 81895.13,
       "asset_fills_count": 35,
-      "pnl_week": 794573.17,
-      "pnl_month": 2840193.45,
-      "roi_month_pct": 122.05,
+      "pnl_week": 727397.0,
+      "pnl_month": 2901525.73,
+      "roi_month_pct": 124.69,
       "win_rate_pct": 100.0,
       "profit_factor": 81895.13,
       "trades_per_day": 35.0,
-      "current_leverage": 6.16,
+      "current_leverage": 6.14,
       "open_positions": [
         {
           "coin": "BTC",
@@ -150,47 +136,22 @@
         }
       ],
       "open_positions_count": 1,
-      "score": 86.33,
-      "updated_at_utc": "2026-12-15T00:19:23.661963+00:00"
-    },
-    {
-      "address": "0xdd53c5297309130ab5fe5623dc905752e3342b13",
-      "specialty": "BTC",
-      "account_value": 9465687.16,
-      "asset_closed_pnl": 1432.85,
-      "asset_fills_count": 5,
-      "pnl_week": 736862.55,
-      "pnl_month": 3574254.29,
-      "roi_month_pct": 31.54,
-      "win_rate_pct": 100.0,
-      "profit_factor": 1432.85,
-      "trades_per_day": 5.0,
-      "current_leverage": 0.7,
-      "open_positions": [
-        {
-          "coin": "BTC",
-          "side": "short",
-          "size": -23.03481,
-          "entry_px": 49090.7
-        }
-      ],
-      "open_positions_count": 1,
-      "score": 74.64,
-      "updated_at_utc": "2026-12-15T00:19:17.753500+00:00"
+      "score": 86.98,
+      "updated_at_utc": "2026-12-15T18:03:27.709655+00:00"
     },
     {
       "address": "0xf899937184168b1d9dee75acbaa3fef0f52888db",
       "specialty": "BTC",
-      "account_value": 392522.79,
+      "account_value": 426272.53,
       "asset_closed_pnl": 68517.91,
       "asset_fills_count": 365,
-      "pnl_week": 262403.65,
-      "pnl_month": 1028561.75,
-      "roi_month_pct": 100.01,
+      "pnl_week": 229819.58,
+      "pnl_month": 1058924.44,
+      "roi_month_pct": 102.96,
       "win_rate_pct": 76.26,
       "profit_factor": 1.6,
       "trades_per_day": 4.3,
-      "current_leverage": 11.03,
+      "current_leverage": 10.15,
       "open_positions": [
         {
           "coin": "BTC",
@@ -200,8 +161,33 @@
         }
       ],
       "open_positions_count": 1,
-      "score": 73.6,
-      "updated_at_utc": "2026-12-15T00:21:03.915099+00:00"
+      "score": 74.13,
+      "updated_at_utc": "2026-12-15T18:04:50.398789+00:00"
+    },
+    {
+      "address": "0xc5f033a47dde827133850ced50009c3802c989ba",
+      "specialty": "BTC",
+      "account_value": 557827.56,
+      "asset_closed_pnl": 17228.5,
+      "asset_fills_count": 657,
+      "pnl_week": 318083.95,
+      "pnl_month": 2448901.47,
+      "roi_month_pct": 102.43,
+      "win_rate_pct": 72.0,
+      "profit_factor": 1.12,
+      "trades_per_day": 2.1,
+      "current_leverage": 11.28,
+      "open_positions": [
+        {
+          "coin": "BTC",
+          "side": "short",
+          "size": -139.33531,
+          "entry_px": 70989.6
+        }
+      ],
+      "open_positions_count": 1,
+      "score": 69.63,
+      "updated_at_utc": "2026-12-15T18:03:33.883984+00:00"
     }
   ]
 }
