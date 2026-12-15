@@ -21,7 +21,10 @@ DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "").strip()
 
 OUTPUT_FILE = os.getenv("BEST_TRADER_FILE", "best_trader.json").strip()
 
-MIN_ACCOUNT_VALUE = float(os.getenv("SCAN_MIN_ACCOUNT_USD", "5000"))
+# Plancher de compte abaissé à 1 000 $ : le scan du 2026-12-16 a rejeté 110
+# candidats en compte_hors_plage — le classement par ROI ramène de petits
+# comptes, et un scalper or sur 2 000 $ reste copiable (sizing proportionnel).
+MIN_ACCOUNT_VALUE = float(os.getenv("SCAN_MIN_ACCOUNT_USD", "1000"))
 # Pas de plafond de taille de compte par défaut : le diagnostic du 2026-12-15
 # a montré que le plafond de 10 M$ rejetait 42 des 120 candidats (les plus
 # gros PnL du leaderboard sont des comptes énormes). La pertinence d'un trader
@@ -34,15 +37,22 @@ MIN_WIN_RATE = float(os.getenv("SCAN_MIN_WIN_RATE", "0.50"))
 # Planchers PnL abaissés : en valeur absolue, ils excluaient les petits
 # scalpers spécialisés (un compte de 20 k$ qui gagne 800 $/mois est excellent
 # mais passait sous les 1 000 $). Le ROI mensuel reste le garde-fou qualité.
-MIN_WEEK_PNL = float(os.getenv("SCAN_MIN_WEEK_PNL", "50"))
-MIN_MONTH_PNL = float(os.getenv("SCAN_MIN_MONTH_PNL", "250"))
+MIN_WEEK_PNL = float(os.getenv("SCAN_MIN_WEEK_PNL", "25"))
+MIN_MONTH_PNL = float(os.getenv("SCAN_MIN_MONTH_PNL", "100"))
 MIN_MONTH_ROI = float(os.getenv("SCAN_MIN_MONTH_ROI", "0.05"))
-TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "250"))
+# 400 candidats : le scan du 2026-12-16 n'a trouvé aucun candidat or avec
+# 20 trades complets parmi 250 ; l'entonnoir doit aller plus loin dans le
+# classement ROI avant de conclure qu'il n'y a pas de scalper or.
+TOP_CANDIDATES = int(os.getenv("SCAN_TOP_CANDIDATES", "400"))
 
 # Critères « vrai scalper » : trades complets reconstruits depuis les fills,
 # jamais de métriques par fill.
-WINDOW_DAYS = float(os.getenv("SCAN_WINDOW_DAYS", "45"))
+# Fenêtre de 60 jours : laisse aux spécialistes or moins fréquents le temps
+# d'accumuler 20 trades complets (la fréquence est calculée sur l'étendue
+# réelle des trades, pas sur la fenêtre, donc pas de dilution).
+WINDOW_DAYS = float(os.getenv("SCAN_WINDOW_DAYS", "60"))
 MIN_COMPLETED_TRADES = int(os.getenv("SCAN_MIN_COMPLETED_TRADES", "20"))
+NEAR_MISS_MIN_TRADES = int(os.getenv("SCAN_NEAR_MISS_MIN_TRADES", "10"))
 MAX_MEDIAN_HOLD_HOURS = float(os.getenv("SCAN_MAX_MEDIAN_HOLD_HOURS", "12"))
 MIN_TRADES_PER_DAY = float(os.getenv("SCAN_MIN_TRADES_PER_DAY", "0.5"))
 MAX_DRAWDOWN_PCT = float(os.getenv("SCAN_MAX_DRAWDOWN_PCT", "25"))
@@ -346,11 +356,14 @@ def _near_misses(evals: list, limit: int = 3) -> list:
     meilleurs near-miss échouent tous sur le même critère, c'est ce seuil-là
     qu'il faut discuter.
     """
+    # Seuil near-miss abaissé à 10 trades : un candidat à 12 trades complets
+    # bloqué uniquement par trades_insuffisants doit être visible pour
+    # décider si le minimum de 20 est le bon curseur.
     pool = [
         e for e in evals
         if e.get("profile") is None
         and 1 <= len(e.get("failures") or []) <= 2
-        and (e.get("metrics") or {}).get("completed_trades", 0) >= MIN_COMPLETED_TRADES
+        and (e.get("metrics") or {}).get("completed_trades", 0) >= NEAR_MISS_MIN_TRADES
     ]
     pool.sort(key=lambda e: (len(e["failures"]), -float((e.get("metrics") or {}).get("expectancy_usd") or 0.0)))
     return [
