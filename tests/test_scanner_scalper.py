@@ -1,0 +1,117 @@
+"""Tests du scanner : trades complets, métriques honnêtes, filtre scalper."""
+
+import time
+
+import hyper_scanner as hs
+
+NOW_MS = int(time.time() * 1000)
+HOUR = 3600 * 1000
+DAY = 24 * HOUR
+
+
+def _fill(ts, side, sz, px, closed_pnl=0.0, fee=0.05, coin="PAXG"):
+    return {"time": ts, "side": side, "sz": sz, "px": px,
+            "closedPnl": closed_pnl, "fee": fee, "coin": coin}
+
+
+def _scalper_fills(n_trades=30, hold_hours=0.5):
+    fills = []
+    for i in range(n_trades):
+        open_ts = NOW_MS - (n_trades - i) * 8 * HOUR
+        close_ts = open_ts + int(hold_hours * HOUR)
+        win = i % 3 != 2  # 2 gagnants sur 3
+        pnl = 30.0 if win else -18.0
+        fills.append(_fill(open_ts, "B", 1.0, 3700.0))
+        fills.append(_fill(close_ts, "A", 1.0, 3705.0, closed_pnl=pnl))
+    return fills
+
+
+def _swing_fills():
+    fills = []
+    # 2 trades de 18 jours, comme le trader suivi actuel.
+    fills.append(_fill(NOW_MS - 40 * DAY, "A", 1.0, 3617.0))
+    fills.append(_fill(NOW_MS - 22 * DAY, "B", 1.0, 3690.0, closed_pnl=-500.0))
+    fills.append(_fill(NOW_MS - 20 * DAY, "A", 1.0, 3600.0))
+    fills.append(_fill(NOW_MS - 2 * DAY, "B", 1.0, 3550.0, closed_pnl=900.0))
+    return fills
+
+
+def test_reconstruction_trades_complets():
+    trades = hs.reconstruct_trades(_scalper_fills(10))
+    assert len(trades) == 10
+    assert all(t["duration_hours"] == 0.5 for t in trades)
+    # PnL net = closedPnl - frais (2 fills * 0.05)
+    assert trades[0]["net_pnl"] == 30.0 - 0.10
+
+
+def test_retournement_ferme_et_ouvre():
+    fills = [
+        _fill(NOW_MS - 3 * HOUR, "B", 1.0, 100.0),
+        _fill(NOW_MS - 2 * HOUR, "A", 2.0, 110.0, closed_pnl=10.0),  # flip
+        _fill(NOW_MS - 1 * HOUR, "B", 1.0, 105.0, closed_pnl=5.0),
+    ]
+    trades = hs.reconstruct_trades(fills)
+    assert len(trades) == 2
+    assert trades[0]["net_pnl"] == 10.0 - 0.10
+    assert trades[1]["net_pnl"] == 5.0 - 0.05
+
+
+def test_scalper_qualifie():
+    fills = _scalper_fills(30)
+    profile = hs._score_fills_subset(
+        fills, 50000.0, 3.0, {"week_pnl": 500, "month_pnl": 2000, "month_roi": 0.1},
+        "0xabc", "GOLD", [], total_net_pnl_all=400.0,
+    )
+    assert profile is not None
+    assert profile["completed_trades"] == 30
+    assert profile["median_hold_hours"] == 0.5
+    assert 60 < profile["win_rate_pct"] < 70
+    # Profit factor réel : (20*29.9) / (10*18.1) ≈ 3.3, pas un nombre délirant.
+    assert 2.5 < profile["profit_factor"] < 4.0
+    assert profile["qualified"] is True
+
+
+def test_swing_rejete():
+    profile = hs._score_fills_subset(
+        _swing_fills(), 684000.0, 5.0, {"week_pnl": 5000, "month_pnl": 20000, "month_roi": 0.5},
+        "0x8376", "GOLD", [], total_net_pnl_all=100000.0,
+    )
+    assert profile is None
+
+
+def test_echantillon_trop_petit_rejete():
+    profile = hs._score_fills_subset(
+        _scalper_fills(8), 50000.0, 3.0, {}, "0xabc", "GOLD", [], total_net_pnl_all=100.0,
+    )
+    assert profile is None
+
+
+def test_non_specialiste_rejete():
+    # Scalper or rentable mais qui gagne 10x plus sur d'autres actifs.
+    fills = _scalper_fills(30)
+    profile = hs._score_fills_subset(
+        fills, 50000.0, 3.0, {}, "0xabc", "GOLD", [], total_net_pnl_all=5000.0,
+    )
+    assert profile is None
+
+
+def test_drawdown_calcule():
+    trades = [
+        {"open_ts": NOW_MS - 3 * DAY, "close_ts": NOW_MS - 2 * DAY, "net_pnl": 100.0, "duration_hours": 1.0},
+        {"open_ts": NOW_MS - 2 * DAY, "close_ts": NOW_MS - 1 * DAY, "net_pnl": -60.0, "duration_hours": 1.0},
+        {"open_ts": NOW_MS - 1 * DAY, "close_ts": NOW_MS, "net_pnl": 20.0, "duration_hours": 1.0},
+    ]
+    m = hs.compute_trade_metrics(trades, 1000.0, 3.0)
+    assert m["max_drawdown_pct"] == 6.0
+    assert m["completed_trades"] == 3
+
+
+def test_cibles_precedentes_conservees(tmp_path, monkeypatch):
+    out = tmp_path / "best_trader.json"
+    out.write_text('{"best_gold": {"address": "0xold"}, "best_btc": null}')
+    monkeypatch.setattr(hs, "OUTPUT_FILE", str(out))
+    result = {"best_gold": None, "best_btc": {"address": "0xnew"}}
+    merged = hs._preserve_previous_targets(result)
+    assert merged["best_gold"]["address"] == "0xold"
+    assert merged["best_gold"]["stale"] is True
+    assert merged["best_btc"]["address"] == "0xnew"
