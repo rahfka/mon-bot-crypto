@@ -30,6 +30,9 @@ HL_PRIVATE_KEY = os.environ.get("HYPERLIQUID_PRIVATE_KEY", "").strip()
 HL_WALLET_ADDRESS = os.environ.get("HYPERLIQUID_WALLET_ADDRESS", "").strip()
 USE_TESTNET = os.environ.get("HYPERLIQUID_TESTNET", "false").lower() == "true"
 DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
+# Capital simulé en paper trading : à régler sur le capital réel envisagé
+# (DRY_RUN_BALANCE_USDC sur Render) pour que les tailles soient réalistes.
+DRY_RUN_BALANCE_USDC = float(os.environ.get("DRY_RUN_BALANCE_USDC", "82.93"))
 RUN_BOT_LOOP = os.environ.get("RUN_BOT_LOOP", "true").lower() == "true"
 
 exchange_config = {
@@ -372,6 +375,7 @@ last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
 last_closed_side = {sym: None for sym in cryptos}
 active_position_meta = {}
 dry_run_positions = {}
+dry_realized_total_usdc = 0.0  # PnL net cumulé du paper trading (capital simulé composé)
 
 last_pair_lines = {sym: "En attente du premier scan..." for sym in cryptos}
 last_pair_analysis = {
@@ -476,6 +480,7 @@ def save_daily_state():
                 "daily_losses": int(daily_losses),
                 "consecutive_losses": int(consecutive_losses),
                 "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
+                "dry_realized_total_usdc": float(dry_realized_total_usdc),
                 "daily_start_equity": daily_start_equity,
                 "copy_trading_enabled": bool(COPY_TRADING_ENABLED),
                 "copy_active_target": copy_active_target,
@@ -496,7 +501,7 @@ def save_daily_state():
 
 def load_daily_state():
     global current_day, daily_trades, daily_losses, consecutive_losses
-    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts
+    global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, dry_realized_total_usdc
     global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     global COPY_TRADING_ENABLED, copy_active_target, copy_opened_symbols
     try:
@@ -527,6 +532,8 @@ def load_daily_state():
                 except Exception:
                     pass
             if saved_day != today_str:
+                # Le capital simulé cumulé survit au changement de jour.
+                dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
                 active_position_meta = {
                     k: dict(v) for k, v in saved_meta.items() if isinstance(v, dict)
                 }
@@ -535,6 +542,7 @@ def load_daily_state():
             daily_losses = int(state.get("daily_losses", 0))
             consecutive_losses = int(state.get("consecutive_losses", 0))
             daily_realized_pnl_usdc = float(state.get("daily_realized_pnl_usdc", 0.0))
+            dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
             daily_start_equity = state.get("daily_start_equity")
             saved_bar_ts = state.get("last_trade_bar_ts", {}) or {}
             for k, v in saved_bar_ts.items():
@@ -1116,8 +1124,9 @@ def get_free_and_total_usdc():
     if DRY_RUN:
         with state_lock:
             used_dry = sum(p.get("margin_used", 0.0) for p in dry_run_positions.values())
-        free_dry = max(0.0, 82.93 - used_dry)
-        return free_dry, 82.93
+            equity_dry = DRY_RUN_BALANCE_USDC + dry_realized_total_usdc
+        free_dry = max(0.0, equity_dry - used_dry)
+        return free_dry, equity_dry
     if not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
         msg = "⚠️ HYPERLIQUID_PRIVATE_KEY ou HYPERLIQUID_WALLET_ADDRESS manquant dans les variables d'environnement."
         print(msg, flush=True)
@@ -1996,7 +2005,7 @@ def execute_entry_order(symbol, side, amount, live_price, dex_key, spot_mode):
 
 
 def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_bar_ts=None, balance_hint=None):
-    global daily_losses, consecutive_losses, daily_realized_pnl_usdc
+    global daily_losses, consecutive_losses, daily_realized_pnl_usdc, dry_realized_total_usdc
 
     side = pos["side"]
     contracts = float(pos["contracts"])
@@ -2084,6 +2093,8 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             last_trade_bar_ts[symbol] = closed_bar_ts
             last_close_epoch_sec[symbol] = time.time()
             daily_realized_pnl_usdc += net_real_pnl
+            if DRY_RUN:
+                dry_realized_total_usdc += net_real_pnl
             if net_real_pnl < 0:
                 daily_losses += 1
                 consecutive_losses += 1
@@ -3429,11 +3440,12 @@ DASHBOARD_HTML = """
 
         const ct = d.copy_trading || {};
         const tInfo = ct.target || {};
+        const cs = ct.settings || {};
         const addrTxt = tInfo.address ? `${tInfo.address.slice(0, 8)}...${tInfo.address.slice(-6)}` : 'Aucun';
         document.getElementById('copyStatus').innerHTML = `
           <div class="pair-card">
             <div class="pair-head">
-              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'}</span>
+              <span>Mode: ${ct.enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'}${ct.dry_run ? ' · SIMULATION' : ''}</span>
               <span class="badge">${escapeHtml(ct.status || '-')}</span>
             </div>
             <div class="metrics">
@@ -3443,6 +3455,13 @@ DASHBOARD_HTML = """
               <span>WinRate: <b>${fmt(tInfo.win_rate_pct, '%')}</b></span>
               <span>Trades/j: <b>${fmt(tInfo.trades_per_day)}</b></span>
               <span>Levier cible: <b>${fmt(tInfo.current_leverage, 'x')}</b></span>
+            </div>
+            <div class="metrics">
+              <span>Risque/trade: <b>${fmt(cs.risk_pct_per_trade, '%')}</b></span>
+              <span>Stop: <b>${fmt(cs.sl_pct, '%')}</b></span>
+              <span>Levier max copy: <b>${fmt(cs.max_leverage, 'x')}</b></span>
+              <span>Écart entrée max: <b>${fmt(cs.max_entry_deviation_pct, '%')}</b></span>
+              ${ct.dry_run ? `<span>Capital simulé: <b>${fmt(ct.dry_balance_usdc, ' USDC')}</b></span>` : ''}
             </div>
           </div>
         `;
@@ -3602,6 +3621,15 @@ def status():
                 "status": copy_last_status,
                 "target": active_t,
                 "targets_count": len(copy_last_targets or {}),
+                "dry_run": DRY_RUN,
+                "dry_balance_usdc": round(DRY_RUN_BALANCE_USDC + dry_realized_total_usdc, 2) if DRY_RUN else None,
+                "settings": {
+                    "risk_pct_per_trade": COPY_RISK_PCT_PER_TRADE,
+                    "sl_pct": COPY_SL_PCT,
+                    "max_leverage": COPY_MAX_LEVERAGE,
+                    "max_entry_deviation_pct": COPY_MAX_ENTRY_DEVIATION_PCT,
+                    "exit_confirmations": COPY_EXIT_CONFIRMATIONS,
+                },
             },
             "pairs_status": dict(last_pair_lines),
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},

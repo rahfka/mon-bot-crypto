@@ -13,6 +13,8 @@ services:
         value: "true"
       - key: DRY_RUN
         value: "true"
+      - key: DRY_RUN_BALANCE_USDC
+        sync: false
       - key: COPY_TRADING_ENABLED
         value: "false"
       - key: DASHBOARD_TOKEN
