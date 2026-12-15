@@ -233,35 +233,58 @@ def compute_trade_metrics(trades: list, account_value: float, span_days: float) 
     }
 
 
-def _score_fills_subset(fills_subset: list, account_value: float, current_leverage: float, metrics: dict, address: str, asset_tag: str, open_pos_list: list, total_net_pnl_all: float = 0.0) -> dict | None:
+def _evaluate_fills_subset(fills_subset: list, account_value: float, current_leverage: float, metrics: dict, address: str, asset_tag: str, open_pos_list: list, total_net_pnl_all: float = 0.0) -> dict:
+    """Évalue un sous-ensemble de fills : profil qualifié ou raisons d'échec.
+
+    Retourne {"profile": dict|None, "failures": [codes], "metrics": {...}}.
+    Les codes d'échec servent au diagnostic des seuils (voir run_scanner) :
+    sans eux, un scan sans qualifié ne dit pas quel critère bloque.
+    """
+    diag: dict = {"profile": None, "failures": [], "metrics": {}, "address": address, "asset": asset_tag}
     trades = reconstruct_trades(fills_subset)
+    diag["metrics"]["completed_trades"] = len(trades)
     if len(trades) < MIN_COMPLETED_TRADES:
-        return None
+        diag["failures"].append("trades_insuffisants")
+        return diag
 
     now_ms = time.time() * 1000.0
     last_close = max(t["close_ts"] for t in trades)
-    if (now_ms - last_close) / 86400000.0 > MAX_LAST_TRADE_AGE_DAYS:
-        return None
+    last_age_days = (now_ms - last_close) / 86400000.0
+    diag["metrics"]["last_trade_age_days"] = round(last_age_days, 2)
 
     span_days = max((max(t["close_ts"] for t in trades) - min(t["open_ts"] for t in trades)) / 86400000.0, 1.0)
     m = compute_trade_metrics(trades, account_value, span_days)
 
-    if m["net_pnl"] <= 0 or m["expectancy_usd"] <= 0:
-        return None
-    if m["win_rate"] < MIN_WIN_RATE:
-        return None
-    if m["median_hold_hours"] > MAX_MEDIAN_HOLD_HOURS:
-        return None
-    if not (MIN_TRADES_PER_DAY <= m["trades_per_day"] <= MAX_TRADES_PER_DAY):
-        return None
-    if m["max_drawdown_pct"] > MAX_DRAWDOWN_PCT:
-        return None
-
     asset_share = 1.0
     if total_net_pnl_all > 0:
         asset_share = m["net_pnl"] / total_net_pnl_all
-        if asset_share < MIN_ASSET_SHARE:
-            return None
+
+    diag["metrics"].update({
+        "net_pnl": round(m["net_pnl"], 2),
+        "win_rate_pct": round(m["win_rate"] * 100.0, 2),
+        "median_hold_hours": round(m["median_hold_hours"], 2),
+        "trades_per_day": round(m["trades_per_day"], 2),
+        "expectancy_usd": round(m["expectancy_usd"], 2),
+        "max_drawdown_pct": round(m["max_drawdown_pct"], 2),
+        "asset_pnl_share_pct": round(asset_share * 100.0, 1),
+    })
+
+    if last_age_days > MAX_LAST_TRADE_AGE_DAYS:
+        diag["failures"].append("dernier_trade_trop_ancien")
+    if m["net_pnl"] <= 0 or m["expectancy_usd"] <= 0:
+        diag["failures"].append("pnl_net_negatif")
+    if m["win_rate"] < MIN_WIN_RATE:
+        diag["failures"].append("win_rate_bas")
+    if m["median_hold_hours"] > MAX_MEDIAN_HOLD_HOURS:
+        diag["failures"].append("duree_mediane_longue")
+    if not (MIN_TRADES_PER_DAY <= m["trades_per_day"] <= MAX_TRADES_PER_DAY):
+        diag["failures"].append("frequence_hors_plage")
+    if m["max_drawdown_pct"] > MAX_DRAWDOWN_PCT:
+        diag["failures"].append("drawdown_eleve")
+    if total_net_pnl_all > 0 and asset_share < MIN_ASSET_SHARE:
+        diag["failures"].append("specialite_faible")
+    if diag["failures"]:
+        return diag
 
     roi_month = float(metrics.get("month_roi") or 0.0)
     score = (
@@ -274,7 +297,7 @@ def _score_fills_subset(fills_subset: list, account_value: float, current_levera
         - min(m["median_hold_hours"], 24.0) * 0.3
     )
 
-    return {
+    diag["profile"] = {
         "address": address,
         "specialty": asset_tag,
         "account_value": round(account_value, 2),
@@ -298,24 +321,66 @@ def _score_fills_subset(fills_subset: list, account_value: float, current_levera
         "score": round(score, 2),
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    return diag
 
 
-def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict | None, dict | None]:
+def _score_fills_subset(fills_subset: list, account_value: float, current_leverage: float, metrics: dict, address: str, asset_tag: str, open_pos_list: list, total_net_pnl_all: float = 0.0) -> dict | None:
+    """Profil qualifié ou None (compatibilité ; le diagnostic vit dans _evaluate_fills_subset)."""
+    return _evaluate_fills_subset(
+        fills_subset, account_value, current_leverage, metrics, address, asset_tag, open_pos_list, total_net_pnl_all
+    )["profile"]
+
+
+def _near_misses(evals: list, limit: int = 3) -> list:
+    """Candidats proches de la qualification : métriques calculées, ≤ 2 échecs.
+
+    Sert à calibrer les seuils avec des données plutôt qu'au hasard : si les
+    meilleurs near-miss échouent tous sur le même critère, c'est ce seuil-là
+    qu'il faut discuter.
+    """
+    pool = [
+        e for e in evals
+        if e.get("profile") is None
+        and 1 <= len(e.get("failures") or []) <= 2
+        and (e.get("metrics") or {}).get("completed_trades", 0) >= MIN_COMPLETED_TRADES
+    ]
+    pool.sort(key=lambda e: (len(e["failures"]), -float((e.get("metrics") or {}).get("expectancy_usd") or 0.0)))
+    return [
+        {"address": e["address"], "asset": e["asset"], "failures": e["failures"], "metrics": e["metrics"]}
+        for e in pool[:limit]
+    ]
+
+
+def _failure_counts(evals: list) -> dict:
+    counts: dict = {}
+    for e in evals:
+        for code in e.get("failures") or []:
+            counts[code] = counts.get(code, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def _wallet_failure(address: str, code: str) -> tuple[dict, dict]:
+    base = {"profile": None, "failures": [code], "metrics": {}, "address": address}
+    return ({**base, "asset": "GOLD"}, {**base, "asset": "BTC"})
+
+
+def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict, dict]:
+    """Retourne (éval GOLD, éval BTC) : profil ou raisons d'échec, par actif."""
     try:
         state = hl_info({"type": "clearinghouseState", "user": address})
         if not isinstance(state, dict):
-            return None, None
+            return _wallet_failure(address, "etat_indisponible")
 
         margin = state.get("marginSummary") or {}
         account_value = float(margin.get("accountValue") or 0.0)
         total_ntl_pos = float(margin.get("totalNtlPos") or 0.0)
 
         if not (MIN_ACCOUNT_VALUE <= account_value <= MAX_ACCOUNT_VALUE):
-            return None, None
+            return _wallet_failure(address, "compte_hors_plage")
 
         current_leverage = (total_ntl_pos / account_value) if account_value > 0 else 0.0
         if current_leverage > MAX_LEVERAGE:
-            return None, None
+            return _wallet_failure(address, "levier_eleve")
 
         open_gold = []
         open_btc = []
@@ -339,7 +404,7 @@ def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict |
         start_ms = int((time.time() - WINDOW_DAYS * 86400.0) * 1000.0)
         fills = hl_info({"type": "userFillsByTime", "user": address, "startTime": start_ms})
         if not isinstance(fills, list) or len(fills) < 5:
-            return None, None
+            return _wallet_failure(address, "fills_insuffisants")
 
         gold_fills = [f for f in fills if isinstance(f, dict) and is_gold_coin(f.get("coin", ""))]
         btc_fills = [f for f in fills if isinstance(f, dict) and is_btc_coin(f.get("coin", ""))]
@@ -354,13 +419,13 @@ def analyze_wallet_for_gold_and_btc(address: str, metrics: dict) -> tuple[dict |
             except Exception:
                 continue
 
-        gold_profile = _score_fills_subset(gold_fills, account_value, current_leverage, metrics, address, "GOLD", open_gold, total_net_pnl_all)
-        btc_profile = _score_fills_subset(btc_fills, account_value, current_leverage, metrics, address, "BTC", open_btc, total_net_pnl_all)
+        gold_eval = _evaluate_fills_subset(gold_fills, account_value, current_leverage, metrics, address, "GOLD", open_gold, total_net_pnl_all)
+        btc_eval = _evaluate_fills_subset(btc_fills, account_value, current_leverage, metrics, address, "BTC", open_btc, total_net_pnl_all)
 
-        return gold_profile, btc_profile
+        return gold_eval, btc_eval
     except Exception as e:
         print(f"[SCAN WARN] {address[:10]}...: {e}", flush=True)
-        return None, None
+        return _wallet_failure(address, "erreur_api")
 
 
 def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
@@ -382,21 +447,50 @@ def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
             candidates.append({"address": addr, **m})
 
     candidates.sort(key=lambda x: x["month_pnl"], reverse=True)
+    prefiltered = len(candidates)
     candidates = candidates[:top_n_candidates]
+
+    print(
+        f"[SCAN DIAG] Leaderboard: {len(rows)} lignes, {prefiltered} après pré-filtre "
+        f"(semaine ≥ {MIN_WEEK_PNL:.0f} $, mois ≥ {MIN_MONTH_PNL:.0f} $, ROI mois ≥ {MIN_MONTH_ROI * 100:.0f} %), "
+        f"{len(candidates)} analysés.",
+        flush=True,
+    )
 
     gold_traders = []
     btc_traders = []
+    gold_evals = []
+    btc_evals = []
 
     for c in candidates:
-        g_prof, b_prof = analyze_wallet_for_gold_and_btc(c["address"], c)
-        if g_prof:
-            gold_traders.append(g_prof)
-        if b_prof:
-            btc_traders.append(b_prof)
+        g_eval, b_eval = analyze_wallet_for_gold_and_btc(c["address"], c)
+        gold_evals.append(g_eval)
+        btc_evals.append(b_eval)
+        if g_eval.get("profile"):
+            gold_traders.append(g_eval["profile"])
+        if b_eval.get("profile"):
+            btc_traders.append(b_eval["profile"])
         time.sleep(0.4)
 
     gold_traders.sort(key=lambda x: x["score"], reverse=True)
     btc_traders.sort(key=lambda x: x["score"], reverse=True)
+
+    near_gold = _near_misses(gold_evals)
+    near_btc = _near_misses(btc_evals)
+    for asset, evals, qualified, near in (
+        ("GOLD", gold_evals, gold_traders, near_gold),
+        ("BTC", btc_evals, btc_traders, near_btc),
+    ):
+        print(
+            f"[SCAN DIAG] {asset}: {len(evals)} évalués, {len(qualified)} qualifiés; "
+            f"échecs par critère: {_failure_counts(evals)}",
+            flush=True,
+        )
+        for nm in near:
+            print(
+                f"[SCAN DIAG] {asset} near-miss {nm['address'][:10]}... échecs={nm['failures']} métriques={nm['metrics']}",
+                flush=True,
+            )
 
     return {
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -404,6 +498,15 @@ def run_scanner(top_n_candidates: int = TOP_CANDIDATES) -> dict:
         "best_btc": btc_traders[0] if btc_traders else None,
         "top_gold": gold_traders[:5],
         "top_btc": btc_traders[:5],
+        "near_miss_gold": near_gold,
+        "near_miss_btc": near_btc,
+        "scan_diagnostics": {
+            "leaderboard_rows": len(rows),
+            "after_prefilter": prefiltered,
+            "analyzed": len(candidates),
+            "gold_failures": _failure_counts(gold_evals),
+            "btc_failures": _failure_counts(btc_evals),
+        },
     }
 
 

@@ -106,6 +106,39 @@ def test_drawdown_calcule():
     assert m["completed_trades"] == 3
 
 
+def test_diagnostic_raisons_echec():
+    # Swing : rejeté pour échantillon insuffisant, raison explicite.
+    ev = hs._evaluate_fills_subset(
+        _swing_fills(), 684000.0, 5.0, {}, "0x8376", "GOLD", [], total_net_pnl_all=100000.0,
+    )
+    assert ev["profile"] is None
+    assert "trades_insuffisants" in ev["failures"]
+
+    # Non-spécialiste : la raison nomme le critère de spécialité.
+    ev = hs._evaluate_fills_subset(
+        _scalper_fills(30), 50000.0, 3.0, {}, "0xabc", "GOLD", [], total_net_pnl_all=5000.0,
+    )
+    assert ev["profile"] is None
+    assert "specialite_faible" in ev["failures"]
+    assert ev["metrics"]["completed_trades"] == 30
+
+
+def test_near_miss_et_comptage():
+    evals = [
+        {"profile": None, "failures": ["specialite_faible"], "address": "0xnear", "asset": "GOLD",
+         "metrics": {"completed_trades": 30, "expectancy_usd": 12.0}},
+        {"profile": None, "failures": ["win_rate_bas", "drawdown_eleve", "pnl_net_negatif"], "address": "0xfar", "asset": "GOLD",
+         "metrics": {"completed_trades": 40, "expectancy_usd": -3.0}},
+        {"profile": {"address": "0xok"}, "failures": [], "address": "0xok", "asset": "GOLD",
+         "metrics": {"completed_trades": 25, "expectancy_usd": 9.0}},
+    ]
+    near = hs._near_misses(evals)
+    assert [n["address"] for n in near] == ["0xnear"]
+    counts = hs._failure_counts(evals)
+    assert counts["specialite_faible"] == 1
+    assert counts["win_rate_bas"] == 1
+
+
 def test_cibles_precedentes_conservees(tmp_path, monkeypatch):
     out = tmp_path / "best_trader.json"
     out.write_text('{"best_gold": {"address": "0xold"}, "best_btc": null}')
