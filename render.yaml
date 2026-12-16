@@ -39,5 +39,11 @@ services:
         value: "2"
       - key: COPY_BTC_EVERY_DAY
         value: "true"
+      - key: PRO_SCALPING_ENABLED
+        value: "true"
+      - key: PRO_RISK_PCT_PER_TRADE
+        value: "1.0"
+      - key: PRO_MAX_LEVERAGE
+        value: "10"
       - key: REQUIRE_EXCHANGE_SL
         value: "true"

@@ -23,6 +23,7 @@ from copy_engine import (
     normalize_coin,
     trader_holds_same_side,
 )
+from pro_scalping import evaluate_pro_signal
 
 app = Flask(__name__)
 
@@ -112,6 +113,15 @@ WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "tr
 # scalper or ; limiter le BTC au week-end priverait le bot de trades.
 # COPY_BTC_EVERY_DAY=false restaure l'ancien planning (or en semaine, BTC le week-end).
 COPY_BTC_EVERY_DAY = os.environ.get("COPY_BTC_EVERY_DAY", "true").lower() == "true"
+# Scalping professionnel autonome (4h biais / 1h structure / 15m déclencheur).
+# Décidé le 2026-12-16 : le copy seul laisse passer les mouvements quand le
+# trader suivi n'entre pas. Le copy garde la priorité ; le pro scalping ne
+# trade que lorsque le bot est flat après le cycle copy, avec les mêmes
+# garde-fous (risque 1 %, stop exchange vérifié, limites journalières).
+PRO_SCALPING_ENABLED = os.environ.get("PRO_SCALPING_ENABLED", "true").lower() == "true"
+PRO_RISK_PCT_PER_TRADE = float(os.environ.get("PRO_RISK_PCT_PER_TRADE", "1.0"))
+PRO_MAX_LEVERAGE = int(os.environ.get("PRO_MAX_LEVERAGE", "10"))
+PRO_COOLDOWN_SECONDS = float(os.environ.get("PRO_COOLDOWN_SECONDS", "900"))
 
 CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
 
@@ -376,6 +386,7 @@ brain_last_ok_utc = None
 
 copy_active_target: dict | None = None
 copy_last_status = "Initialisation..."
+pro_last_status = "Initialisation..."
 copy_last_targets: dict = {}
 copy_active_asset_mode = get_active_copy_asset_mode()
 copy_opened_symbols: set[str] = set()
@@ -2401,6 +2412,150 @@ def open_position_with_side(
     return True, msg, free_usdc, total_open_positions, used_margin_usdc
 
 
+def _pro_tf_snapshot(symbol: str, timeframe: str, limit: int) -> dict:
+    """Instantané d'indicateurs sur la dernière bougie clôturée du timeframe."""
+    dex_key = _dex_key_for_symbol(symbol)
+    ohlcv = _fetch_ohlcv_safe(symbol, timeframe=timeframe, limit=limit, dex_key=dex_key)
+    if not ohlcv or len(ohlcv) < 30:
+        return {}
+    df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    close = df["close"].astype(float)
+    ema21 = close.ewm(span=21, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+    ema200 = close.ewm(span=200, adjust=False).mean()
+    rsi7 = wilders_rsi(close, period=7)
+    atr = calculate_atr(df)
+    adx = calculate_adx(df, atr)
+    vol_mean = df["volume"].astype(float).rolling(20).mean()
+    i = -2  # dernière bougie clôturée
+    c = float(close.iloc[i])
+    a = float(atr.iloc[i])
+    vm = float(vol_mean.iloc[i]) if pd.notna(vol_mean.iloc[i]) else 0.0
+    return {
+        "open": float(df["open"].iloc[i]),
+        "high": float(df["high"].iloc[i]),
+        "low": float(df["low"].iloc[i]),
+        "close": c,
+        "ema21": float(ema21.iloc[i]),
+        "ema50": float(ema50.iloc[i]),
+        "ema200": float(ema200.iloc[i]),
+        "rsi7": float(rsi7.iloc[i]) if pd.notna(rsi7.iloc[i]) else 50.0,
+        "rsi7_prev": float(rsi7.iloc[i - 1]) if pd.notna(rsi7.iloc[i - 1]) else 50.0,
+        "atr": a,
+        "atr_pct": (a / c * 100.0) if c > 0 else 0.0,
+        "adx": float(adx.iloc[i]) if pd.notna(adx.iloc[i]) else 0.0,
+        "vol_ratio": (float(df["volume"].iloc[i]) / vm) if vm > 0 else 1.0,
+    }
+
+
+def execute_pro_scalping_cycle(
+    now_utc: pd.Timestamp,
+    equity_ref: float,
+    free_usdc: float,
+    used_margin_usdc: float,
+    positions_snapshot: dict,
+    total_open_positions: int,
+    daily_stop_active: bool,
+):
+    """Scalping pro autonome : ne trade que flat, après le cycle copy.
+
+    Le copy garde la priorité (il tourne avant). Mêmes garde-fous que le
+    copy : risque par trade, stop exchange vérifié à l'entrée (échec =
+    fermeture immédiate), limites journalières, une seule position.
+    """
+    global pro_last_status
+    if not PRO_SCALPING_ENABLED:
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if daily_stop_active:
+        with state_lock:
+            pro_last_status = "Stop journalier actif"
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if total_open_positions >= 1:
+        with state_lock:
+            pro_last_status = "1 trade déjà actif (pas de 2e trade)"
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    equity = float(equity_ref or free_usdc or 0.0)
+    symbols = [
+        s for s in cryptos
+        if (PAIR_CONFIGS.get(s) and PAIR_CONFIGS[s].asset_class in ("major", "gold"))
+    ]
+    for symbol in symbols:
+        with state_lock:
+            last_close_sec = float(last_close_epoch_sec.get(symbol) or 0.0)
+        if PRO_COOLDOWN_SECONDS > 0 and last_close_sec > 0 and (time.time() - last_close_sec) < PRO_COOLDOWN_SECONDS:
+            continue
+        h4 = _pro_tf_snapshot(symbol, "4h", 240)
+        h1 = _pro_tf_snapshot(symbol, "1h", 140)
+        m15 = _pro_tf_snapshot(symbol, "15m", 140)
+        if not h4 or not h1 or not m15:
+            print(f"[PRO] {symbol} : données insuffisantes (4h/1h/15m)", flush=True)
+            continue
+        sig = evaluate_pro_signal(h4, h1, m15)
+        if not sig.get("side"):
+            reasons = " ; ".join(sig.get("blocked_by") or ["aucune condition"])
+            with state_lock:
+                pro_last_status = f"{symbol} : {reasons}"
+            print(f"[PRO] {symbol} pas de trade — {reasons}", flush=True)
+            continue
+
+        side = str(sig["side"])
+        sl_pct = float(sig["sl_pct"])
+        tp_pct = float(sig["tp_pct"])
+        px_live = get_current_price(symbol, m15.get("close"), fetch_ticker_allowed=True)
+        if px_live <= 0:
+            continue
+        risk_notional = compute_risk_notional(equity, PRO_RISK_PCT_PER_TRADE, sl_pct, MAX_OPEN_NOTIONAL_USDC)
+        if risk_notional < COPY_MIN_DELTA_USDC:
+            print(f"[PRO] {symbol} notionnel trop faible ({risk_notional:.2f} USDC)", flush=True)
+            continue
+        cfg_s = PAIR_CONFIGS.get(symbol)
+        symbol_max_lev = get_max_leverage_for_symbol(symbol, cfg_s) if cfg_s else PRO_MAX_LEVERAGE
+        eff_lev = int(max(1, min(float(PRO_MAX_LEVERAGE), float(symbol_max_lev))))
+        amt = _safe_amount_precision(symbol, risk_notional / px_live)
+        if amt <= 0:
+            continue
+        actual_notional = amt * px_live
+        req_margin = actual_notional / eff_lev
+        if free_usdc < req_margin:
+            print(f"[PRO] {symbol} marge insuffisante ({free_usdc:.2f} < {req_margin:.2f})", flush=True)
+            continue
+        risk_usdc = equity * PRO_RISK_PCT_PER_TRADE / 100.0
+        if not DRY_RUN:
+            set_initial_leverage(symbol, eff_lev)
+        now_bar_ts = int(pd.Timestamp.now("UTC").timestamp() * 1000)
+        ok_open, msg_open, free_usdc, total_open_positions, used_margin_usdc = open_position_with_side(
+            symbol=symbol,
+            chosen_side=side,
+            amount=amt,
+            required_margin=req_margin,
+            live_price=px_live,
+            eff_leverage=eff_lev,
+            spot_mode=False,
+            sl_dist_ratio=sl_pct / 100.0,
+            tp_dist_ratio=tp_pct / 100.0,
+            current_bar_ts=now_bar_ts,
+            free_usdc=free_usdc,
+            used_margin_usdc=used_margin_usdc,
+            total_open_positions=total_open_positions,
+            is_copy_trade=False,
+            max_loss_usdc=risk_usdc,
+        )
+        status_line = (
+            f"[PRO] Signal {side.upper()} {symbol} @ {px_live:.2f} | SL {sl_pct:.2f} % TP {tp_pct:.2f} % | "
+            f"Notionnel {actual_notional:.2f} USDC @ {eff_lev}x | Risque max {risk_usdc:.2f} USDC | {msg_open}"
+        )
+        with state_lock:
+            pro_last_status = status_line
+        print(status_line, flush=True)
+        if ok_open:
+            positions_snapshot = fetch_positions_snapshot()
+            total_open_positions = len(positions_snapshot)
+        break  # une seule entrée par cycle
+
+    return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+
 def execute_copy_trading_cycle(
     now_utc: pd.Timestamp,
     equity_ref: float,
@@ -2989,9 +3144,11 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
-        if copy_enabled_now:
-            line = f"👁️ Copy-trading actif : en attente de position cible sur {symbol}"
-            analysis["status"] = "Copy-Trading actif"
+        if copy_enabled_now or PRO_SCALPING_ENABLED:
+            # Entrées autonomes legacy désactivées : le copy et le scalping
+            # pro (cycle dédié) sont les seules sources d'entrées.
+            line = f"👁️ Copy + scalping pro actifs : entrées gérées par les cycles dédiés sur {symbol}"
+            analysis["status"] = "Copy/Pro actifs"
             analysis["detail"] = line
             return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
@@ -3208,6 +3365,19 @@ def bot_loop():
         with state_lock:
             scan_phase = "Sync Copy-Trading..."
         free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_copy_trading_cycle(
+            now_utc=now_utc,
+            equity_ref=equity_ref,
+            free_usdc=free_usdc,
+            used_margin_usdc=used_margin_usdc,
+            positions_snapshot=positions_snapshot,
+            total_open_positions=total_open_positions,
+            daily_stop_active=stop_hit,
+        )
+
+        # Scalping pro autonome : seulement si le copy n'a rien ouvert.
+        with state_lock:
+            scan_phase = "Scalping pro (4h/1h/15m)..."
+        free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_pro_scalping_cycle(
             now_utc=now_utc,
             equity_ref=equity_ref,
             free_usdc=free_usdc,
@@ -3666,6 +3836,13 @@ def status():
                     "exit_confirmations": COPY_EXIT_CONFIRMATIONS,
                     "btc_every_day": COPY_BTC_EVERY_DAY,
                 },
+            },
+            "pro_scalping": {
+                "enabled": PRO_SCALPING_ENABLED,
+                "status": pro_last_status,
+                "risk_pct_per_trade": PRO_RISK_PCT_PER_TRADE,
+                "max_leverage": PRO_MAX_LEVERAGE,
+                "timeframes": "4h biais / 1h structure / 15m déclencheur",
             },
             "pairs_status": dict(last_pair_lines),
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
