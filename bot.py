@@ -410,6 +410,11 @@ last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
 pro_rearm_state: dict[str, dict] = {}
 trade_journal: list[dict] = []
 _journal_pending_meta: dict[str, dict] = {}
+# Positions de traders déjà stoppées en copie : ne jamais re-copier la
+# même position (même trader, même coin, même sens, entrée proche) —
+# le 2026-12-16, le bot a re-copié 42 s après le stop la position encore
+# ouverte du trader suivi.
+stopped_copy_positions: list[dict] = []
 last_closed_side = {sym: None for sym in cryptos}
 active_position_meta = {}
 dry_run_positions = {}
@@ -534,6 +539,7 @@ def _build_daily_state_dict() -> dict:
             "active_position_meta": serialized_meta,
             "pro_rearm_state": {k: dict(v) for k, v in pro_rearm_state.items() if isinstance(v, dict)},
             "trade_journal": list(trade_journal)[-100:],
+            "stopped_copy_positions": [dict(x) for x in stopped_copy_positions][-50:],
         }
 
 
@@ -554,7 +560,7 @@ def _apply_daily_state_dict(state: dict) -> bool:
     global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, dry_realized_total_usdc
     global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     global COPY_TRADING_ENABLED, copy_active_target, copy_opened_symbols
-    global pro_rearm_state, trade_journal
+    global pro_rearm_state, trade_journal, stopped_copy_positions
     try:
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
@@ -584,6 +590,8 @@ def _apply_daily_state_dict(state: dict) -> bool:
             }
             saved_journal = state.get("trade_journal", []) or []
             trade_journal = [dict(x) for x in saved_journal if isinstance(x, dict)][-100:]
+            saved_stopped = state.get("stopped_copy_positions", []) or []
+            stopped_copy_positions = [dict(x) for x in saved_stopped if isinstance(x, dict)][-50:]
             if saved_day != today_str:
                 # Le capital simulé cumulé survit au changement de jour.
                 dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
@@ -1666,6 +1674,16 @@ def sync_external_closures(missing_symbols: list[str]):
                         pro_rearm_state[sym] = rearm_on_stop(
                             pro_rearm_state.get(sym), str(jmeta["side"]), int(now_sec * 1000)
                         )
+                    # Anti-re-copie : une position de trader déjà stoppée
+                    # en copie ne sera jamais re-copiée.
+                    if jsource == "copy" and realized_delta < 0:
+                        stopped_copy_positions.append({
+                            "trader": str(jmeta.get("copy_trader_address") or ""),
+                            "coin": str(jmeta.get("copy_coin") or ""),
+                            "side": str(jmeta.get("side") or ""),
+                            "entry_price": float(jmeta.get("entry_price") or 0.0),
+                        })
+                        del stopped_copy_positions[:-50]
                 save_daily_state()
         except Exception as e:
             print(f"⚠️ Note: sync clôture externe impossible sur {sym}: {e}", flush=True)
@@ -2751,10 +2769,21 @@ def execute_copy_trading_cycle(
         enabled = COPY_TRADING_ENABLED
         override_addr = COPY_OVERRIDE_TARGET
 
+    # Copy désactivé mais position copiée encore ouverte : mode gestion
+    # seule — la sortie synchronisée continue (sinon la position serait
+    # orpheline : plus aucune sortie sur décision du trader), mais aucune
+    # nouvelle entrée n'est prise.
+    manage_only = False
     if not enabled:
         with state_lock:
-            copy_last_status = f"Désactivé (mode {asset_mode})"
-        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            has_open_copy = any(s in positions_snapshot for s in copy_opened_symbols)
+        if not has_open_copy:
+            with state_lock:
+                copy_last_status = f"Désactivé (mode {asset_mode})"
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        manage_only = True
+        with state_lock:
+            copy_last_status = "Copy désactivé : gestion de la position copiée ouverte (sortie synchronisée)"
 
     equity = float(equity_ref or free_usdc or 0.0)
 
@@ -2842,6 +2871,9 @@ def execute_copy_trading_cycle(
             return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
         # --- 2) Entrées : seulement si flat et stop journalier inactif ---
+        if manage_only:
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
         if daily_stop_active:
             with state_lock:
                 copy_last_status = "Stop journalier actif (sorties synchronisées maintenues)"
@@ -2894,6 +2926,30 @@ def execute_copy_trading_cycle(
             msg = (
                 f"Entrée refusée sur {coin_val} : prix déjà à {deviation:.2f} % de l'entrée du trader "
                 f"(max {COPY_MAX_ENTRY_DEVIATION_PCT:.2f} %)"
+            )
+            with state_lock:
+                copy_last_status = msg
+            print(f"[COPY] {msg}", flush=True)
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        # Anti-re-copie : ne jamais re-copier une position de trader déjà
+        # stoppée en copie (même trader, coin, sens, entrée proche).
+        trader_addr_now = str(res.get("target_address") or "")
+        target_entry_now = float(target_info.get("entry_price") or 0.0)
+        target_side_now = str(target_info.get("side") or "")
+        with state_lock:
+            already_stopped = any(
+                sp.get("trader") == trader_addr_now
+                and str(sp.get("coin") or "").upper() == coin_val.upper()
+                and sp.get("side") == target_side_now
+                and target_entry_now > 0
+                and abs(float(sp.get("entry_price") or 0.0) - target_entry_now) / target_entry_now <= 0.005
+                for sp in stopped_copy_positions
+            )
+        if already_stopped:
+            msg = (
+                f"Entrée refusée sur {coin_val} : position du trader déjà stoppée en copie "
+                f"(pas de re-copie de la même position)"
             )
             with state_lock:
                 copy_last_status = msg
