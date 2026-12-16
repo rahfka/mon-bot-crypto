@@ -1,86 +1,156 @@
-"""Tests du scalping pro multi-timeframe (signaux purs, sans réseau)."""
+"""Tests stratégie v2 : biais 1D, confirmation 4H, trailing R, garde rearm."""
 
 import pro_scalping
 
 
+def _d1_long():
+    return {"close": 110.0, "ema50": 105.0, "ema200": 100.0}
+
+
+def _d1_short():
+    return {"close": 90.0, "ema50": 95.0, "ema200": 100.0}
+
+
 def _h4_long():
-    return {"close": 47000.0, "ema50": 46000.0, "ema200": 44000.0}
+    return {"ema21": 106.0, "ema50": 104.0, "adx": 28.0}
 
 
-def _h1_long():
-    return {"ema21": 46500.0, "ema50": 45500.0, "adx": 28.0}
+def _h4_short():
+    return {"ema21": 94.0, "ema50": 96.0, "adx": 28.0}
 
 
 def _m15_long_trigger():
     return {
-        "open": 46800.0,
-        "high": 47100.0,
-        "low": 46650.0,
-        "close": 47050.0,
-        "ema21": 46850.0,
-        "atr": 120.0,
-        "atr_pct": 0.26,
-        "rsi7": 58.0,
-        "rsi7_prev": 52.0,
-        "vol_ratio": 1.3,
+        "open": 104.0, "high": 106.0, "low": 103.8, "close": 105.5,
+        "ema21": 104.2, "atr": 1.0, "atr_pct": 0.30,
+        "rsi7": 58.0, "rsi7_prev": 52.0, "vol_ratio": 1.3,
+    }
+
+
+def _m15_short_trigger():
+    return {
+        "open": 96.0, "high": 96.2, "low": 94.0, "close": 94.5,
+        "ema21": 95.8, "atr": 1.0, "atr_pct": 0.30,
+        "rsi7": 42.0, "rsi7_prev": 48.0, "vol_ratio": 1.3,
     }
 
 
 def test_signal_long_complet():
-    sig = pro_scalping.evaluate_pro_signal(_h4_long(), _h1_long(), _m15_long_trigger())
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), _h4_long(), _m15_long_trigger())
     assert sig["side"] == "long"
-    # SL = 1.2 x ATR% = 0.312 %, TP = 2R
-    assert sig["sl_pct"] == 0.312
-    assert sig["tp_pct"] == 0.624
-    assert sig["blocked_by"] == []
+    assert sig["bias"] == "long"
+    assert sig["sl_pct"] == 0.36
+    assert sig["tp_pct"] == 1.44  # plafond 4R
 
 
-def test_signal_short_miroir():
-    h4 = {"close": 43000.0, "ema50": 44000.0, "ema200": 46000.0}
-    h1 = {"ema21": 43500.0, "ema50": 44500.0, "adx": 30.0}
-    m15 = {
-        "open": 43200.0, "high": 43350.0, "low": 42900.0, "close": 42950.0,
-        "ema21": 43150.0, "atr": 110.0, "atr_pct": 0.26,
-        "rsi7": 42.0, "rsi7_prev": 48.0, "vol_ratio": 1.2,
-    }
-    sig = pro_scalping.evaluate_pro_signal(h4, h1, m15)
+def test_signal_short_complet():
+    sig = pro_scalping.evaluate_pro_signal(_d1_short(), _h4_short(), _m15_short_trigger())
     assert sig["side"] == "short"
+    assert sig["bias"] == "short"
 
 
-def test_biais_4h_neutre_bloque():
-    h4 = {"close": 44500.0, "ema50": 43800.0, "ema200": 44000.0}
-    sig = pro_scalping.evaluate_pro_signal(h4, _h1_long(), _m15_long_trigger())
+def test_biais_1d_neutre_bloque():
+    d1 = {"close": 101.0, "ema50": 99.0, "ema200": 100.0}
+    sig = pro_scalping.evaluate_pro_signal(d1, _h4_long(), _m15_long_trigger())
     assert sig["side"] is None
-    assert any("biais 4h" in r for r in sig["blocked_by"])
+    assert any("1D" in r for r in sig["blocked_by"])
 
 
-def test_adx_faible_bloque():
-    h1 = {"ema21": 46500.0, "ema50": 45500.0, "adx": 12.0}
-    sig = pro_scalping.evaluate_pro_signal(_h4_long(), h1, _m15_long_trigger())
+def test_contre_tendance_1d_bloque():
+    # Biais 1D haussier mais structure 4H baissière : pas de short, pas de long.
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), _h4_short(), _m15_short_trigger())
     assert sig["side"] is None
-    assert any("ADX" in r for r in sig["blocked_by"])
+    assert sig["bias"] == "long"
 
 
-def test_sans_repli_bloque():
+def test_adx_4h_faible_bloque():
+    h4 = _h4_long()
+    h4["adx"] = 15.0
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), h4, _m15_long_trigger())
+    assert sig["side"] is None
+    assert any("ADX 4H" in r for r in sig["blocked_by"])
+
+
+def test_pas_de_repli_bloque():
     m15 = _m15_long_trigger()
-    m15["low"] = 47000.0  # jamais revenu vers l'EMA21 (46850 + 0.5*120 = 46910)
-    sig = pro_scalping.evaluate_pro_signal(_h4_long(), _h1_long(), m15)
+    m15["low"] = 106.0
+    m15["close"] = 107.0
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), _h4_long(), m15)
     assert sig["side"] is None
     assert any("repli" in r for r in sig["blocked_by"])
 
 
-def test_sl_borne():
+def test_volume_faible_bloque():
     m15 = _m15_long_trigger()
-    m15["atr_pct"] = 0.79  # 1.2 x 0.79 = 0.948 -> borné à 0.80
-    sig = pro_scalping.evaluate_pro_signal(_h4_long(), _h1_long(), m15)
-    assert sig["side"] == "long"
-    assert sig["sl_pct"] == 0.80
-    assert sig["tp_pct"] == 1.60
+    m15["vol_ratio"] = 0.5
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), _h4_long(), m15)
+    assert sig["side"] is None
+    assert any("volume" in r for r in sig["blocked_by"])
 
 
-def test_bot_pro_defaults():
-    import bot
+# --- Trailing « laisser courir » ---
 
-    assert bot.PRO_SCALPING_ENABLED is True
-    assert bot.PRO_RISK_PCT_PER_TRADE == 1.0
-    assert bot.PRO_MAX_LEVERAGE == 10
+def test_trailing_long_phases():
+    entry, sl_pct = 100.0, 0.5
+    # Avant +1R : stop initial.
+    assert pro_scalping.trailing_sl_price("long", entry, 100.3, sl_pct, 0.6) == 99.5
+    # Entre +1R et +1,5R : breakeven frais couverts (+0,10 %).
+    assert pro_scalping.trailing_sl_price("long", entry, 100.6, sl_pct, 1.2) == 100.1
+    # À partir de +1,5R : trailing 0,5R (0,25) derrière le pic.
+    assert pro_scalping.trailing_sl_price("long", entry, 102.0, sl_pct, 4.0) == 101.75
+    # Le trailing ne repasse jamais sous le breakeven.
+    assert pro_scalping.trailing_sl_price("long", entry, 100.8, sl_pct, 1.6) == 100.55
+
+
+def test_trailing_short_phases():
+    entry, sl_pct = 100.0, 0.5
+    assert pro_scalping.trailing_sl_price("short", entry, 99.7, sl_pct, 0.6) == 100.5
+    assert pro_scalping.trailing_sl_price("short", entry, 99.4, sl_pct, 1.2) == 99.9
+    assert pro_scalping.trailing_sl_price("short", entry, 98.0, sl_pct, 4.0) == 98.25
+
+
+def test_exit_reason():
+    assert pro_scalping.exit_reason_for(0.4, -1.0) == "SL"
+    assert pro_scalping.exit_reason_for(1.2, 0.1) == "BE"
+    assert pro_scalping.exit_reason_for(2.0, 1.4) == "TRAIL"
+    assert pro_scalping.exit_reason_for(4.0, 3.9) == "TP"
+
+
+def test_r_multiple():
+    assert pro_scalping.compute_r_multiple(0.35, 0.175) == 2.0
+    assert pro_scalping.compute_r_multiple(-0.175, 0.175) == -1.0
+    assert pro_scalping.compute_r_multiple(1.0, 0.0) == 0.0
+
+
+# --- Garde « signal complet nouveau » ---
+
+def test_rearm_bloque_reentree_immediate():
+    state = pro_scalping.rearm_on_stop(None, "short", 1000)
+    allowed, state = pro_scalping.rearm_update(state, "short", 1000)
+    assert allowed is False
+    # Même bougie, signal toujours présent : toujours bloqué.
+    allowed, state = pro_scalping.rearm_update(state, "short", 1000)
+    assert allowed is False
+
+
+def test_rearm_reset_puis_nouveau_signal():
+    state = pro_scalping.rearm_on_stop(None, "short", 1000)
+    # Bougie suivante sans signal : réinitialisation observée.
+    allowed, state = pro_scalping.rearm_update(state, None, 2000)
+    assert allowed is True
+    assert state["need_reset"] is False
+    # Nouveau signal complet ensuite : autorisé.
+    allowed, state = pro_scalping.rearm_update(state, "short", 3000)
+    assert allowed is True
+
+
+def test_rearm_sens_oppose_autorise():
+    state = pro_scalping.rearm_on_stop(None, "short", 1000)
+    allowed, state = pro_scalping.rearm_update(state, "long", 1000)
+    assert allowed is True
+    assert state["need_reset"] is False
+
+
+def test_rearm_sans_stop_toujours_autorise():
+    allowed, _ = pro_scalping.rearm_update(None, "long", 5000)
+    assert allowed is True

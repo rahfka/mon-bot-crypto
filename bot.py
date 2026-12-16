@@ -23,7 +23,14 @@ from copy_engine import (
     normalize_coin,
     trader_holds_same_side,
 )
-from pro_scalping import evaluate_pro_signal
+from pro_scalping import (
+    compute_r_multiple,
+    evaluate_pro_signal,
+    exit_reason_for,
+    rearm_on_stop,
+    rearm_update,
+    trailing_sl_price,
+)
 
 app = Flask(__name__)
 
@@ -119,9 +126,13 @@ COPY_BTC_EVERY_DAY = os.environ.get("COPY_BTC_EVERY_DAY", "true").lower() == "tr
 # trade que lorsque le bot est flat après le cycle copy, avec les mêmes
 # garde-fous (risque 1 %, stop exchange vérifié, limites journalières).
 PRO_SCALPING_ENABLED = os.environ.get("PRO_SCALPING_ENABLED", "true").lower() == "true"
-PRO_RISK_PCT_PER_TRADE = float(os.environ.get("PRO_RISK_PCT_PER_TRADE", "1.0"))
+# Stratégie v2 (2026-12-16) : risque 0,5 % pendant la phase de mesure
+# (journal en R), pas de délai fixe après un stop — la garde « signal
+# complet nouveau » (rearm) remplace le cooldown. PRO_COOLDOWN_SECONDS
+# reste disponible en variable si un délai dur est souhaité un jour.
+PRO_RISK_PCT_PER_TRADE = float(os.environ.get("PRO_RISK_PCT_PER_TRADE", "0.5"))
 PRO_MAX_LEVERAGE = int(os.environ.get("PRO_MAX_LEVERAGE", "10"))
-PRO_COOLDOWN_SECONDS = float(os.environ.get("PRO_COOLDOWN_SECONDS", "900"))
+PRO_COOLDOWN_SECONDS = float(os.environ.get("PRO_COOLDOWN_SECONDS", "0"))
 
 CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
 
@@ -393,6 +404,12 @@ copy_opened_symbols: set[str] = set()
 
 last_trade_bar_ts = {sym: None for sym in cryptos}
 last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
+# Stratégie v2 : garde « signal complet nouveau » après un stop perdant
+# (par symbole) et journal des trades clos (résultats en R, raisons de
+# sortie), persistés via daily_state/brainbot pour les bilans J+3/J+7.
+pro_rearm_state: dict[str, dict] = {}
+trade_journal: list[dict] = []
+_journal_pending_meta: dict[str, dict] = {}
 last_closed_side = {sym: None for sym in cryptos}
 active_position_meta = {}
 dry_run_positions = {}
@@ -495,6 +512,9 @@ def _build_daily_state_dict() -> dict:
                 "copy_trader_address": str(m.get("copy_trader_address") or ""),
                 "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
                 "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
+                "pro_risk_usdc": float(m.get("pro_risk_usdc") or 0.0),
+                "pro_sl_pct": float(m.get("pro_sl_pct") or 0.0),
+                "pro_peak_r": float(m.get("pro_peak_r") or 0.0),
             }
         return {
             "current_day": str(current_day),
@@ -512,6 +532,8 @@ def _build_daily_state_dict() -> dict:
             "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
             "last_closed_side": {k: v for k, v in last_closed_side.items() if v in ("long", "short")},
             "active_position_meta": serialized_meta,
+            "pro_rearm_state": {k: dict(v) for k, v in pro_rearm_state.items() if isinstance(v, dict)},
+            "trade_journal": list(trade_journal)[-100:],
         }
 
 
@@ -532,6 +554,7 @@ def _apply_daily_state_dict(state: dict) -> bool:
     global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, dry_realized_total_usdc
     global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     global COPY_TRADING_ENABLED, copy_active_target, copy_opened_symbols
+    global pro_rearm_state, trade_journal
     try:
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
@@ -555,6 +578,12 @@ def _apply_daily_state_dict(state: dict) -> bool:
                     last_close_epoch_sec[k] = float(v or 0.0)
                 except Exception:
                     pass
+            saved_rearm = state.get("pro_rearm_state", {}) or {}
+            pro_rearm_state = {
+                str(k): dict(v) for k, v in saved_rearm.items() if isinstance(v, dict)
+            }
+            saved_journal = state.get("trade_journal", []) or []
+            trade_journal = [dict(x) for x in saved_journal if isinstance(x, dict)][-100:]
             if saved_day != today_str:
                 # Le capital simulé cumulé survit au changement de jour.
                 dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
@@ -868,6 +897,7 @@ def envoyer_scan_au_cerveau(
         copy_target_now = copy_active_target
         copy_status_now = copy_last_status
         copy_asset_now = copy_active_asset_mode
+        journal_recent = list(trade_journal)[-10:]
 
     copy_summary_fr = "Copy-Trading désactivé"
     if copy_enabled_now and isinstance(copy_target_now, dict) and copy_target_now.get("address"):
@@ -893,6 +923,7 @@ def envoyer_scan_au_cerveau(
         "positions_open": int(total_open_positions or 0),
         "max_positions": 1,
         "stake": float(UNIFORM_NOTIONAL),
+        "trade_journal_recent": journal_recent,
         "active_notional": active_notional_val,
         "trades": int(trades_now or 0),
         "daily_trades": int(trades_now or 0),
@@ -1599,6 +1630,42 @@ def sync_external_closures(missing_symbols: list[str]):
                         consecutive_losses += 1
                     elif realized_delta > 0:
                         consecutive_losses = 0
+                    # Journal de trades (stratégie v2) : résultat en R et
+                    # raison de sortie, pour les bilans mesurés.
+                    jmeta = _journal_pending_meta.pop(sym, {}) or {}
+                    jsource = str(jmeta.get("source") or "scalping")
+                    jrisk = float(jmeta.get("pro_risk_usdc") or jmeta.get("copy_risk_usdc") or 0.0)
+                    jr = compute_r_multiple(realized_delta, jrisk) if jrisk > 0 else 0.0
+                    if jsource == "pro":
+                        jreason = exit_reason_for(float(jmeta.get("pro_peak_r") or 0.0), jr)
+                    elif jsource == "copy":
+                        jreason = "COPY_SL" if realized_delta < 0 else "COPY_EXIT"
+                    else:
+                        jreason = "SL" if realized_delta < 0 else "EXIT"
+                    trade_journal.append({
+                        "ts": int(now_sec),
+                        "symbol": sym,
+                        "source": jsource,
+                        "side": str(jmeta.get("side") or ""),
+                        "entry_price": float(jmeta.get("entry_price") or 0.0),
+                        "net_usdc": round(float(realized_delta), 4),
+                        "risk_usdc": round(jrisk, 4),
+                        "r_multiple": round(jr, 3),
+                        "peak_r": round(float(jmeta.get("pro_peak_r") or 0.0), 3),
+                        "exit_reason": jreason,
+                    })
+                    del trade_journal[:-100]
+                    print(
+                        f"[JOURNAL] {sym} {jsource} {jmeta.get('side')} net {realized_delta:+.2f}$ "
+                        f"({jr:+.2f}R) sortie {jreason}",
+                        flush=True,
+                    )
+                    # Garde anti-re-entrée : un stop pro perdant exige un
+                    # signal complet nouveau dans le même sens.
+                    if jsource == "pro" and realized_delta < 0 and jmeta.get("side") in ("long", "short"):
+                        pro_rearm_state[sym] = rearm_on_stop(
+                            pro_rearm_state.get(sym), str(jmeta["side"]), int(now_sec * 1000)
+                        )
                 save_daily_state()
         except Exception as e:
             print(f"⚠️ Note: sync clôture externe impossible sur {sym}: {e}", flush=True)
@@ -1662,6 +1729,9 @@ def fetch_positions_snapshot():
                     copy_opened_symbols.discard(sym)
                     if prev_m and prev_m.get("side") in ("long", "short"):
                         last_closed_side[sym] = prev_m["side"]
+                    if prev_m:
+                        # Conservé pour le journal de trades (sync_external_closures).
+                        _journal_pending_meta[sym] = dict(prev_m)
                     last_close_epoch_sec[sym] = now_sec
                     missing_tracked.append(sym)
 
@@ -2512,6 +2582,7 @@ def _pro_tf_snapshot(symbol: str, timeframe: str, limit: int) -> dict:
     a = float(atr.iloc[i])
     vm = float(vol_mean.iloc[i]) if pd.notna(vol_mean.iloc[i]) else 0.0
     return {
+        "bar_ts": int(df["timestamp"].iloc[i]),
         "open": float(df["open"].iloc[i]),
         "high": float(df["high"].iloc[i]),
         "low": float(df["low"].iloc[i]),
@@ -2565,18 +2636,38 @@ def execute_pro_scalping_cycle(
             last_close_sec = float(last_close_epoch_sec.get(symbol) or 0.0)
         if PRO_COOLDOWN_SECONDS > 0 and last_close_sec > 0 and (time.time() - last_close_sec) < PRO_COOLDOWN_SECONDS:
             continue
+        d1 = _pro_tf_snapshot(symbol, "1d", 300)
         h4 = _pro_tf_snapshot(symbol, "4h", 240)
-        h1 = _pro_tf_snapshot(symbol, "1h", 140)
         m15 = _pro_tf_snapshot(symbol, "15m", 140)
-        if not h4 or not h1 or not m15:
-            print(f"[PRO] {symbol} : données insuffisantes (4h/1h/15m)", flush=True)
+        if not d1 or not h4 or not m15:
+            print(f"[PRO] {symbol} : données insuffisantes (1d/4h/15m)", flush=True)
             continue
-        sig = evaluate_pro_signal(h4, h1, m15)
+        sig = evaluate_pro_signal(d1, h4, m15)
+
+        # Garde « signal complet nouveau » : après un stop perdant, la
+        # re-entrée dans le même sens exige que les conditions aient été
+        # observées non remplies sur une bougie 15m clôturée, puis à
+        # nouveau remplies. Pas de délai fixe (décision utilisateur).
+        with state_lock:
+            allowed, new_rearm = rearm_update(
+                pro_rearm_state.get(symbol), sig.get("side"), int(m15.get("bar_ts") or 0)
+            )
+            pro_rearm_state[symbol] = new_rearm
+
         if not sig.get("side"):
             reasons = " ; ".join(sig.get("blocked_by") or ["aucune condition"])
             with state_lock:
                 pro_last_status = f"{symbol} : {reasons}"
             print(f"[PRO] {symbol} pas de trade — {reasons}", flush=True)
+            continue
+        if not allowed:
+            msg = (
+                f"{symbol} : re-entrée {sig.get('side')} bloquée — signal pas encore "
+                f"réinitialisé après le stop (nouveau signal complet requis)"
+            )
+            with state_lock:
+                pro_last_status = msg
+            print(f"[PRO] {msg}", flush=True)
             continue
 
         side = str(sig["side"])
@@ -2629,6 +2720,13 @@ def execute_pro_scalping_cycle(
             pro_last_status = status_line
         print(status_line, flush=True)
         if ok_open:
+            with state_lock:
+                meta = active_position_meta.setdefault(symbol, {})
+                meta["source"] = "pro"
+                meta["pro_risk_usdc"] = float(risk_usdc)
+                meta["pro_sl_pct"] = float(sl_pct)
+                meta["pro_peak_r"] = 0.0
+            save_daily_state()
             positions_snapshot = fetch_positions_snapshot()
             total_open_positions = len(positions_snapshot)
         break  # une seule entrée par cycle
@@ -3109,6 +3207,59 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
                     meta["trailing_active"] = True
                 else:
                     trailing_active = bool(meta.get("trailing_active", False))
+
+            # --- Stratégie v2 : gestion « laisser courir » des positions pro ---
+            # Breakeven à +1R, trailing 0,5R à partir de +1,5R, plafond 4R.
+            # Les sorties legacy (trailing net fixe, stagnation, temps max)
+            # ne s'appliquent pas aux positions pro.
+            with state_lock:
+                is_pro_pos = str(meta.get("source") or "") == "pro"
+                pro_risk_usdc = float(meta.get("pro_risk_usdc") or 0.0)
+                pro_sl_pct = float(meta.get("pro_sl_pct") or 0.0)
+            if is_pro_pos and pro_risk_usdc > 0 and pro_sl_pct > 0:
+                peak_price = peak_px if side == "long" else trough_px
+                r_now = compute_r_multiple(projected_net_pnl_usdc, pro_risk_usdc)
+                with state_lock:
+                    pro_peak_r = max(float(meta.get("pro_peak_r") or 0.0), r_now)
+                    meta["pro_peak_r"] = pro_peak_r
+                tp_price_pro = entry * (1.0 + tp_dist_ratio) if side == "long" else entry * (1.0 - tp_dist_ratio)
+                new_sl = trailing_sl_price(side, entry, peak_price, pro_sl_pct, pro_peak_r)
+                current_sl = float(last_synced_sl) if last_synced_sl else init_sl
+                improves = (new_sl > current_sl) if side == "long" else (new_sl < current_sl)
+                if improves and pro_peak_r >= 1.0:
+                    if sync_trailing_sl_on_exchange(symbol, side, float(pos["contracts"]), new_sl, tp_price_pro, spot_mode):
+                        with state_lock:
+                            meta["last_synced_sl"] = new_sl
+                        save_daily_state()
+                        current_sl = new_sl
+                reason = exit_reason_for(pro_peak_r, r_now)
+                tp_hit_pro = (live_price >= tp_price_pro) if side == "long" else (live_price <= tp_price_pro)
+                trail_hit = pro_peak_r >= 1.0 and (
+                    (live_price <= current_sl) if side == "long" else (live_price >= current_sl)
+                )
+                if tp_hit_pro or trail_hit:
+                    label = "TP" if tp_hit_pro else reason
+                    line = close_position(
+                        symbol,
+                        pos,
+                        f"Sortie {label} pro (pic {pro_peak_r:.2f}R, net≈{projected_net_pnl_usdc:+.2f}$)",
+                        live_price,
+                        pnl_pct,
+                        real_pnl_usdc,
+                        current_bar_ts,
+                        balance_hint=free_usdc,
+                    )
+                    analysis["status"] = f"Clôturée ({label} pro)"
+                    analysis["detail"] = line
+                    return line, free_usdc, max(0, total_open_positions - 1), used_margin_usdc, analysis
+                icon_side = "🟢 LONG" if side == "long" else "🔻 SHORT"
+                phase = "SL initial" if pro_peak_r < 1.0 else ("Breakeven" if pro_peak_r < 1.5 else "Trailing 0,5R")
+                line = (
+                    f"{icon_side} {symbol} [PRO] | Entrée: {entry}$ | Actuel: {live_price}$ | "
+                    f"Net≈{projected_net_pnl_usdc:+.4f}$ ({r_now:+.2f}R, pic {pro_peak_r:.2f}R) | {phase} SL {current_sl:.2f}$"
+                )
+                analysis["detail"] = line
+                return line, free_usdc, total_open_positions, used_margin_usdc, analysis
 
             sl_price = init_sl
             tp_price = entry * (1.0 + tp_dist_ratio) if side == "long" else entry * (1.0 - tp_dist_ratio)
