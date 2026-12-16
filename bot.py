@@ -1236,12 +1236,15 @@ def get_free_and_total_usdc():
         balance = call_with_429_retry(exchange.fetch_balance)
         usdc_info = balance.get("USDC") or {}
         free = float(usdc_info.get("free") or 0.0)
-        total_raw = usdc_info.get("total")
-        if total_raw is not None and float(total_raw) > 0:
-            total = float(total_raw)
-        else:
-            used = float(usdc_info.get("used") or 0.0)
-            total = free + used
+        # Capital de référence = équité du compte perp (libre + marge
+        # utilisée), JAMAIS le "total" USDC de ccxt : sur un compte
+        # unifié Hyperliquid, ce total agrège aussi le spot. Le
+        # 2026-12-16, un total agrégé (~181 USDC spot+perp contre
+        # 36,38 perp) a gonflé le notionnel de risque des copies or
+        # à 363 USDC (risque réel 5 % du capital perp au lieu de 1 %)
+        # et dilué le stop journalier en %.
+        used = float(usdc_info.get("used") or 0.0)
+        total = free + used
         return free, total
     except Exception as e:
         msg = f"⚠️ Impossible de récupérer le solde USDC: {e}"
@@ -2820,6 +2823,9 @@ def execute_copy_trading_cycle(
             float(COPY_MAX_LEVERAGE),
             float(symbol_max_lev),
         )))
+        # Ceinture de sécurité : la marge requise ne doit jamais dépasser
+        # 95 % du solde libre perp, quelle que soit l'équité de référence.
+        notional = min(notional, free_usdc * eff_lev * 0.95)
         amt = _safe_amount_precision(target_sym, notional / px_live)
         if amt <= 0:
             with state_lock:
