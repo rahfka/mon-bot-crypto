@@ -473,46 +473,51 @@ def compute_usdc_trailing_sl_price(side: str, entry: float, contracts: float, ta
     return max(0.01, entry - delta_px)
 
 
+def _build_daily_state_dict() -> dict:
+    """État journalier sérialisable (fichier local + sauvegarde brainbot)."""
+    with state_lock:
+        serialized_meta = {}
+        for k, m in active_position_meta.items():
+            serialized_meta[k] = {
+                "side": m.get("side"),
+                "entry_price": float(m.get("entry_price") or 0.0),
+                "entry_bar_ts": int(m.get("entry_bar_ts") or 0),
+                "peak_price": float(m.get("peak_price") or 0.0),
+                "trough_price": float(m.get("trough_price") or 0.0),
+                "peak_pnl_usdc": float(m.get("peak_pnl_usdc") or 0.0),
+                "peak_net_pnl_usdc": float(m.get("peak_net_pnl_usdc") or 0.0),
+                "trailing_active": bool(m.get("trailing_active", False)),
+                "initial_sl_price": float(m.get("initial_sl_price") or 0.0),
+                "last_synced_sl": m.get("last_synced_sl"),
+                "tp_price": float(m.get("tp_price") or 0.0),
+                "source": str(m.get("source") or "scalping"),
+                "copy_coin": str(m.get("copy_coin") or ""),
+                "copy_trader_address": str(m.get("copy_trader_address") or ""),
+                "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
+                "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
+            }
+        return {
+            "current_day": str(current_day),
+            "daily_trades": int(daily_trades),
+            "daily_losses": int(daily_losses),
+            "consecutive_losses": int(consecutive_losses),
+            "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
+            "dry_realized_total_usdc": float(dry_realized_total_usdc),
+            "daily_start_equity": daily_start_equity,
+            "copy_trading_enabled": bool(COPY_TRADING_ENABLED),
+            "copy_active_target": copy_active_target,
+            "copy_opened_symbols": list(copy_opened_symbols),
+            "seen_trade_ids": list(seen_trade_ids)[-200:],
+            "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
+            "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
+            "last_closed_side": {k: v for k, v in last_closed_side.items() if v in ("long", "short")},
+            "active_position_meta": serialized_meta,
+        }
+
+
 def save_daily_state():
     try:
-        with state_lock:
-            serialized_meta = {}
-            for k, m in active_position_meta.items():
-                serialized_meta[k] = {
-                    "side": m.get("side"),
-                    "entry_price": float(m.get("entry_price") or 0.0),
-                    "entry_bar_ts": int(m.get("entry_bar_ts") or 0),
-                    "peak_price": float(m.get("peak_price") or 0.0),
-                    "trough_price": float(m.get("trough_price") or 0.0),
-                    "peak_pnl_usdc": float(m.get("peak_pnl_usdc") or 0.0),
-                    "peak_net_pnl_usdc": float(m.get("peak_net_pnl_usdc") or 0.0),
-                    "trailing_active": bool(m.get("trailing_active", False)),
-                    "initial_sl_price": float(m.get("initial_sl_price") or 0.0),
-                    "last_synced_sl": m.get("last_synced_sl"),
-                    "tp_price": float(m.get("tp_price") or 0.0),
-                    "source": str(m.get("source") or "scalping"),
-                    "copy_coin": str(m.get("copy_coin") or ""),
-                    "copy_trader_address": str(m.get("copy_trader_address") or ""),
-                    "copy_risk_usdc": float(m.get("copy_risk_usdc") or 0.0),
-                    "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
-                }
-            state = {
-                "current_day": str(current_day),
-                "daily_trades": int(daily_trades),
-                "daily_losses": int(daily_losses),
-                "consecutive_losses": int(consecutive_losses),
-                "daily_realized_pnl_usdc": float(daily_realized_pnl_usdc),
-                "dry_realized_total_usdc": float(dry_realized_total_usdc),
-                "daily_start_equity": daily_start_equity,
-                "copy_trading_enabled": bool(COPY_TRADING_ENABLED),
-                "copy_active_target": copy_active_target,
-                "copy_opened_symbols": list(copy_opened_symbols),
-                "seen_trade_ids": list(seen_trade_ids)[-200:],
-                "last_trade_bar_ts": {k: int(v) for k, v in last_trade_bar_ts.items() if v is not None},
-                "last_close_epoch_sec": {k: float(v) for k, v in last_close_epoch_sec.items() if float(v or 0.0) > 0.0},
-                "last_closed_side": {k: v for k, v in last_closed_side.items() if v in ("long", "short")},
-                "active_position_meta": serialized_meta,
-            }
+        state = _build_daily_state_dict()
         tmp_path = STATE_FILE + ".tmp"
         with open(tmp_path, "w") as f:
             json.dump(state, f)
@@ -521,16 +526,13 @@ def save_daily_state():
         print(f"⚠️ Impossible de sauvegarder l'état journalier: {e}", flush=True)
 
 
-def load_daily_state():
+def _apply_daily_state_dict(state: dict) -> bool:
+    """Applique un état journalier (fichier ou brainbot). True si même jour."""
     global current_day, daily_trades, daily_losses, consecutive_losses
     global daily_realized_pnl_usdc, daily_start_equity, last_trade_bar_ts, dry_realized_total_usdc
     global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     global COPY_TRADING_ENABLED, copy_active_target, copy_opened_symbols
     try:
-        if not os.path.exists(STATE_FILE):
-            return
-        with open(STATE_FILE, "r") as f:
-            state = json.load(f)
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
         saved_meta = state.get("active_position_meta", {}) or {}
@@ -559,7 +561,7 @@ def load_daily_state():
                 active_position_meta = {
                     k: dict(v) for k, v in saved_meta.items() if isinstance(v, dict)
                 }
-                return
+                return False
             daily_trades = int(state.get("daily_trades", 0))
             daily_losses = int(state.get("daily_losses", 0))
             consecutive_losses = int(state.get("consecutive_losses", 0))
@@ -576,8 +578,80 @@ def load_daily_state():
             active_position_meta = {
                 k: dict(v) for k, v in saved_meta.items() if isinstance(v, dict)
             }
+            return True
     except Exception as e:
         print(f"⚠️ Impossible de charger l'état journalier: {e}", flush=True)
+        return False
+
+
+def load_daily_state():
+    try:
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+        _apply_daily_state_dict(state)
+    except Exception as e:
+        print(f"⚠️ Impossible de charger l'état journalier: {e}", flush=True)
+
+
+def restore_daily_state_from_brain():
+    """Restaure les compteurs journaliers depuis brainbot après un redéploiement.
+
+    Le fichier local (bot_state.json) est éphémère sur Render : chaque
+    redéploiement (toutes les 6 h via le scanner) remettait les compteurs
+    à zéro, contournant la limite de perte journalière. Chaque rapport de
+    scan embarque désormais l'état journalier ; au démarrage, on le relit
+    via le détail brainbot (accès complet par secret d'orchestrateur) et
+    on ne l'applique que s'il est du jour même et au moins aussi avancé
+    que l'état local (trades + pertes). Échec = comportement local actuel.
+    """
+    if not BRAIN_URL:
+        return
+    base = BRAIN_URL.rstrip("/")
+    for suffix in ("/api/crypto/webhook", "/webhook"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    detail_url = f"{base}/api/bots/crypto/detail"
+    headers = {}
+    if BRAIN_TOKEN:
+        headers["Authorization"] = f"Bearer {BRAIN_TOKEN}"
+        headers["X-Orchestrator-Secret"] = BRAIN_TOKEN
+    try:
+        resp = requests.get(detail_url, headers=headers, timeout=8)
+        if not (200 <= resp.status_code < 300):
+            print(f"ℹ️ Restauration brainbot indisponible (HTTP {resp.status_code})", flush=True)
+            return
+        data = resp.json() or {}
+        if data.get("redacted"):
+            print("ℹ️ Restauration brainbot refusée (vue expurgée, secret ?)", flush=True)
+            return
+        state = ((data.get("state") or {}).get("raw_payload") or {}).get("daily_state") or {}
+        if not isinstance(state, dict) or not state:
+            print("ℹ️ Aucun état journalier sauvegardé sur brainbot", flush=True)
+            return
+        today_str = str(pd.Timestamp.now("UTC").date())
+        if str(state.get("current_day")) != today_str:
+            print("ℹ️ État brainbot d'un autre jour, ignoré", flush=True)
+            return
+        with state_lock:
+            local_progress = int(daily_trades) + int(daily_losses)
+        brain_progress = int(state.get("daily_trades") or 0) + int(state.get("daily_losses") or 0)
+        if brain_progress < local_progress:
+            print("ℹ️ État local plus avancé que brainbot, conservation locale", flush=True)
+            return
+        if _apply_daily_state_dict(state):
+            with state_lock:
+                restored = (daily_trades, daily_losses, consecutive_losses, daily_realized_pnl_usdc)
+            print(
+                f"♻️ Compteurs journaliers restaurés depuis brainbot : "
+                f"trades={restored[0]} pertes={restored[1]} consécutives={restored[2]} PnL jour={restored[3]:+.2f} USDC",
+                flush=True,
+            )
+            save_daily_state()
+    except Exception as e:
+        print(f"⚠️ Restauration brainbot impossible: {e}", flush=True)
 
 
 def fetch_optional_brain_config():
@@ -832,6 +906,9 @@ def envoyer_scan_au_cerveau(
         "copy_summary_fr": copy_summary_fr,
         "copy_target": copy_target_now,
         "pairs": pair_results,
+        # Sauvegarde de l'état journalier : relue au démarrage après un
+        # redéploiement Render (le fichier local est éphémère).
+        "daily_state": _build_daily_state_dict(),
     }
 
     ok = _post_brain_json(scan_url, payload, "scan")
@@ -3854,6 +3931,7 @@ def status():
 
 # --- INITIALISATION AU DÉMARRAGE ---
 load_daily_state()
+restore_daily_state_from_brain()
 start_bot_thread_once()
 
 
