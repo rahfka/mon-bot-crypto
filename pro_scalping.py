@@ -1,16 +1,28 @@
-"""Scalping professionnel multi-timeframe (4h / 1h / 15m).
+"""Stratégie autonome « tendance + trailing » (v2, décision utilisateur 2026-12-16).
 
-Stratégie « tendance + pullback » :
-- 4h : biais directionnel (prix et EMA50 au-dessus/au-dessous de l'EMA200) ;
-- 1h : structure alignée (EMA21 vs EMA50) et tendance réelle (ADX >= 20) ;
-- 15m : déclencheur — repli vers l'EMA21 puis bougie de reprise dans le
-  sens du biais, RSI7 repassant du bon côté de 50, volatilité ni morte
-  ni explosive, volume présent.
+Approche top-down inspirée des stratégies multi-timeframe :
+- 1D : biais directionnel (prix et EMA50 au-dessus/au-dessous de l'EMA200) —
+  on ne trade que dans le sens du mouvement journalier, haussier ou baissier ;
+- 4H : confirmation de structure (EMA21 vs EMA50 alignées, ADX >= 20) ;
+- 15m : déclencheur — repli vers l'EMA21 (zone d'entrée mesurable, proche
+  de l'« order block » des vidéos) puis bougie de reprise dans le sens du
+  biais, RSI7 repassant du bon côté de 50, volatilité ni morte ni
+  explosive, volume présent.
 
-Le stop est basé sur l'ATR 15m (borné), l'objectif vaut 2 fois le risque.
-Fonctions pures : elles reçoivent des instantanés d'indicateurs (dicts)
-et retournent un signal ou la liste des conditions bloquantes, pour que
-les logs disent toujours pourquoi le bot n'a pas tradé.
+Sortie « laisser courir » : stop initial basé ATR 15m (borné), passage au
+breakeven (frais couverts) à +1R, puis trailing à 0,5R derrière le meilleur
+prix à partir de +1,5R. L'objectif exchange à 4R ne sert que de plafond de
+sécurité ; c'est le trailing qui ferme le trade quand le repli commence à
+manger les bénéfices.
+
+Après un stop perdant, pas de délai fixe : la re-entrée dans le même sens
+exige un signal complet nouveau, c'est-à-dire que les conditions du
+déclencheur aient été observées non remplies sur une bougie 15m clôturée
+(réinitialisation), puis à nouveau remplies. Voir rearm_update().
+
+Fonctions pures : elles reçoivent des instantanés d'indicateurs (dicts) et
+retournent un signal ou la liste des conditions bloquantes, pour que les
+logs disent toujours pourquoi le bot n'a pas tradé.
 """
 
 from __future__ import annotations
@@ -22,9 +34,13 @@ DEFAULTS = {
     "sl_atr_mult": 1.2,
     "sl_min_pct": 0.15,
     "sl_max_pct": 0.80,
-    "tp_r": 2.0,
+    "tp_r": 4.0,
     "pullback_atr": 0.5,
     "vol_ratio_min": 0.9,
+    "breakeven_r": 1.0,
+    "trail_start_r": 1.5,
+    "trail_distance_r": 0.5,
+    "fees_buffer_pct": 0.10,
 }
 
 
@@ -35,8 +51,8 @@ def _f(d: dict, key: str, default: float = 0.0) -> float:
         return float(default)
 
 
-def evaluate_pro_signal(h4: dict, h1: dict, m15: dict, cfg: dict | None = None) -> dict:
-    """Évalue le signal pro. Retourne toujours un dict :
+def evaluate_pro_signal(d1: dict, h4: dict, m15: dict, cfg: dict | None = None) -> dict:
+    """Évalue le signal v2. Retourne toujours un dict :
 
     {"side": "long"|"short"|None, "sl_pct": float, "tp_pct": float,
      "blocked_by": [raisons], "bias": "long"|"short"|None}
@@ -44,26 +60,26 @@ def evaluate_pro_signal(h4: dict, h1: dict, m15: dict, cfg: dict | None = None) 
     c = {**DEFAULTS, **(cfg or {})}
     blocked: list[str] = []
 
-    # --- Biais 4h ---
-    h4_close, h4_ema50, h4_ema200 = _f(h4, "close"), _f(h4, "ema50"), _f(h4, "ema200")
+    # --- Biais 1D ---
+    d1_close, d1_ema50, d1_ema200 = _f(d1, "close"), _f(d1, "ema50"), _f(d1, "ema200")
     bias = None
-    if h4_close > 0 and h4_ema200 > 0:
-        if h4_close > h4_ema200 and h4_ema50 > h4_ema200:
+    if d1_close > 0 and d1_ema200 > 0:
+        if d1_close > d1_ema200 and d1_ema50 > d1_ema200:
             bias = "long"
-        elif h4_close < h4_ema200 and h4_ema50 < h4_ema200:
+        elif d1_close < d1_ema200 and d1_ema50 < d1_ema200:
             bias = "short"
     if bias is None:
-        blocked.append("biais 4h neutre (prix/EMA50 vs EMA200)")
+        blocked.append("biais 1D neutre (prix/EMA50 vs EMA200)")
         return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": None}
 
-    # --- Structure 1h ---
-    h1_ema21, h1_ema50, h1_adx = _f(h1, "ema21"), _f(h1, "ema50"), _f(h1, "adx")
-    if bias == "long" and not h1_ema21 > h1_ema50:
-        blocked.append("structure 1h non haussière (EMA21 <= EMA50)")
-    if bias == "short" and not h1_ema21 < h1_ema50:
-        blocked.append("structure 1h non baissière (EMA21 >= EMA50)")
-    if h1_adx < float(c["adx_min"]):
-        blocked.append(f"ADX 1h faible ({h1_adx:.1f} < {float(c['adx_min']):.0f})")
+    # --- Confirmation 4H ---
+    h4_ema21, h4_ema50, h4_adx = _f(h4, "ema21"), _f(h4, "ema50"), _f(h4, "adx")
+    if bias == "long" and not h4_ema21 > h4_ema50:
+        blocked.append("structure 4H non haussière (EMA21 <= EMA50)")
+    if bias == "short" and not h4_ema21 < h4_ema50:
+        blocked.append("structure 4H non baissière (EMA21 >= EMA50)")
+    if h4_adx < float(c["adx_min"]):
+        blocked.append(f"ADX 4H faible ({h4_adx:.1f} < {float(c['adx_min']):.0f})")
 
     # --- Déclencheur 15m ---
     close, open_, high, low = _f(m15, "close"), _f(m15, "open"), _f(m15, "high"), _f(m15, "low")
@@ -111,4 +127,111 @@ def evaluate_pro_signal(h4: dict, h1: dict, m15: dict, cfg: dict | None = None) 
         "tp_pct": round(tp_pct, 4),
         "blocked_by": [],
         "bias": bias,
+    }
+
+
+def compute_r_multiple(net_usdc: float, risk_usdc: float) -> float:
+    """Résultat d'un trade en multiples du risque initial (R)."""
+    if risk_usdc <= 0:
+        return 0.0
+    return net_usdc / risk_usdc
+
+
+def trailing_sl_price(
+    side: str,
+    entry: float,
+    peak_price: float,
+    sl_pct: float,
+    peak_r: float,
+    cfg: dict | None = None,
+) -> float:
+    """Prix du stop « laisser courir » selon le meilleur R atteint.
+
+    - peak_r < breakeven_r : stop initial (entry ∓ sl_pct).
+    - breakeven_r <= peak_r < trail_start_r : breakeven frais couverts
+      (entry ± fees_buffer_pct dans le sens du gain).
+    - peak_r >= trail_start_r : trailing à trail_distance_r derrière le
+      meilleur prix, jamais sous le breakeven.
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    if entry <= 0 or sl_pct <= 0:
+        return entry
+    sl_dist = entry * sl_pct / 100.0
+    fees_dist = entry * float(c["fees_buffer_pct"]) / 100.0
+    trail_dist = float(c["trail_distance_r"]) * sl_dist
+
+    if side == "long":
+        initial_sl = entry - sl_dist
+        breakeven_sl = entry + fees_dist
+        if peak_r < float(c["breakeven_r"]):
+            return initial_sl
+        if peak_r < float(c["trail_start_r"]):
+            return breakeven_sl
+        return max(breakeven_sl, peak_price - trail_dist)
+
+    initial_sl = entry + sl_dist
+    breakeven_sl = entry - fees_dist
+    if peak_r < float(c["breakeven_r"]):
+        return initial_sl
+    if peak_r < float(c["trail_start_r"]):
+        return breakeven_sl
+    return min(breakeven_sl, peak_price + trail_dist)
+
+
+def exit_reason_for(peak_r: float, net_r: float, cfg: dict | None = None) -> str:
+    """Raison de sortie déduite du parcours en R (pour le journal)."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if net_r >= float(c["tp_r"]) - 0.5:
+        return "TP"
+    if peak_r >= float(c["trail_start_r"]):
+        return "TRAIL"
+    if peak_r >= float(c["breakeven_r"]):
+        return "BE"
+    return "SL"
+
+
+def rearm_update(state: dict | None, sig_side: str | None, bar_ts: int) -> tuple[bool, dict]:
+    """Garde anti-re-entrée immédiate après un stop perdant, sans délai fixe.
+
+    state : {"need_reset": bool, "stopped_side": str|None, "last_bar_ts": int}
+    Retourne (entrée_autorisée, nouvel_état).
+
+    - Sans need_reset : entrée autorisée.
+    - Avec need_reset : si le signal actuel est absent (conditions non
+      remplies) sur une bougie 15m clôturée plus récente que la dernière
+      vue, la réinitialisation est observée et need_reset tombe.
+    - Un signal dans le sens opposé au stop est une idée nouvelle : autorisé.
+    - Un signal dans le même sens tant que need_reset tient : bloqué.
+    """
+    st = {
+        "need_reset": bool((state or {}).get("need_reset")),
+        "stopped_side": (state or {}).get("stopped_side"),
+        "last_bar_ts": int((state or {}).get("last_bar_ts") or 0),
+    }
+    if not st["need_reset"]:
+        st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
+        return True, st
+
+    if sig_side and st["stopped_side"] and sig_side != st["stopped_side"]:
+        st["need_reset"] = False
+        st["stopped_side"] = None
+        st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
+        return True, st
+
+    if sig_side is None and int(bar_ts or 0) > st["last_bar_ts"]:
+        st["need_reset"] = False
+        st["stopped_side"] = None
+        st["last_bar_ts"] = int(bar_ts)
+        return True, st
+
+    st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
+    return False, st
+
+
+def rearm_on_stop(state: dict | None, stopped_side: str, bar_ts: int) -> dict:
+    """Arme la garde après une clôture perdante (stop)."""
+    return {
+        "need_reset": True,
+        "stopped_side": stopped_side,
+        "last_bar_ts": int(bar_ts or 0),
     }
