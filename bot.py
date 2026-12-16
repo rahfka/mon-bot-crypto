@@ -1537,6 +1537,67 @@ def fetch_real_close_pnl(symbol, fallback_pnl):
         return fallback_pnl, 0.0
 
 
+
+def _funding_net_since(symbol: str, since_ms: int) -> float:
+    """Funding net reçu (positif) ou payé (négatif) depuis since_ms.
+
+    Hyperliquid débite/crédite le funding toutes les heures ; closedPnl
+    ne l'inclut pas. Sans cet ajustement, le journal en R surestime les
+    trades longs en durée. Échec réseau = 0.0 (jamais bloquant).
+    """
+    try:
+        fetch = getattr(exchange, "fetch_funding_history", None)
+        if not callable(fetch) or since_ms <= 0:
+            return 0.0
+        entries = call_with_429_retry(fetch, symbol, since=since_ms, limit=100, max_retries=1, base_delay=2.0)
+        total = 0.0
+        for e in entries or []:
+            info = e.get("info") or {}
+            raw = info.get("usdc")
+            if raw is None:
+                raw = e.get("amount")
+            try:
+                total += float(raw or 0.0)
+            except (TypeError, ValueError):
+                continue
+        return total
+    except Exception as exc:
+        print(f"⚠️ Funding non récupéré sur {symbol}: {exc}", flush=True)
+        return 0.0
+
+
+def _entry_fees_since(symbol: str, since_ms: int, until_ms: int) -> float:
+    """Frais d'ouverture (fills 'open') entre since_ms et until_ms."""
+    try:
+        if since_ms <= 0:
+            return 0.0
+        trades = call_with_429_retry(
+            exchange.fetch_my_trades, symbol, since=since_ms, limit=50, max_retries=1, base_delay=2.0
+        )
+        total = 0.0
+        for tr in trades or []:
+            ts = int(tr.get("timestamp") or 0)
+            if ts < since_ms or (until_ms and ts > until_ms):
+                continue
+            info = tr.get("info") or {}
+            direction = str(info.get("dir") or tr.get("dir") or "").lower()
+            if "open" not in direction:
+                continue
+            fee_obj = tr.get("fee") or {}
+            if fee_obj.get("cost") is not None:
+                total += abs(float(fee_obj.get("cost") or 0.0))
+        return total
+    except Exception as exc:
+        print(f"⚠️ Frais d'ouverture non récupérés sur {symbol}: {exc}", flush=True)
+        return 0.0
+
+
+def net_pnl_with_costs(gross_net: float, entry_fees: float, funding_net: float) -> float:
+    """PnL net complet : closedPnl - frais clôture (déjà déduits) - frais
+    d'ouverture + funding net reçu."""
+    return float(gross_net) - abs(float(entry_fees or 0.0)) + float(funding_net or 0.0)
+
+
 def parse_raw_position(pos):
     contracts = abs(float(pos.get("contracts") or 0.0))
     if contracts <= 0:
@@ -1630,6 +1691,13 @@ def sync_external_closures(missing_symbols: list[str]):
                 new_trades_found += 1
 
             if new_trades_found > 0:
+                # PnL net complet : frais d'ouverture et funding depuis
+                # l'entrée (closedPnl ne couvre ni l'un ni l'autre).
+                _jmeta_pre = _journal_pending_meta.get(sym) or {}
+                _entry_ms = int(float(_jmeta_pre.get("entry_bar_ts") or 0) * 1000)
+                _entry_fees = _entry_fees_since(sym, _entry_ms - 120000, _entry_ms + 600000) if _entry_ms else 0.0
+                _funding_net = _funding_net_since(sym, _entry_ms) if _entry_ms else 0.0
+                realized_delta = net_pnl_with_costs(realized_delta, _entry_fees, _funding_net)
                 with state_lock:
                     last_close_epoch_sec[sym] = max(float(last_close_epoch_sec.get(sym) or 0.0), now_sec)
                     daily_realized_pnl_usdc += realized_delta
@@ -1657,6 +1725,8 @@ def sync_external_closures(missing_symbols: list[str]):
                         "side": str(jmeta.get("side") or ""),
                         "entry_price": float(jmeta.get("entry_price") or 0.0),
                         "net_usdc": round(float(realized_delta), 4),
+                        "entry_fees_usdc": round(float(_entry_fees), 4),
+                        "funding_usdc": round(float(_funding_net), 4),
                         "risk_usdc": round(jrisk, 4),
                         "r_multiple": round(jr, 3),
                         "peak_r": round(float(jmeta.get("pro_peak_r") or 0.0), 3),
