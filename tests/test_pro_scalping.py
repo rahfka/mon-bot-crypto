@@ -166,3 +166,22 @@ def test_pro_schedule_or_weekend_bloque_sauf_autorisation():
     assert pro_scalping.pro_schedule_block("gold", is_weekend=True) is not None
     assert pro_scalping.pro_schedule_block("gold", is_weekend=True, weekend_gold_allowed=True) is None
     assert pro_scalping.pro_schedule_block("gold", is_weekend=False) is None
+
+
+def test_keepalive_thread_start_sans_suffixe():
+    """Régression 2026-12-17 : un suffixe .lower() == "true" orphelin
+    s'était collé à Thread(...).start() et crashait bot_loop au démarrage.
+    La syntaxe restait valide, d'où ce test structurel."""
+    import ast
+    import pathlib
+
+    src = pathlib.Path(__file__).resolve().parent.parent / "bot.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "maybe_keepalive_ping"
+    )
+    last = fn.body[-1]
+    assert isinstance(last, ast.Expr)
+    assert isinstance(last.value, ast.Call)
+    assert isinstance(last.value.func, ast.Attribute) and last.value.func.attr == "start"

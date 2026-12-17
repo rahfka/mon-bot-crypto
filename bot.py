@@ -154,7 +154,7 @@ def maybe_keepalive_ping() -> None:
     if now - _keepalive_last_ping < KEEPALIVE_INTERVAL_SECONDS:
         return
     _keepalive_last_ping = now
-    threading.Thread(target=_keepalive_ping_all, daemon=True).start().lower() == "true"
+    threading.Thread(target=_keepalive_ping_all, daemon=True).start()
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 # Copie : suivre le trader or ET le trader BTC tous les jours (mode ALL).
 # Décidé le 2026-12-16 : le scanner a qualifié un scalper BTC mais aucun
