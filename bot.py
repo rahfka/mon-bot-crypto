@@ -114,7 +114,47 @@ WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "
 WEEKEND_TRADES_GOLD = os.environ.get("WEEKEND_TRADES_GOLD", "false").lower() == "true"
 
 ENABLE_BTC = os.environ.get("ENABLE_BTC", "true").lower() == "true"
-WEEKDAY_TRADES_BTC = os.environ.get("WEEKDAY_TRADES_BTC", "true").lower() == "true"
+WEEKDAY_TRADES_BTC = os.environ.get("WEEKDAY_TRADES_BTC", "true")
+
+# Keep-alive des autres services Render : ce bot est le seul éveillé en
+# permanence (UptimeRobot, quota gratuit limité à un service). Il ping
+# donc les 3 autres services pour les empêcher de s'endormir, en fil
+# séparé pour ne jamais ralentir la boucle de trading. Le workflow
+# GitHub keepalive.yml reste en filet de secours (ses runs planifiés
+# sont irréguliers : 2 runs seulement la nuit du 2026-12-17).
+KEEPALIVE_PING_ENABLED = os.environ.get("KEEPALIVE_PING_ENABLED", "true").lower() == "true"
+KEEPALIVE_INTERVAL_SECONDS = float(os.environ.get("KEEPALIVE_INTERVAL_SECONDS", "600"))
+KEEPALIVE_URLS = [
+    u.strip() for u in os.environ.get(
+        "KEEPALIVE_URLS",
+        "https://assistant-perso-5u2m.onrender.com/health,"
+        "https://nailsbypam-w5yg.onrender.com/healthz,"
+        "https://brainbot-4wcm.onrender.com/api/bots",
+    ).split(",") if u.strip()
+]
+_keepalive_last_ping = 0.0
+_keepalive_last_status: dict[str, str] = {}
+
+
+def _keepalive_ping_all() -> None:
+    for url in KEEPALIVE_URLS:
+        try:
+            resp = requests.get(url, timeout=25)
+            _keepalive_last_status[url] = f"HTTP {resp.status_code}"
+        except Exception as exc:  # jamais bloquant pour le trading
+            _keepalive_last_status[url] = f"erreur {type(exc).__name__}"
+
+
+def maybe_keepalive_ping() -> None:
+    """Lance un ping keep-alive en fil séparé si l'intervalle est écoulé."""
+    global _keepalive_last_ping
+    if not KEEPALIVE_PING_ENABLED or not KEEPALIVE_URLS:
+        return
+    now = time.time()
+    if now - _keepalive_last_ping < KEEPALIVE_INTERVAL_SECONDS:
+        return
+    _keepalive_last_ping = now
+    threading.Thread(target=_keepalive_ping_all, daemon=True).start().lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 # Copie : suivre le trader or ET le trader BTC tous les jours (mode ALL).
 # Décidé le 2026-12-16 : le scanner a qualifié un scalper BTC mais aucun
@@ -3692,6 +3732,7 @@ def bot_loop():
         log_event(err_init, is_trade=False)
 
     while True:
+        maybe_keepalive_ping()
         now_utc = pd.Timestamp.now("UTC")
         now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
         with state_lock:
@@ -4224,6 +4265,7 @@ def status():
                     "btc_every_day": COPY_BTC_EVERY_DAY,
                 },
             },
+            "keepalive_pings": dict(_keepalive_last_status),
             "pro_scalping": {
                 "enabled": PRO_SCALPING_ENABLED,
                 "status": pro_last_status,
