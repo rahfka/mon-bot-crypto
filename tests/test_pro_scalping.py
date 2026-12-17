@@ -109,6 +109,44 @@ def test_trailing_short_phases():
     assert pro_scalping.trailing_sl_price("short", entry, 98.0, sl_pct, 4.0) == 98.25
 
 
+def test_pro_tp_price_plafond_4r():
+    # Cas réel du 2026-12-17 : short BTC @ 45386, SL 45608 (0,4891 %),
+    # objectif exchange affiché 44500 (plafond 4R).
+    tp = pro_scalping.pro_tp_price("short", 45386.0, 0.4891)
+    assert abs(tp - 44498.5) < 1.0
+    # Le prix de sortie du bug legacy (45194,50) ne doit pas être un TP pro.
+    assert tp < 45194.50
+    # tp_pct du signal prioritaire quand il est fourni.
+    assert pro_scalping.pro_tp_price("long", 100.0, 0.5, 1.44) == 101.44
+    assert pro_scalping.pro_tp_price("short", 100.0, 0.5, 1.44) == 98.56
+
+
+def test_gestion_pro_sans_tp_legacy():
+    """Régression 2026-12-17 : la gestion pro recalculait son objectif avec
+    tp_dist_ratio (legacy 1,85 * ATR 5m) et a fermé le premier trade pro
+    à ~0,42 % (pic 0,58R) au lieu de laisser courir vers le trailing.
+    Le bloc pro de check_signal ne doit plus référencer tp_dist_ratio."""
+    import ast
+    import pathlib
+
+    src = pathlib.Path(__file__).resolve().parent.parent / "bot.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "check_signal"
+    )
+    # Localiser le bloc « if is_pro_pos and pro_risk_usdc > 0 ... ».
+    pro_block = None
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and "is_pro_pos" in ast.unparse(node.test):
+            pro_block = node
+            break
+    assert pro_block is not None
+    names = {n.id for n in ast.walk(pro_block) if isinstance(n, ast.Name)}
+    assert "tp_dist_ratio" not in names
+    assert "tp_price_pro" in names
+
+
 def test_exit_reason():
     assert pro_scalping.exit_reason_for(0.4, -1.0) == "SL"
     assert pro_scalping.exit_reason_for(1.2, 0.1) == "BE"
