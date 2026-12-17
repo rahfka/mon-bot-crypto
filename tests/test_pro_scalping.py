@@ -154,3 +154,15 @@ def test_rearm_sens_oppose_autorise():
 def test_rearm_sans_stop_toujours_autorise():
     allowed, _ = pro_scalping.rearm_update(None, "long", 5000)
     assert allowed is True
+
+
+def test_pro_schedule_btc_semaine_autorise():
+    # Régression 2026-12-17 : le planning copy bloquait le BTC pro en semaine.
+    assert pro_scalping.pro_schedule_block("major", is_weekend=False) is None
+    assert pro_scalping.pro_schedule_block("major", is_weekend=True) is None
+
+
+def test_pro_schedule_or_weekend_bloque_sauf_autorisation():
+    assert pro_scalping.pro_schedule_block("gold", is_weekend=True) is not None
+    assert pro_scalping.pro_schedule_block("gold", is_weekend=True, weekend_gold_allowed=True) is None
+    assert pro_scalping.pro_schedule_block("gold", is_weekend=False) is None

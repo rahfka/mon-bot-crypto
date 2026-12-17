@@ -30,6 +30,7 @@ from pro_scalping import (
     rearm_on_stop,
     rearm_update,
     trailing_sl_price,
+    pro_schedule_block,
 )
 
 app = Flask(__name__)
@@ -113,7 +114,7 @@ WEEKDAY_TRADES_GOLD = os.environ.get("WEEKDAY_TRADES_GOLD", "true").lower() == "
 WEEKEND_TRADES_GOLD = os.environ.get("WEEKEND_TRADES_GOLD", "false").lower() == "true"
 
 ENABLE_BTC = os.environ.get("ENABLE_BTC", "true").lower() == "true"
-WEEKDAY_TRADES_BTC = os.environ.get("WEEKDAY_TRADES_BTC", "false").lower() == "true"
+WEEKDAY_TRADES_BTC = os.environ.get("WEEKDAY_TRADES_BTC", "true").lower() == "true"
 WEEKEND_TRADES_BTC = os.environ.get("WEEKEND_TRADES_BTC", "true").lower() == "true"
 # Copie : suivre le trader or ET le trader BTC tous les jours (mode ALL).
 # Décidé le 2026-12-16 : le scanner a qualifié un scalper BTC mais aucun
@@ -398,6 +399,7 @@ brain_last_ok_utc = None
 copy_active_target: dict | None = None
 copy_last_status = "Initialisation..."
 pro_last_status = "Initialisation..."
+pro_last_eval: dict[str, dict] = {}
 copy_last_targets: dict = {}
 copy_active_asset_mode = get_active_copy_asset_mode()
 copy_opened_symbols: set[str] = set()
@@ -906,6 +908,8 @@ def envoyer_scan_au_cerveau(
         copy_status_now = copy_last_status
         copy_asset_now = copy_active_asset_mode
         journal_recent = list(trade_journal)[-10:]
+        pro_status_now = pro_last_status
+        pro_eval_now = {k: dict(v) for k, v in pro_last_eval.items()}
 
     copy_summary_fr = "Copy-Trading désactivé"
     if copy_enabled_now and isinstance(copy_target_now, dict) and copy_target_now.get("address"):
@@ -945,6 +949,8 @@ def envoyer_scan_au_cerveau(
         "copy_summary_fr": copy_summary_fr,
         "copy_target": copy_target_now,
         "pairs": pair_results,
+        "pro_status": pro_status_now,
+        "pro_eval": pro_eval_now,
         # Sauvegarde de l'état journalier : relue au démarrage après un
         # redéploiement Render (le fichier local est éphémère).
         "daily_state": _build_daily_state_dict(),
@@ -2490,6 +2496,7 @@ def open_position_with_side(
     used_margin_usdc: float,
     total_open_positions: int,
     is_copy_trade: bool = False,
+    is_pro_trade: bool = False,
     max_loss_usdc: float | None = None,
     copy_coin: str = "",
     copy_trader_address: str = "",
@@ -2500,11 +2507,23 @@ def open_position_with_side(
 
     cfg_check = PAIR_CONFIGS.get(symbol)
     # Les copies suivent le planning de copie (is_coin_allowed_for_copy,
-    # vérifié par l'appelant), pas celui du scalping autonome.
+    # vérifié par l'appelant). Le scalping pro suit sa propre garde
+    # (pro_schedule_block) : le planning historique or-semaine/BTC-week-end
+    # venait de la rotation copy et bloquait toutes les entrées pro BTC
+    # en semaine (constaté le 2026-12-17 : 13 signaux BTC en 48 h perdus).
     if cfg_check and not is_copy_trade:
-        allowed_now, reason_block = is_pair_allowed_for_schedule(cfg_check, pd.Timestamp.now("UTC"))
-        if not allowed_now:
-            return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
+        if is_pro_trade:
+            reason_block = pro_schedule_block(
+                cfg_check.asset_class,
+                is_weekend_utc(pd.Timestamp.now("UTC")),
+                weekend_gold_allowed=WEEKEND_TRADES_GOLD,
+            )
+            if reason_block:
+                return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
+        else:
+            allowed_now, reason_block = is_pair_allowed_for_schedule(cfg_check, pd.Timestamp.now("UTC"))
+            if not allowed_now:
+                return False, f"🔒 Ouverture bloquée sur {symbol} : {reason_block}", free_usdc, total_open_positions, used_margin_usdc
 
     # Perte max du trade : valeur explicite (copy proportionnel au risque)
     # ou plafond fixe historique pour le scalping autonome.
@@ -2731,6 +2750,13 @@ def execute_pro_scalping_cycle(
             print(f"[PRO] {symbol} : données insuffisantes (1d/4h/15m)", flush=True)
             continue
         sig = evaluate_pro_signal(d1, h4, m15)
+        with state_lock:
+            pro_last_eval[symbol] = {
+                "bias": sig.get("bias"),
+                "side": sig.get("side"),
+                "blocked_by": list(sig.get("blocked_by") or []),
+                "bar_ts": int(m15.get("bar_ts") or 0),
+            }
 
         # Garde « signal complet nouveau » : après un stop perdant, la
         # re-entrée dans le même sens exige que les conditions aient été
@@ -2798,6 +2824,7 @@ def execute_pro_scalping_cycle(
             used_margin_usdc=used_margin_usdc,
             total_open_positions=total_open_positions,
             is_copy_trade=False,
+            is_pro_trade=True,
             max_loss_usdc=risk_usdc,
         )
         status_line = (
