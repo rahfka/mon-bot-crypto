@@ -178,6 +178,32 @@ def trailing_sl_price(
     return min(breakeven_sl, peak_price + trail_dist)
 
 
+def pro_tp_price(
+    side: str,
+    entry: float,
+    sl_pct: float,
+    tp_pct: float | None = None,
+    cfg: dict | None = None,
+) -> float:
+    """Prix de l'objectif pro (plafond 4R), jamais l'objectif legacy ATR.
+
+    tp_pct est celui du signal d'entrée (tp_r * sl_pct). À défaut (position
+    restaurée d'avant ce correctif), on le reconstruit depuis sl_pct.
+    Régression 2026-12-17 : la gestion recalculait l'objectif avec le
+    réglage legacy (1,85 * ATR 5m) et a fermé le premier trade pro à
+    ~0,42 % au lieu de laisser courir vers le trailing / plafond 4R.
+    """
+    c = {**DEFAULTS, **(cfg or {})}
+    if entry <= 0:
+        return entry
+    dist_pct = float(tp_pct) if tp_pct else float(c["tp_r"]) * float(sl_pct or 0.0)
+    if dist_pct <= 0:
+        return entry
+    if side == "long":
+        return entry * (1.0 + dist_pct / 100.0)
+    return entry * (1.0 - dist_pct / 100.0)
+
+
 def exit_reason_for(peak_r: float, net_r: float, cfg: dict | None = None) -> str:
     """Raison de sortie déduite du parcours en R (pour le journal)."""
     c = {**DEFAULTS, **(cfg or {})}

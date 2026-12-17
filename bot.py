@@ -31,6 +31,7 @@ from pro_scalping import (
     rearm_update,
     trailing_sl_price,
     pro_schedule_block,
+    pro_tp_price,
 )
 
 app = Flask(__name__)
@@ -561,6 +562,7 @@ def _build_daily_state_dict() -> dict:
                 "copy_exit_confirmations": int(m.get("copy_exit_confirmations") or 0),
                 "pro_risk_usdc": float(m.get("pro_risk_usdc") or 0.0),
                 "pro_sl_pct": float(m.get("pro_sl_pct") or 0.0),
+                "pro_tp_pct": float(m.get("pro_tp_pct") or 0.0),
                 "pro_peak_r": float(m.get("pro_peak_r") or 0.0),
             }
         return {
@@ -2880,6 +2882,7 @@ def execute_pro_scalping_cycle(
                 meta["source"] = "pro"
                 meta["pro_risk_usdc"] = float(risk_usdc)
                 meta["pro_sl_pct"] = float(sl_pct)
+                meta["pro_tp_pct"] = float(tp_pct)
                 meta["pro_peak_r"] = 0.0
             save_daily_state()
             positions_snapshot = fetch_positions_snapshot()
@@ -3403,19 +3406,26 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 
             # --- Stratégie v2 : gestion « laisser courir » des positions pro ---
             # Breakeven à +1R, trailing 0,5R à partir de +1,5R, plafond 4R.
-            # Les sorties legacy (trailing net fixe, stagnation, temps max)
-            # ne s'appliquent pas aux positions pro.
+            # Les sorties legacy (trailing net fixe, stagnation, temps max,
+            # objectif ATR) ne s'appliquent pas aux positions pro.
             with state_lock:
                 is_pro_pos = str(meta.get("source") or "") == "pro"
                 pro_risk_usdc = float(meta.get("pro_risk_usdc") or 0.0)
                 pro_sl_pct = float(meta.get("pro_sl_pct") or 0.0)
+                pro_tp_pct = float(meta.get("pro_tp_pct") or 0.0)
+                pro_tp_stored = float(meta.get("tp_price") or 0.0)
             if is_pro_pos and pro_risk_usdc > 0 and pro_sl_pct > 0:
                 peak_price = peak_px if side == "long" else trough_px
                 r_now = compute_r_multiple(projected_net_pnl_usdc, pro_risk_usdc)
                 with state_lock:
                     pro_peak_r = max(float(meta.get("pro_peak_r") or 0.0), r_now)
                     meta["pro_peak_r"] = pro_peak_r
-                tp_price_pro = entry * (1.0 + tp_dist_ratio) if side == "long" else entry * (1.0 - tp_dist_ratio)
+                # Objectif pro = plafond 4R posé à l'entrée (tp_price mémorisé),
+                # jamais l'objectif legacy ATR (tp_dist_ratio) : régression du
+                # 2026-12-17, premier trade pro fermé à ~0,42 % par le TP legacy.
+                tp_price_pro = pro_tp_stored if pro_tp_stored > 0 else pro_tp_price(
+                    side, entry, pro_sl_pct, pro_tp_pct or None
+                )
                 new_sl = trailing_sl_price(side, entry, peak_price, pro_sl_pct, pro_peak_r)
                 current_sl = float(last_synced_sl) if last_synced_sl else init_sl
                 improves = (new_sl > current_sl) if side == "long" else (new_sl < current_sl)
