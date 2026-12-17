@@ -235,3 +235,17 @@ def rearm_on_stop(state: dict | None, stopped_side: str, bar_ts: int) -> dict:
         "stopped_side": stopped_side,
         "last_bar_ts": int(bar_ts or 0),
     }
+
+
+def pro_schedule_block(asset_class: str, is_weekend: bool, weekend_gold_allowed: bool = False) -> str | None:
+    """Garde de planning propre au scalping pro.
+
+    Le planning historique (or en semaine, BTC le week-end) venait de la
+    rotation copy-trading ; il ne s'applique pas à la stratégie pro, qui
+    trade BTC et or tous les jours. Seule exception : l'or le week-end
+    (liquidité réduite), sauf si weekend_gold_allowed.
+    Retourne la raison du blocage, ou None si l'entrée est autorisée.
+    """
+    if asset_class == "gold" and is_weekend and not weekend_gold_allowed:
+        return "OR désactivé le week-end (liquidité réduite)"
+    return None
