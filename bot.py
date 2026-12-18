@@ -1533,9 +1533,22 @@ def compute_notional_net_pnl(pos, pnl_usdc: float, cfg: ScalpingPairConfig):
     return notional_pnl_pct, net_notional_pnl_pct, net_pnl_usdc, roundtrip_cost_ratio, est_roundtrip_fees_usdc
 
 
-def fetch_real_close_pnl(symbol, fallback_pnl):
+def _close_fill_id(tr) -> str:
+    """Identifiant d'un fill, même convention que sync_external_closures."""
+    return str(tr.get("id") or tr.get("order") or tr.get("timestamp") or "")
+
+
+def fetch_real_close_fill(symbol, fallback_pnl):
+    """Comme fetch_real_close_pnl, plus l'id du fill de clôture trouvé.
+
+    L'id permet de marquer le fill comme vu (seen_trade_ids) quand le bot
+    ferme lui-même un trade : sans cela, sync_external_closures le
+    ré-agrège au trade suivant (défaut du 2026-12-17).
+    Retourne (net, frais_clôture, fill_id) ; fill_id vaut "" si aucun
+    fill de clôture réel n'a été trouvé (repli sur fallback_pnl).
+    """
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
-        return fallback_pnl, 0.0
+        return fallback_pnl, 0.0, ""
     try:
         time.sleep(0.6)
         dex_key = _dex_key_for_symbol(symbol)
@@ -1558,7 +1571,7 @@ def fetch_real_close_pnl(symbol, fallback_pnl):
                 base_delay=2.0,
             )
         if not trades:
-            return fallback_pnl, 0.0
+            return fallback_pnl, 0.0, ""
 
         for tr in reversed(trades):
             info = tr.get("info") or {}
@@ -1577,12 +1590,17 @@ def fetch_real_close_pnl(symbol, fallback_pnl):
             if fee_obj.get("cost") is not None:
                 fee_cost = abs(float(fee_obj.get("cost") or 0.0))
             net = float(closed_pnl_raw) - fee_cost
-            return net, fee_cost
+            return net, fee_cost, _close_fill_id(tr)
 
-        return fallback_pnl, 0.0
+        return fallback_pnl, 0.0, ""
     except Exception as e:
         print(f"⚠️ Impossible de récupérer closedPnl réel sur {symbol}: {e}", flush=True)
-        return fallback_pnl, 0.0
+        return fallback_pnl, 0.0, ""
+
+
+def fetch_real_close_pnl(symbol, fallback_pnl):
+    net, fee_cost, _fill_id = fetch_real_close_fill(symbol, fallback_pnl)
+    return net, fee_cost
 
 
 
@@ -1644,6 +1662,96 @@ def net_pnl_with_costs(gross_net: float, entry_fees: float, funding_net: float) 
     """PnL net complet : closedPnl - frais clôture (déjà déduits) - frais
     d'ouverture + funding net reçu."""
     return float(gross_net) - abs(float(entry_fees or 0.0)) + float(funding_net or 0.0)
+
+
+def _ts_to_ms(ts) -> int:
+    """Convertit un timestamp (s ou ms) en millisecondes epoch.
+
+    entry_bar_ts est déjà en ms (bougies ccxt, now_bar_ts) : le multiplier
+    encore par 1000 envoyait _entry_fees_since/_funding_net_since dans le
+    futur, d'où des frais d'entrée et un funding toujours à 0 dans le
+    journal. Même seuil que elapsed_bars_between (> 10^11 = déjà en ms).
+    """
+    try:
+        value = float(ts or 0)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0:
+        return 0
+    return int(value) if value > 10**11 else int(value * 1000)
+
+
+def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_sec=None):
+    """Comptabilise un trade clos : compteurs du jour + ligne de journal.
+
+    Chemin unique partagé par sync_external_closures (clôtures exchange :
+    stop/TP) et close_position (clôtures décidées par le bot, chemin pro).
+    Avant ce partage, un trade pro fermé par le bot n'était pas journalisé
+    et son fill, non marqué vu, était ré-agrégé au trade suivant par la
+    sync (défaut du 2026-12-17). Ne pas appeler sous state_lock : cette
+    fonction le prend elle-même. Retourne le R multiple du trade.
+    """
+    global daily_losses, consecutive_losses, daily_realized_pnl_usdc
+
+    if now_sec is None:
+        now_sec = time.time()
+    jmeta = jmeta or {}
+    with state_lock:
+        last_close_epoch_sec[symbol] = max(float(last_close_epoch_sec.get(symbol) or 0.0), now_sec)
+        daily_realized_pnl_usdc += float(net_usdc)
+        if net_usdc < 0:
+            daily_losses += 1
+            consecutive_losses += 1
+        elif net_usdc > 0:
+            consecutive_losses = 0
+        # Journal de trades (stratégie v2) : résultat en R et
+        # raison de sortie, pour les bilans mesurés.
+        jsource = str(jmeta.get("source") or "scalping")
+        jrisk = float(jmeta.get("pro_risk_usdc") or jmeta.get("copy_risk_usdc") or 0.0)
+        jr = compute_r_multiple(float(net_usdc), jrisk) if jrisk > 0 else 0.0
+        if jsource == "pro":
+            jreason = exit_reason_for(float(jmeta.get("pro_peak_r") or 0.0), jr)
+        elif jsource == "copy":
+            jreason = "COPY_SL" if net_usdc < 0 else "COPY_EXIT"
+        else:
+            jreason = "SL" if net_usdc < 0 else "EXIT"
+        trade_journal.append({
+            "ts": int(now_sec),
+            "symbol": symbol,
+            "source": jsource,
+            "side": str(jmeta.get("side") or ""),
+            "entry_price": float(jmeta.get("entry_price") or 0.0),
+            "net_usdc": round(float(net_usdc), 4),
+            "entry_fees_usdc": round(float(entry_fees), 4),
+            "funding_usdc": round(float(funding_net), 4),
+            "risk_usdc": round(jrisk, 4),
+            "r_multiple": round(jr, 3),
+            "peak_r": round(float(jmeta.get("pro_peak_r") or 0.0), 3),
+            "exit_reason": jreason,
+        })
+        del trade_journal[:-100]
+        print(
+            f"[JOURNAL] {symbol} {jsource} {jmeta.get('side')} net {float(net_usdc):+.2f}$ "
+            f"({jr:+.2f}R) sortie {jreason}",
+            flush=True,
+        )
+        # Garde anti-re-entrée : un stop pro perdant exige un
+        # signal complet nouveau dans le même sens.
+        if jsource == "pro" and net_usdc < 0 and jmeta.get("side") in ("long", "short"):
+            pro_rearm_state[symbol] = rearm_on_stop(
+                pro_rearm_state.get(symbol), str(jmeta["side"]), int(now_sec * 1000)
+            )
+        # Anti-re-copie : une position de trader déjà stoppée
+        # en copie ne sera jamais re-copiée.
+        if jsource == "copy" and net_usdc < 0:
+            stopped_copy_positions.append({
+                "trader": str(jmeta.get("copy_trader_address") or ""),
+                "coin": str(jmeta.get("copy_coin") or ""),
+                "side": str(jmeta.get("side") or ""),
+                "entry_price": float(jmeta.get("entry_price") or 0.0),
+            })
+            del stopped_copy_positions[:-50]
+    return jr
 
 
 def parse_raw_position(pos):
@@ -1742,66 +1850,13 @@ def sync_external_closures(missing_symbols: list[str]):
                 # PnL net complet : frais d'ouverture et funding depuis
                 # l'entrée (closedPnl ne couvre ni l'un ni l'autre).
                 _jmeta_pre = _journal_pending_meta.get(sym) or {}
-                _entry_ms = int(float(_jmeta_pre.get("entry_bar_ts") or 0) * 1000)
+                _entry_ms = _ts_to_ms(_jmeta_pre.get("entry_bar_ts"))
                 _entry_fees = _entry_fees_since(sym, _entry_ms - 120000, _entry_ms + 600000) if _entry_ms else 0.0
                 _funding_net = _funding_net_since(sym, _entry_ms) if _entry_ms else 0.0
                 realized_delta = net_pnl_with_costs(realized_delta, _entry_fees, _funding_net)
                 with state_lock:
-                    last_close_epoch_sec[sym] = max(float(last_close_epoch_sec.get(sym) or 0.0), now_sec)
-                    daily_realized_pnl_usdc += realized_delta
-                    if realized_delta < 0:
-                        daily_losses += 1
-                        consecutive_losses += 1
-                    elif realized_delta > 0:
-                        consecutive_losses = 0
-                    # Journal de trades (stratégie v2) : résultat en R et
-                    # raison de sortie, pour les bilans mesurés.
                     jmeta = _journal_pending_meta.pop(sym, {}) or {}
-                    jsource = str(jmeta.get("source") or "scalping")
-                    jrisk = float(jmeta.get("pro_risk_usdc") or jmeta.get("copy_risk_usdc") or 0.0)
-                    jr = compute_r_multiple(realized_delta, jrisk) if jrisk > 0 else 0.0
-                    if jsource == "pro":
-                        jreason = exit_reason_for(float(jmeta.get("pro_peak_r") or 0.0), jr)
-                    elif jsource == "copy":
-                        jreason = "COPY_SL" if realized_delta < 0 else "COPY_EXIT"
-                    else:
-                        jreason = "SL" if realized_delta < 0 else "EXIT"
-                    trade_journal.append({
-                        "ts": int(now_sec),
-                        "symbol": sym,
-                        "source": jsource,
-                        "side": str(jmeta.get("side") or ""),
-                        "entry_price": float(jmeta.get("entry_price") or 0.0),
-                        "net_usdc": round(float(realized_delta), 4),
-                        "entry_fees_usdc": round(float(_entry_fees), 4),
-                        "funding_usdc": round(float(_funding_net), 4),
-                        "risk_usdc": round(jrisk, 4),
-                        "r_multiple": round(jr, 3),
-                        "peak_r": round(float(jmeta.get("pro_peak_r") or 0.0), 3),
-                        "exit_reason": jreason,
-                    })
-                    del trade_journal[:-100]
-                    print(
-                        f"[JOURNAL] {sym} {jsource} {jmeta.get('side')} net {realized_delta:+.2f}$ "
-                        f"({jr:+.2f}R) sortie {jreason}",
-                        flush=True,
-                    )
-                    # Garde anti-re-entrée : un stop pro perdant exige un
-                    # signal complet nouveau dans le même sens.
-                    if jsource == "pro" and realized_delta < 0 and jmeta.get("side") in ("long", "short"):
-                        pro_rearm_state[sym] = rearm_on_stop(
-                            pro_rearm_state.get(sym), str(jmeta["side"]), int(now_sec * 1000)
-                        )
-                    # Anti-re-copie : une position de trader déjà stoppée
-                    # en copie ne sera jamais re-copiée.
-                    if jsource == "copy" and realized_delta < 0:
-                        stopped_copy_positions.append({
-                            "trader": str(jmeta.get("copy_trader_address") or ""),
-                            "coin": str(jmeta.get("copy_coin") or ""),
-                            "side": str(jmeta.get("side") or ""),
-                            "entry_price": float(jmeta.get("entry_price") or 0.0),
-                        })
-                        del stopped_copy_positions[:-50]
+                _record_closed_trade(sym, realized_delta, _entry_fees, _funding_net, jmeta, now_sec=now_sec)
                 save_daily_state()
         except Exception as e:
             print(f"⚠️ Note: sync clôture externe impossible sur {sym}: {e}", flush=True)
@@ -2319,6 +2374,11 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
     contracts = float(pos["contracts"])
     spot_mode = is_spot_symbol(symbol)
     cfg = PAIR_CONFIGS.get(symbol) or next(iter(PAIR_CONFIGS.values()))
+    # Méta capturée avant tout pop : un trade pro fermé par le bot doit
+    # être journalisé avec son risque/peak (défaut du 2026-12-17).
+    with state_lock:
+        close_meta = dict(active_position_meta.get(symbol) or {})
+    is_pro_close = str(close_meta.get("source") or "") == "pro"
 
     try:
         if DRY_RUN:
@@ -2329,6 +2389,8 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             if not live_pos or float(live_pos.get("contracts") or 0.0) <= 0:
                 cancel_open_orders_for_symbol(symbol)
                 with state_lock:
+                    if is_pro_close:
+                        _journal_pending_meta[symbol] = dict(close_meta)
                     active_position_meta.pop(symbol, None)
                     copy_opened_symbols.discard(symbol)
                     last_closed_side[symbol] = side
@@ -2355,6 +2417,8 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             except Exception as order_err:
                 if "reduce only order would increase position" in str(order_err).lower():
                     with state_lock:
+                        if is_pro_close:
+                            _journal_pending_meta[symbol] = dict(close_meta)
                         active_position_meta.pop(symbol, None)
                         copy_opened_symbols.discard(symbol)
                         last_closed_side[symbol] = side
@@ -2382,8 +2446,9 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         used_fee = 0.0
         fee_source = "estimation"
 
+        close_fill_id = ""
         if not DRY_RUN:
-            fetched_net, fetched_fee = fetch_real_close_pnl(symbol, fallback_pnl=real_pnl_usdc)
+            fetched_net, fetched_fee, close_fill_id = fetch_real_close_fill(symbol, fallback_pnl=real_pnl_usdc)
             if fetched_fee > 0.0 or fetched_net != real_pnl_usdc:
                 net_real_pnl = fetched_net
                 used_fee = fetched_fee
@@ -2393,6 +2458,29 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             used_fee = estimate_roundtrip_fees_usdc(pos, cfg)
             net_real_pnl = real_pnl_usdc - used_fee
 
+        # Trade pro fermé par le bot (TP/TRAIL/BE...) : journaliser et
+        # comptabiliser ici, exactement comme sync_external_closures le
+        # fait pour une clôture exchange, et marquer le fill comme vu.
+        # Sans cela, la sync ré-agrégeait ce fill au trade suivant et le
+        # PnL jour le comptait deux fois (défaut du 2026-12-17).
+        pro_recorded = False
+        if not DRY_RUN and is_pro_close:
+            entry_fees = 0.0
+            funding_net = 0.0
+            if fee_source == "réel":
+                _entry_ms = _ts_to_ms(close_meta.get("entry_bar_ts"))
+                if _entry_ms:
+                    entry_fees = _entry_fees_since(symbol, _entry_ms - 120000, _entry_ms + 600000)
+                    funding_net = _funding_net_since(symbol, _entry_ms)
+                net_real_pnl = net_pnl_with_costs(net_real_pnl, entry_fees, funding_net)
+            # En estimation, net_real_pnl déduit déjà les frais aller-retour
+            # estimés : ne pas soustraire en plus les frais d'entrée.
+            if close_fill_id:
+                with state_lock:
+                    seen_trade_ids.add(close_fill_id)
+            _record_closed_trade(symbol, net_real_pnl, entry_fees, funding_net, close_meta)
+            pro_recorded = True
+
         direction_label = "LONG" if side == "long" else "SHORT"
         with state_lock:
             active_position_meta.pop(symbol, None)
@@ -2400,14 +2488,15 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             last_closed_side[symbol] = side
             last_trade_bar_ts[symbol] = closed_bar_ts
             last_close_epoch_sec[symbol] = time.time()
-            daily_realized_pnl_usdc += net_real_pnl
-            if DRY_RUN:
-                dry_realized_total_usdc += net_real_pnl
-            if net_real_pnl < 0:
-                daily_losses += 1
-                consecutive_losses += 1
-            else:
-                consecutive_losses = 0
+            if not pro_recorded:
+                daily_realized_pnl_usdc += net_real_pnl
+                if DRY_RUN:
+                    dry_realized_total_usdc += net_real_pnl
+                if net_real_pnl < 0:
+                    daily_losses += 1
+                    consecutive_losses += 1
+                else:
+                    consecutive_losses = 0
             losses_now = daily_losses
             pnl_day_now = daily_realized_pnl_usdc
 
