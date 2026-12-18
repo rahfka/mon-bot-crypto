@@ -64,7 +64,7 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
 
 # --- CONFIGURATION DU CERVEAU (BRAINBOT) ---
 BRAIN_URL = os.environ.get(
-    "BRAIN_URL", "https://brainbot-4wcm.onrender.com/api/crypto/webhook"
+    "BRAIN_URL", "https://brainbot-wknq.onrender.com/api/crypto/webhook"
 ).strip()
 BRAIN_SCAN_URL = os.environ.get("BRAIN_SCAN_URL", "").strip()
 BRAIN_CONFIG_URL = os.environ.get("BRAIN_CONFIG_URL", "").strip()
@@ -130,7 +130,7 @@ KEEPALIVE_URLS = [
         "KEEPALIVE_URLS",
         "https://assistant-perso-5u2m.onrender.com/health,"
         "https://nailsbypam-w5yg.onrender.com/healthz,"
-        "https://brainbot-4wcm.onrender.com/api/bots",
+        "https://brainbot-wknq.onrender.com/api/bots",
     ).split(",") if u.strip()
 ]
 _keepalive_last_ping = 0.0
