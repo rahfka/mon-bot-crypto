@@ -211,3 +211,79 @@ def test_cloture_copy_par_le_bot_inchangee(monkeypatch):
     # Net réel 0,20 - 0,02, sans déduction des frais d'entrée (inchangé).
     assert abs(bot.daily_realized_pnl_usdc - 0.18) < 1e-9
     assert bot.daily_losses == 0
+
+
+def test_sync_ne_somme_pas_les_clotures_de_la_veille(monkeypatch):
+    """Régression du 19/12/2026 (T7) : après redéploiement avec un état
+    neuf (seen_trade_ids vide), la sync a sommé les clôtures de la veille
+    (T4/T5/T6) au trade du jour : +9,42R journalisé pour +2,26R réel.
+    Désormais : un fill = une ligne, les fills de la veille sont marqués
+    vus sans toucher compteurs ni journal, et la raison de sortie vient
+    du prix réel du fill (trailing, pas « TP »)."""
+    exchange = _FakeExchange()
+    _setup(monkeypatch, exchange)
+    day_ms = 86_400_000
+    entry_ms = ENTRY1_MS + 2 * day_ms
+    exchange.trades = [
+        # Clôtures de la veille, non vues (état perdu au redéploiement).
+        _fill("close_old1", ENTRY1_MS + 900_000, "Close Short", closed_pnl=0.67, fee=0.01),
+        _fill("close_old2", ENTRY1_MS + day_ms + 900_000, "Close Short", closed_pnl=0.32, fee=0.01),
+        # Trade du jour : entrée 47 167, sortie trailing à 46 797.
+        _fill("open_t7", entry_ms, "Open Short", fee=0.02),
+        {
+            "id": "close_t7",
+            "timestamp": entry_ms + 1_080_000,
+            "price": 46797.0,
+            "info": {"dir": "Close Short", "closedPnl": 0.3922},
+            "fee": {"cost": 0.01},
+        },
+    ]
+    meta = _pro_meta(entry_ms, peak_r=3.74)
+    meta.update({
+        "entry_price": 47167.0,
+        "pro_risk_usdc": 0.1736,
+        "tp_price": 46513.0,
+        "initial_sl_price": 47331.0,
+        "last_synced_sl": 46636.0,
+    })
+    bot._journal_pending_meta[SYM] = meta
+
+    bot.sync_external_closures([SYM])
+
+    assert len(bot.trade_journal) == 1
+    line = bot.trade_journal[0]
+    # 0,3922 - 0,01 (clôture) - 0,02 (entrée) = +0,3622, pas la somme
+    # des clôtures de la veille.
+    assert abs(line["net_usdc"] - 0.3622) < 1e-9
+    assert abs(line["r_multiple"] - round(0.3622 / 0.1736, 3)) < 1e-9
+    assert line["exit_reason"] == "TRAIL"
+    assert line["exit_price"] == 46797.0
+    assert line["ts"] == (entry_ms + 1_080_000) // 1000
+    assert abs(bot.daily_realized_pnl_usdc - 0.3622) < 1e-9
+    assert bot.daily_losses == 0
+    assert {"close_old1", "close_old2", "close_t7"} <= bot.seen_trade_ids
+
+
+def test_sync_deux_clotures_meme_jour_deux_lignes(monkeypatch):
+    """Deux clôtures le même jour sans méta pour la seconde : deux
+    lignes distinctes, la seconde en « external » avec R à 0 (risque
+    inconnu), jamais sommée à la première."""
+    exchange = _FakeExchange()
+    _setup(monkeypatch, exchange)
+    exchange.trades = [
+        _fill("open1", ENTRY1_MS, "Open Short", fee=0.01),
+        _fill("close1", ENTRY1_MS + 900_000, "Close Short", closed_pnl=0.20, fee=0.01),
+        _fill("close2", ENTRY1_MS + 7_200_000, "Close Short", closed_pnl=-0.10, fee=0.01),
+    ]
+    bot._journal_pending_meta[SYM] = _pro_meta(ENTRY1_MS, peak_r=1.0)
+
+    bot.sync_external_closures([SYM])
+
+    assert len(bot.trade_journal) == 2
+    assert abs(bot.trade_journal[0]["net_usdc"] - 0.18) < 1e-9
+    assert bot.trade_journal[0]["source"] == "pro"
+    assert abs(bot.trade_journal[1]["net_usdc"] - (-0.11)) < 1e-9
+    assert bot.trade_journal[1]["source"] == "external"
+    assert bot.trade_journal[1]["exit_reason"] == "EXTERNAL"
+    assert bot.trade_journal[1]["r_multiple"] == 0.0
+    assert abs(bot.daily_realized_pnl_usdc - 0.07) < 1e-9
