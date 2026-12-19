@@ -216,6 +216,55 @@ def exit_reason_for(peak_r: float, net_r: float, cfg: dict | None = None) -> str
     return "SL"
 
 
+def exit_reason_from_fill(
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    tp_price: float = 0.0,
+    sl_price: float = 0.0,
+    initial_sl_price: float = 0.0,
+    peak_r: float = 0.0,
+    net_r: float = 0.0,
+    cfg: dict | None = None,
+) -> str:
+    """Raison de sortie d'après le prix réel du fill de clôture.
+
+    exit_reason_for déduit la raison du R net : si le R est faux
+    (agrégation de fills, défaut du 19/12/2026 : +9,42R journalisé
+    pour une sortie trailing à +2,26R), la raison est fausse aussi
+    (« TP » alors que le prix de sortie 46 797 était loin de
+    l'objectif 46 513). Ici on compare le prix de sortie réel aux
+    niveaux de la position : objectif atteint -> TP ; stop encore
+    au niveau initial -> SL ; stop ramené à l'entrée -> BE ; stop
+    au-delà de l'entrée (profit verrouillé) -> TRAIL. Sans prix ou
+    sans niveaux exploitables, repli sur exit_reason_for.
+    """
+    entry = float(entry_price or 0.0)
+    exit_p = float(exit_price or 0.0)
+    if entry <= 0 or exit_p <= 0 or side not in ("long", "short"):
+        return exit_reason_for(peak_r, net_r, cfg)
+    tol = entry * 0.002
+    tp = float(tp_price or 0.0)
+    sl = float(sl_price or 0.0)
+    isl = float(initial_sl_price or 0.0)
+    if tp > 0:
+        if side == "short" and exit_p <= tp + tol:
+            return "TP"
+        if side == "long" and exit_p >= tp - tol:
+            return "TP"
+    if sl > 0:
+        if isl > 0 and abs(sl - isl) <= tol:
+            return "SL"
+        if abs(sl - entry) <= tol:
+            return "BE"
+        if side == "short" and sl < entry - tol:
+            return "TRAIL"
+        if side == "long" and sl > entry + tol:
+            return "TRAIL"
+        return "SL"
+    return exit_reason_for(peak_r, net_r, cfg)
+
+
 def rearm_update(state: dict | None, sig_side: str | None, bar_ts: int) -> tuple[bool, dict]:
     """Garde anti-re-entrée immédiate après un stop perdant, sans délai fixe.
 

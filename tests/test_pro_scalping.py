@@ -223,3 +223,34 @@ def test_keepalive_thread_start_sans_suffixe():
     assert isinstance(last, ast.Expr)
     assert isinstance(last.value, ast.Call)
     assert isinstance(last.value.func, ast.Attribute) and last.value.func.attr == "start"
+
+
+def test_exit_reason_from_fill_t7_trailing_pas_tp():
+    """T7 du 19/12/2026 : sortie à 46 797, objectif 46 513, stop trailing
+    à 46 636 (profit verrouillé) -> TRAIL, même si un R surestimé
+    ferait dire « TP » à l'ancienne déduction."""
+    reason = pro_scalping.exit_reason_from_fill(
+        "short", 47167.0, 46797.0,
+        tp_price=46513.0, sl_price=46636.0, initial_sl_price=47331.0,
+        peak_r=3.74, net_r=9.42,
+    )
+    assert reason == "TRAIL"
+
+
+def test_exit_reason_from_fill_tp_sl_be():
+    assert pro_scalping.exit_reason_from_fill(
+        "short", 47167.0, 46520.0, tp_price=46513.0,
+        sl_price=46636.0, initial_sl_price=47331.0,
+    ) == "TP"
+    assert pro_scalping.exit_reason_from_fill(
+        "short", 47167.0, 47328.0, tp_price=46513.0,
+        sl_price=47331.0, initial_sl_price=47331.0,
+    ) == "SL"
+    assert pro_scalping.exit_reason_from_fill(
+        "long", 100.0, 100.05, tp_price=104.0,
+        sl_price=100.0, initial_sl_price=99.0,
+    ) == "BE"
+    # Sans prix de sortie : repli sur la déduction par le R.
+    assert pro_scalping.exit_reason_from_fill(
+        "short", 47167.0, 0.0, peak_r=0.2, net_r=-1.0,
+    ) == "SL"

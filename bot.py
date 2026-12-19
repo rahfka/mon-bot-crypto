@@ -27,6 +27,7 @@ from pro_scalping import (
     compute_r_multiple,
     evaluate_pro_signal,
     exit_reason_for,
+    exit_reason_from_fill,
     rearm_on_stop,
     rearm_update,
     trailing_sl_price,
@@ -1544,11 +1545,13 @@ def fetch_real_close_fill(symbol, fallback_pnl):
     L'id permet de marquer le fill comme vu (seen_trade_ids) quand le bot
     ferme lui-même un trade : sans cela, sync_external_closures le
     ré-agrège au trade suivant (défaut du 2026-12-17).
-    Retourne (net, frais_clôture, fill_id) ; fill_id vaut "" si aucun
-    fill de clôture réel n'a été trouvé (repli sur fallback_pnl).
+    Retourne (net, frais_clôture, fill_id, prix_sortie, ts_ms) ; fill_id
+    vaut "" si aucun fill de clôture réel n'a été trouvé (repli sur
+    fallback_pnl). Le prix et l'heure du fill alimentent le journal
+    (raison de sortie réelle, heure de clôture exchange).
     """
     if DRY_RUN or not HL_PRIVATE_KEY or not HL_WALLET_ADDRESS:
-        return fallback_pnl, 0.0, ""
+        return fallback_pnl, 0.0, "", 0.0, 0
     try:
         time.sleep(0.6)
         dex_key = _dex_key_for_symbol(symbol)
@@ -1571,7 +1574,7 @@ def fetch_real_close_fill(symbol, fallback_pnl):
                 base_delay=2.0,
             )
         if not trades:
-            return fallback_pnl, 0.0, ""
+            return fallback_pnl, 0.0, "", 0.0, 0
 
         for tr in reversed(trades):
             info = tr.get("info") or {}
@@ -1590,16 +1593,22 @@ def fetch_real_close_fill(symbol, fallback_pnl):
             if fee_obj.get("cost") is not None:
                 fee_cost = abs(float(fee_obj.get("cost") or 0.0))
             net = float(closed_pnl_raw) - fee_cost
-            return net, fee_cost, _close_fill_id(tr)
+            return (
+                net,
+                fee_cost,
+                _close_fill_id(tr),
+                float(tr.get("price") or info.get("px") or 0.0),
+                _ts_to_ms(tr.get("timestamp")),
+            )
 
-        return fallback_pnl, 0.0, ""
+        return fallback_pnl, 0.0, "", 0.0, 0
     except Exception as e:
         print(f"⚠️ Impossible de récupérer closedPnl réel sur {symbol}: {e}", flush=True)
-        return fallback_pnl, 0.0, ""
+        return fallback_pnl, 0.0, "", 0.0, 0
 
 
 def fetch_real_close_pnl(symbol, fallback_pnl):
-    net, fee_cost, _fill_id = fetch_real_close_fill(symbol, fallback_pnl)
+    net, fee_cost, _fill_id, _price, _ts = fetch_real_close_fill(symbol, fallback_pnl)
     return net, fee_cost
 
 
@@ -1681,7 +1690,7 @@ def _ts_to_ms(ts) -> int:
     return int(value) if value > 10**11 else int(value * 1000)
 
 
-def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_sec=None):
+def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_sec=None, exit_price=None, fill_ts_ms=None):
     """Comptabilise un trade clos : compteurs du jour + ligne de journal.
 
     Chemin unique partagé par sync_external_closures (clôtures exchange :
@@ -1710,17 +1719,35 @@ def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_s
         jrisk = float(jmeta.get("pro_risk_usdc") or jmeta.get("copy_risk_usdc") or 0.0)
         jr = compute_r_multiple(float(net_usdc), jrisk) if jrisk > 0 else 0.0
         if jsource == "pro":
-            jreason = exit_reason_for(float(jmeta.get("pro_peak_r") or 0.0), jr)
+            # Raison d'après le prix réel du fill quand il est connu :
+            # la déduction par le R net étiquette « TP » une sortie
+            # trailing dès que le R est surestimé (défaut du 19/12/2026).
+            jreason = exit_reason_from_fill(
+                str(jmeta.get("side") or ""),
+                float(jmeta.get("entry_price") or 0.0),
+                float(exit_price or 0.0),
+                tp_price=float(jmeta.get("tp_price") or 0.0),
+                sl_price=float(jmeta.get("last_synced_sl") or 0.0),
+                initial_sl_price=float(jmeta.get("initial_sl_price") or 0.0),
+                peak_r=float(jmeta.get("pro_peak_r") or 0.0),
+                net_r=jr,
+            )
         elif jsource == "copy":
             jreason = "COPY_SL" if net_usdc < 0 else "COPY_EXIT"
+        elif jsource == "external":
+            jreason = "EXTERNAL"
         else:
             jreason = "SL" if net_usdc < 0 else "EXIT"
+        # Heure du fill réel quand elle est connue : le journal doit
+        # porter l'heure de clôture exchange, pas l'heure de lecture.
+        jts = int(fill_ts_ms // 1000) if fill_ts_ms else int(now_sec)
         trade_journal.append({
-            "ts": int(now_sec),
+            "ts": jts,
             "symbol": symbol,
             "source": jsource,
             "side": str(jmeta.get("side") or ""),
             "entry_price": float(jmeta.get("entry_price") or 0.0),
+            "exit_price": round(float(exit_price), 2) if exit_price else None,
             "net_usdc": round(float(net_usdc), 4),
             "entry_fees_usdc": round(float(entry_fees), 4),
             "funding_usdc": round(float(funding_net), 4),
@@ -1811,10 +1838,18 @@ def sync_external_closures(missing_symbols: list[str]):
                     base_delay=2.0,
                 )
 
-            realized_delta = 0.0
-            new_trades_found = 0
+            # Un fill de clôture = une ligne de journal. L'ancien code
+            # additionnait tous les fills non vus en un seul PnL rattaché
+            # au méta de la position courante : après le redéploiement du
+            # 19/12/2026 (état brainbot neuf, seen_trade_ids vide), les
+            # clôtures T4/T5/T6 de la veille ont été sommées à T7
+            # (+9,42R journalisé pour +2,26R réel). Les fills antérieurs
+            # au jour de l'entrée de la position en attente (ou au jour
+            # courant sans méta) sont marqués vus sans toucher ni les
+            # compteurs ni le journal.
+            close_fills = []
             for tr in trades or []:
-                tid = str(tr.get("id") or tr.get("order") or tr.get("timestamp") or "")
+                tid = _close_fill_id(tr)
                 if not tid:
                     continue
                 with state_lock:
@@ -1843,20 +1878,71 @@ def sync_external_closures(missing_symbols: list[str]):
                 if fee_obj.get("cost") is not None:
                     fee_cost = abs(float(fee_obj.get("cost") or 0.0))
 
-                realized_delta += float(closed_pnl_raw) - fee_cost
-                new_trades_found += 1
+                close_fills.append({
+                    "tid": tid,
+                    "ts_ms": _ts_to_ms(tr.get("timestamp")),
+                    "net": float(closed_pnl_raw) - fee_cost,
+                    "price": float(tr.get("price") or info.get("px") or 0.0),
+                    "side": str(tr.get("side") or info.get("side") or "").lower(),
+                })
 
-            if new_trades_found > 0:
-                # PnL net complet : frais d'ouverture et funding depuis
-                # l'entrée (closedPnl ne couvre ni l'un ni l'autre).
-                _jmeta_pre = _journal_pending_meta.get(sym) or {}
-                _entry_ms = _ts_to_ms(_jmeta_pre.get("entry_bar_ts"))
-                _entry_fees = _entry_fees_since(sym, _entry_ms - 120000, _entry_ms + 600000) if _entry_ms else 0.0
-                _funding_net = _funding_net_since(sym, _entry_ms) if _entry_ms else 0.0
-                realized_delta = net_pnl_with_costs(realized_delta, _entry_fees, _funding_net)
-                with state_lock:
-                    jmeta = _journal_pending_meta.pop(sym, {}) or {}
-                _record_closed_trade(sym, realized_delta, _entry_fees, _funding_net, jmeta, now_sec=now_sec)
+            if not close_fills:
+                continue
+            close_fills.sort(key=lambda f: f["ts_ms"])
+
+            with state_lock:
+                jmeta_pending = _journal_pending_meta.get(sym) or {}
+            entry_ms = _ts_to_ms(jmeta_pending.get("entry_bar_ts"))
+            if entry_ms:
+                ref_day_start_ms = int(
+                    pd.Timestamp(entry_ms, unit="ms", tz="UTC").normalize().timestamp() * 1000
+                )
+            else:
+                ref_day_start_ms = int(
+                    pd.Timestamp.now("UTC").normalize().timestamp() * 1000
+                )
+            meta_consumed = False
+            recorded_any = False
+            for fill in close_fills:
+                if fill["ts_ms"] and fill["ts_ms"] < ref_day_start_ms:
+                    print(
+                        f"[JOURNAL] {sym} fill {fill['tid']} antérieur au jour "
+                        f"de référence : marqué vu, hors compteurs et journal.",
+                        flush=True,
+                    )
+                    continue
+                is_meta_fill = (
+                    not meta_consumed
+                    and bool(jmeta_pending)
+                    and (not entry_ms or not fill["ts_ms"] or fill["ts_ms"] >= entry_ms)
+                )
+                if is_meta_fill:
+                    # PnL net complet : frais d'ouverture et funding depuis
+                    # l'entrée (closedPnl ne couvre ni l'un ni l'autre).
+                    _entry_fees = _entry_fees_since(sym, entry_ms - 120000, entry_ms + 600000) if entry_ms else 0.0
+                    _funding_net = _funding_net_since(sym, entry_ms) if entry_ms else 0.0
+                    net = net_pnl_with_costs(fill["net"], _entry_fees, _funding_net)
+                    with state_lock:
+                        jmeta = _journal_pending_meta.pop(sym, {}) or {}
+                    meta_consumed = True
+                    _record_closed_trade(
+                        sym, net, _entry_fees, _funding_net, jmeta,
+                        now_sec=now_sec, exit_price=fill["price"] or None,
+                        fill_ts_ms=fill["ts_ms"] or None,
+                    )
+                else:
+                    # Clôture du jour sans méta de position (ex. fill
+                    # orphelin après redéploiement) : journalisée pour
+                    # elle-même, risque inconnu donc R à 0, jamais
+                    # sommée au trade suivant.
+                    _record_closed_trade(
+                        sym, fill["net"], 0.0, 0.0,
+                        {"source": "external", "side": fill["side"]},
+                        now_sec=now_sec, exit_price=fill["price"] or None,
+                        fill_ts_ms=fill["ts_ms"] or None,
+                    )
+                recorded_any = True
+            if recorded_any or close_fills:
                 save_daily_state()
         except Exception as e:
             print(f"⚠️ Note: sync clôture externe impossible sur {sym}: {e}", flush=True)
@@ -2447,8 +2533,10 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
         fee_source = "estimation"
 
         close_fill_id = ""
+        close_fill_price = 0.0
+        close_fill_ts = 0
         if not DRY_RUN:
-            fetched_net, fetched_fee, close_fill_id = fetch_real_close_fill(symbol, fallback_pnl=real_pnl_usdc)
+            fetched_net, fetched_fee, close_fill_id, close_fill_price, close_fill_ts = fetch_real_close_fill(symbol, fallback_pnl=real_pnl_usdc)
             if fetched_fee > 0.0 or fetched_net != real_pnl_usdc:
                 net_real_pnl = fetched_net
                 used_fee = fetched_fee
@@ -2478,7 +2566,11 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
             if close_fill_id:
                 with state_lock:
                     seen_trade_ids.add(close_fill_id)
-            _record_closed_trade(symbol, net_real_pnl, entry_fees, funding_net, close_meta)
+            _record_closed_trade(
+                symbol, net_real_pnl, entry_fees, funding_net, close_meta,
+                exit_price=close_fill_price or None,
+                fill_ts_ms=close_fill_ts or None,
+            )
             pro_recorded = True
 
         direction_label = "LONG" if side == "long" else "SHORT"
