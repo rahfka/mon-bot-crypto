@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-19 11:31:43 UTC",
+  "updated_at_utc": "2026-12-19 16:34:02 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
@@ -53,7 +53,18 @@
   },
   "top_gold": [],
   "top_btc": [],
-  "near_miss_gold": [],
+  "near_miss_gold": [
+    {
+      "address": "0x6a2130d667050f279943cdd544a8143683eea91b",
+      "asset": "GOLD",
+      "failures": [
+        "trades_insuffisants"
+      ],
+      "metrics": {
+        "completed_trades": 11
+      }
+    }
+  ],
   "near_miss_btc": [
     {
       "address": "0x753998bd5c477cd006fdeb67c5f402539ae95384",
@@ -63,13 +74,13 @@
       ],
       "metrics": {
         "completed_trades": 44,
-        "last_trade_age_days": 4.84,
+        "last_trade_age_days": 5.05,
         "net_pnl": 85894.35,
         "win_rate_pct": 45.45,
         "median_hold_hours": 7.38,
         "trades_per_day": 0.82,
         "expectancy_usd": 1952.14,
-        "max_drawdown_pct": 2.42,
+        "max_drawdown_pct": 2.45,
         "asset_pnl_share_pct": 100.5
       }
     },
@@ -81,13 +92,13 @@
       ],
       "metrics": {
         "completed_trades": 31,
-        "last_trade_age_days": 9.23,
+        "last_trade_age_days": 9.44,
         "net_pnl": 47247.94,
         "win_rate_pct": 51.61,
         "median_hold_hours": 0.39,
         "trades_per_day": 6.62,
         "expectancy_usd": 1524.13,
-        "max_drawdown_pct": 3.77,
+        "max_drawdown_pct": 3.72,
         "asset_pnl_share_pct": 100.2
       }
     },
@@ -99,39 +110,40 @@
       ],
       "metrics": {
         "completed_trades": 25,
-        "last_trade_age_days": 2.73,
+        "last_trade_age_days": 2.94,
         "net_pnl": 16443.76,
         "win_rate_pct": 24.0,
         "median_hold_hours": 3.43,
         "trades_per_day": 2.17,
         "expectancy_usd": 657.75,
-        "max_drawdown_pct": 7.47,
+        "max_drawdown_pct": 7.54,
         "asset_pnl_share_pct": 86.9
       }
     }
   ],
   "scan_diagnostics": {
-    "leaderboard_rows": 48397,
-    "after_prefilter": 3557,
+    "leaderboard_rows": 48418,
+    "after_prefilter": 3669,
     "analyzed": 400,
     "gold_failures": {
-      "trades_insuffisants": 189,
-      "compte_hors_plage": 177,
-      "levier_eleve": 18,
+      "trades_insuffisants": 193,
+      "compte_hors_plage": 182,
+      "levier_eleve": 14,
       "fills_insuffisants": 9,
-      "erreur_api": 7
+      "erreur_api": 2
     },
     "btc_failures": {
-      "compte_hors_plage": 177,
-      "trades_insuffisants": 176,
-      "levier_eleve": 18,
-      "win_rate_bas": 11,
+      "compte_hors_plage": 182,
+      "trades_insuffisants": 180,
+      "levier_eleve": 14,
+      "win_rate_bas": 10,
       "fills_insuffisants": 9,
-      "erreur_api": 7,
+      "drawdown_eleve": 8,
       "dernier_trade_trop_ancien": 7,
-      "drawdown_eleve": 7,
       "pnl_net_negatif": 4,
-      "specialite_faible": 1
+      "erreur_api": 2,
+      "specialite_faible": 1,
+      "frequence_hors_plage": 1
     }
   }
 }
