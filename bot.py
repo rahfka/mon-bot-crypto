@@ -34,6 +34,7 @@ from pro_scalping import (
     pro_schedule_block,
     pro_tp_price,
 )
+import shadow_momentum
 
 app = Flask(__name__)
 
@@ -453,6 +454,11 @@ last_close_epoch_sec = {sym: 0.0 for sym in cryptos}
 # sortie), persistés via daily_state/brainbot pour les bilans J+3/J+7.
 pro_rearm_state: dict[str, dict] = {}
 trade_journal: list[dict] = []
+# Variante momentum en ombre (shadow_momentum) : positions simulées et
+# journal, persistés via daily_state. Aucun ordre réel n'en sort.
+shadow_positions: dict[str, dict] = {}
+shadow_journal: list[dict] = []
+shadow_last_status: str = ""
 _journal_pending_meta: dict[str, dict] = {}
 # Positions de traders déjà stoppées en copie : ne jamais re-copier la
 # même position (même trader, même coin, même sens, entrée proche) —
@@ -584,6 +590,8 @@ def _build_daily_state_dict() -> dict:
             "active_position_meta": serialized_meta,
             "pro_rearm_state": {k: dict(v) for k, v in pro_rearm_state.items() if isinstance(v, dict)},
             "trade_journal": list(trade_journal)[-100:],
+            "shadow_positions": {k: dict(v) for k, v in shadow_positions.items() if isinstance(v, dict)},
+            "shadow_journal": list(shadow_journal)[-200:],
             "stopped_copy_positions": [dict(x) for x in stopped_copy_positions][-50:],
         }
 
@@ -606,6 +614,7 @@ def _apply_daily_state_dict(state: dict) -> bool:
     global last_close_epoch_sec, last_closed_side, active_position_meta, seen_trade_ids
     global COPY_TRADING_ENABLED, copy_active_target, copy_opened_symbols
     global pro_rearm_state, trade_journal, stopped_copy_positions
+    global shadow_positions, shadow_journal
     try:
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
@@ -637,6 +646,13 @@ def _apply_daily_state_dict(state: dict) -> bool:
             trade_journal = [dict(x) for x in saved_journal if isinstance(x, dict)][-100:]
             saved_stopped = state.get("stopped_copy_positions", []) or []
             stopped_copy_positions = [dict(x) for x in saved_stopped if isinstance(x, dict)][-50:]
+            # L'état ombre survit au changement de jour (positions 48 h max).
+            saved_shadow_pos = state.get("shadow_positions", {}) or {}
+            shadow_positions = {
+                str(k): dict(v) for k, v in saved_shadow_pos.items() if isinstance(v, dict)
+            }
+            saved_shadow_journal = state.get("shadow_journal", []) or []
+            shadow_journal = [dict(x) for x in saved_shadow_journal if isinstance(x, dict)][-200:]
             if saved_day != today_str:
                 # Le capital simulé cumulé survit au changement de jour.
                 dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
@@ -994,6 +1010,10 @@ def envoyer_scan_au_cerveau(
         "pairs": pair_results,
         "pro_status": pro_status_now,
         "pro_eval": pro_eval_now,
+        "shadow_status": shadow_last_status,
+        "shadow_positions": {k: dict(v) for k, v in shadow_positions.items()},
+        "shadow_journal_recent": list(shadow_journal)[-10:],
+        "shadow_stats": shadow_momentum.shadow_stats(list(shadow_journal)),
         # Sauvegarde de l'état journalier : relue au démarrage après un
         # redéploiement Render (le fichier local est éphémère).
         "daily_state": _build_daily_state_dict(),
@@ -2911,6 +2931,9 @@ def _pro_tf_snapshot(symbol: str, timeframe: str, limit: int) -> dict:
     c = float(close.iloc[i])
     a = float(atr.iloc[i])
     vm = float(vol_mean.iloc[i]) if pd.notna(vol_mean.iloc[i]) else 0.0
+    # Canal Donchian des 20 bougies clôturées précédentes (hors bougie i).
+    don_high = float(df["high"].astype(float).iloc[i - 20 : i].max())
+    don_low = float(df["low"].astype(float).iloc[i - 20 : i].min())
     return {
         "bar_ts": int(df["timestamp"].iloc[i]),
         "open": float(df["open"].iloc[i]),
@@ -2926,7 +2949,63 @@ def _pro_tf_snapshot(symbol: str, timeframe: str, limit: int) -> dict:
         "atr_pct": (a / c * 100.0) if c > 0 else 0.0,
         "adx": float(adx.iloc[i]) if pd.notna(adx.iloc[i]) else 0.0,
         "vol_ratio": (float(df["volume"].iloc[i]) / vm) if vm > 0 else 1.0,
+        "donchian_high_20": don_high,
+        "donchian_low_20": don_low,
     }
+
+
+def execute_shadow_momentum_cycle() -> None:
+    """Variante momentum en ombre : évalue et journalise, ne trade jamais.
+
+    Tourne à chaque scan, indépendamment des positions réelles et des
+    stops journaliers : c'est un instrument de mesure, pas un trader.
+    """
+    global shadow_last_status
+    symbols = [
+        s for s in cryptos
+        if (PAIR_CONFIGS.get(s) and PAIR_CONFIGS[s].asset_class in ("major", "gold"))
+    ]
+    statuses = []
+    for symbol in symbols:
+        d1 = _pro_tf_snapshot(symbol, "1d", 300)
+        h4 = _pro_tf_snapshot(symbol, "4h", 240)
+        m15 = _pro_tf_snapshot(symbol, "15m", 140)
+        if not d1 or not h4 or not m15:
+            continue
+        bar_ts = int(m15.get("bar_ts") or 0)
+        with state_lock:
+            pos = shadow_positions.get(symbol)
+        if pos:
+            closed = shadow_momentum.update_shadow_position(pos, m15)
+            with state_lock:
+                if closed:
+                    shadow_journal.append(closed)
+                    shadow_positions.pop(symbol, None)
+                    print(
+                        f"[OMBRE] {symbol} {closed['side']} clos {closed['reason']} "
+                        f"{closed['r']:+.2f}R (entrée {closed['entry']:.2f} → {closed['exit']:.2f})",
+                        flush=True,
+                    )
+                else:
+                    shadow_positions[symbol] = pos
+            statuses.append(f"{symbol} position ombre {pos['side']} en cours")
+            continue
+        sig = shadow_momentum.evaluate_shadow_signal(d1, h4, m15)
+        if sig.get("side"):
+            new_pos = shadow_momentum.open_shadow_position(symbol, sig, bar_ts)
+            with state_lock:
+                shadow_positions[symbol] = new_pos
+            print(
+                f"[OMBRE] {symbol} entrée simulée {sig['side']} @ {sig['entry']:.2f} "
+                f"(SL {sig['sl']:.2f}, TP {sig['tp']:.2f})",
+                flush=True,
+            )
+            statuses.append(f"{symbol} entrée ombre {sig['side']}")
+        else:
+            reasons = " ; ".join(sig.get("blocked_by") or ["aucune condition"])
+            statuses.append(f"{symbol} : {reasons}")
+    with state_lock:
+        shadow_last_status = " | ".join(statuses)
 
 
 def execute_pro_scalping_cycle(
@@ -4005,6 +4084,12 @@ def bot_loop():
             total_open_positions=total_open_positions,
             daily_stop_active=stop_hit,
         )
+
+        # Variante momentum en ombre : mesure seule, aucun ordre réel.
+        try:
+            execute_shadow_momentum_cycle()
+        except Exception as e:
+            print(f"[OMBRE] Cycle ombre en erreur (sans impact réel) : {e}", flush=True)
 
         now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
         with state_lock:
