@@ -65,10 +65,18 @@ def test_contre_tendance_1d_bloque():
 
 def test_adx_4h_faible_bloque():
     h4 = _h4_long()
-    h4["adx"] = 15.0
+    h4["adx"] = 12.0
     sig = pro_scalping.evaluate_pro_signal(_d1_long(), h4, _m15_long_trigger())
     assert sig["side"] is None
     assert any("ADX 4H" in r for r in sig["blocked_by"])
+
+
+def test_adx_15_passe_en_v2_1():
+    # v2.1 (21/12/2026) : ADX 15 suffit, l'ancien seuil était 20.
+    h4 = _h4_long()
+    h4["adx"] = 15.0
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), h4, _m15_long_trigger())
+    assert sig["side"] == "long"
 
 
 def test_pas_de_repli_bloque():

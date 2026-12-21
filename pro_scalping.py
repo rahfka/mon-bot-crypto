@@ -28,20 +28,29 @@ logs disent toujours pourquoi le bot n'a pas tradé.
 from __future__ import annotations
 
 DEFAULTS = {
-    "adx_min": 20.0,
+    # v2.1 (21/12/2026, décision utilisateur après 2 jours sans trade) :
+    # seuils assouplis — ADX 20->15, volume 0,9->0,6, zone de repli
+    # élargie (0,5->0,75 ATR), RSI 50->55/45. Le déclencheur (repli +
+    # bougie de reprise), le risque 0,5 % et les sorties sont inchangés.
+    # Les trades v2.1 sont jugés séparément de la v2 au bilan J+7.
+    "adx_min": 15.0,
     "atr_min_pct": 0.05,
     "atr_max_pct": 0.80,
     "sl_atr_mult": 1.2,
     "sl_min_pct": 0.15,
     "sl_max_pct": 0.80,
     "tp_r": 4.0,
-    "pullback_atr": 0.5,
-    "vol_ratio_min": 0.9,
+    "pullback_atr": 0.75,
+    "vol_ratio_min": 0.6,
+    "rsi_long_min": 45.0,
+    "rsi_short_max": 55.0,
     "breakeven_r": 1.0,
     "trail_start_r": 1.5,
     "trail_distance_r": 0.5,
     "fees_buffer_pct": 0.10,
 }
+
+STRATEGY_VERSION = "v2.1"
 
 
 def _f(d: dict, key: str, default: float = 0.0) -> float:
@@ -103,14 +112,14 @@ def evaluate_pro_signal(d1: dict, h4: dict, m15: dict, cfg: dict | None = None) 
             blocked.append("pas de repli vers l'EMA21 15m")
         if not (close > ema21 and close > open_):
             blocked.append("pas de bougie de reprise haussière 15m")
-        if not (rsi > 50.0 and rsi > rsi_prev):
+        if not (rsi > float(c["rsi_long_min"]) and rsi > rsi_prev):
             blocked.append(f"RSI7 15m non haussier ({rsi:.1f})")
     else:
         if high < ema21 - pull_zone:
             blocked.append("pas de repli vers l'EMA21 15m")
         if not (close < ema21 and close < open_):
             blocked.append("pas de bougie de reprise baissière 15m")
-        if not (rsi < 50.0 and rsi < rsi_prev):
+        if not (rsi < float(c["rsi_short_max"]) and rsi < rsi_prev):
             blocked.append(f"RSI7 15m non baissier ({rsi:.1f})")
 
     if blocked:
