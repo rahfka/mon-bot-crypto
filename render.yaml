@@ -47,3 +47,5 @@ services:
         value: "10"
       - key: REQUIRE_EXCHANGE_SL
         value: "true"
+      - key: US_OPEN_OCO_ENABLED
+        value: "false"

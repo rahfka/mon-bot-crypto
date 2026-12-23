@@ -35,6 +35,7 @@ from pro_scalping import (
     pro_tp_price,
 )
 import shadow_momentum
+import us_open_oco
 
 app = Flask(__name__)
 
@@ -177,6 +178,11 @@ PRO_SCALPING_ENABLED = os.environ.get("PRO_SCALPING_ENABLED", "true").lower() ==
 PRO_RISK_PCT_PER_TRADE = float(os.environ.get("PRO_RISK_PCT_PER_TRADE", "0.5"))
 PRO_MAX_LEVERAGE = int(os.environ.get("PRO_MAX_LEVERAGE", "10"))
 PRO_COOLDOWN_SECONDS = float(os.environ.get("PRO_COOLDOWN_SECONDS", "0"))
+# OCO pré-ouverture US réel (variante B-large, us_open_oco.py), demandé
+# explicitement par l'utilisateur le 2026-12-23 malgré une expectancy
+# historique non prouvée (+0,07 R, n=33). DÉFAUT FALSE : aucun ordre
+# tant que la variable n'est pas posée à true après merge/déploiement.
+US_OPEN_OCO_ENABLED = os.environ.get("US_OPEN_OCO_ENABLED", "false").lower() == "true"
 
 CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
 
@@ -459,6 +465,12 @@ trade_journal: list[dict] = []
 shadow_positions: dict[str, dict] = {}
 shadow_journal: list[dict] = []
 shadow_last_status: str = ""
+# OCO pré-ouverture US : état du jour (pose/déclenchement/expiration/
+# sortie) + journal détaillé, persistés via daily_state/brainbot pour
+# l'idempotence après redémarrage (jamais de double pose le même jour).
+us_open_oco_state: dict = {}
+us_open_oco_journal: list[dict] = []
+us_open_oco_last_status: str = "Désactivé (US_OPEN_OCO_ENABLED=false)"
 _journal_pending_meta: dict[str, dict] = {}
 # Positions de traders déjà stoppées en copie : ne jamais re-copier la
 # même position (même trader, même coin, même sens, entrée proche) —
@@ -576,6 +588,11 @@ def _build_daily_state_dict() -> dict:
                 "pro_sl_pct": float(m.get("pro_sl_pct") or 0.0),
                 "pro_tp_pct": float(m.get("pro_tp_pct") or 0.0),
                 "pro_peak_r": float(m.get("pro_peak_r") or 0.0),
+                "oco_risk_usdc": float(m.get("oco_risk_usdc") or 0.0),
+                "oco_date_ny": str(m.get("oco_date_ny") or ""),
+                "oco_trigger_price": float(m.get("oco_trigger_price") or 0.0),
+                "oco_range_high": float(m.get("oco_range_high") or 0.0),
+                "oco_range_low": float(m.get("oco_range_low") or 0.0),
             }
         return {
             "current_day": str(current_day),
@@ -598,6 +615,8 @@ def _build_daily_state_dict() -> dict:
             "trade_journal": list(trade_journal)[-100:],
             "shadow_positions": {k: dict(v) for k, v in shadow_positions.items() if isinstance(v, dict)},
             "shadow_journal": list(shadow_journal)[-200:],
+            "us_open_oco_state": dict(us_open_oco_state),
+            "us_open_oco_journal": list(us_open_oco_journal)[-200:],
             "stopped_copy_positions": [dict(x) for x in stopped_copy_positions][-50:],
         }
 
@@ -622,6 +641,7 @@ def _apply_daily_state_dict(state: dict) -> bool:
     global pro_rearm_state, trade_journal, stopped_copy_positions
     global missing_position_confirmations
     global shadow_positions, shadow_journal
+    global us_open_oco_state, us_open_oco_journal
     try:
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
@@ -665,6 +685,13 @@ def _apply_daily_state_dict(state: dict) -> bool:
             }
             saved_shadow_journal = state.get("shadow_journal", []) or []
             shadow_journal = [dict(x) for x in saved_shadow_journal if isinstance(x, dict)][-200:]
+            # L'état OCO survit au changement de jour UTC : des ordres
+            # posés/une position ouverte doivent être gérés (annulation,
+            # sortie) même après un redémarrage, jamais reposés.
+            saved_oco_state = state.get("us_open_oco_state", {}) or {}
+            us_open_oco_state = dict(saved_oco_state) if isinstance(saved_oco_state, dict) else {}
+            saved_oco_journal = state.get("us_open_oco_journal", []) or []
+            us_open_oco_journal = [dict(x) for x in saved_oco_journal if isinstance(x, dict)][-200:]
             if saved_day != today_str:
                 # Le capital simulé cumulé survit au changement de jour.
                 dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
@@ -1026,6 +1053,10 @@ def envoyer_scan_au_cerveau(
         "shadow_positions": {k: dict(v) for k, v in shadow_positions.items()},
         "shadow_journal_recent": list(shadow_journal)[-10:],
         "shadow_stats": shadow_momentum.shadow_stats(list(shadow_journal)),
+        "us_open_oco_enabled": bool(US_OPEN_OCO_ENABLED),
+        "us_open_oco_status": us_open_oco_last_status,
+        "us_open_oco_state": dict(us_open_oco_state),
+        "us_open_oco_journal_recent": list(us_open_oco_journal)[-10:],
         # Sauvegarde de l'état journalier : relue au démarrage après un
         # redéploiement Render (le fichier local est éphémère).
         "daily_state": _build_daily_state_dict(),
@@ -1748,7 +1779,12 @@ def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_s
         # Journal de trades (stratégie v2) : résultat en R et
         # raison de sortie, pour les bilans mesurés.
         jsource = str(jmeta.get("source") or "scalping")
-        jrisk = float(jmeta.get("pro_risk_usdc") or jmeta.get("copy_risk_usdc") or 0.0)
+        jrisk = float(
+            jmeta.get("pro_risk_usdc")
+            or jmeta.get("oco_risk_usdc")
+            or jmeta.get("copy_risk_usdc")
+            or 0.0
+        )
         jr = compute_r_multiple(float(net_usdc), jrisk) if jrisk > 0 else 0.0
         if jsource == "pro":
             # Raison d'après le prix réel du fill quand il est connu :
@@ -1764,6 +1800,27 @@ def _record_closed_trade(symbol, net_usdc, entry_fees, funding_net, jmeta, now_s
                 peak_r=float(jmeta.get("pro_peak_r") or 0.0),
                 net_r=jr,
             )
+        elif jsource == "us_open_oco":
+            # Raison explicite (sortie horaire) ou déduite du prix du fill
+            # par rapport aux niveaux planifiés (SL bord opposé / TP 2R).
+            jreason = str(jmeta.get("oco_exit_reason") or "")
+            if not jreason:
+                _exit_px = float(exit_price or 0.0)
+                _tp_px = float(jmeta.get("tp_price") or 0.0)
+                _sl_px = float(jmeta.get("initial_sl_price") or 0.0)
+                _side = str(jmeta.get("side") or "")
+                if _exit_px > 0 and _tp_px > 0 and (
+                    (_side == "long" and _exit_px >= _tp_px * 0.999)
+                    or (_side == "short" and _exit_px <= _tp_px * 1.001)
+                ):
+                    jreason = "OCO_TP"
+                elif _exit_px > 0 and _sl_px > 0 and (
+                    (_side == "long" and _exit_px <= _sl_px * 1.001)
+                    or (_side == "short" and _exit_px >= _sl_px * 0.999)
+                ):
+                    jreason = "OCO_SL"
+                else:
+                    jreason = "OCO_EXIT"
         elif jsource == "copy":
             jreason = "COPY_SL" if net_usdc < 0 else "COPY_EXIT"
         elif jsource == "external":
@@ -2556,7 +2613,7 @@ def close_position(symbol, pos, reason, price, pnl_pct, real_pnl_usdc, closed_ba
     # être journalisé avec son risque/peak (défaut du 2026-12-17).
     with state_lock:
         close_meta = dict(active_position_meta.get(symbol) or {})
-    is_pro_close = str(close_meta.get("source") or "") == "pro"
+    is_pro_close = str(close_meta.get("source") or "") in ("pro", "us_open_oco")
 
     try:
         if DRY_RUN:
@@ -2822,6 +2879,17 @@ def open_position_with_side(
     # Garde meta (fail-closed) : la mémoire interne connaît une position,
     # même si le snapshot exchange du scan est revenu vide. Ne jamais
     # ouvrir par-dessus (renforcement BTC du 2026-12-23 14:02).
+    # Exclusion mutuelle OCO ouverture US : tant que les ordres cassure
+    # sont en attente (ou la position OCO ouverte), aucun autre moteur
+    # (pro v2.1, copy, legacy) ne peut ouvrir — jamais de cumul.
+    with state_lock:
+        oco_status = str(us_open_oco_state.get("status") or "")
+    if oco_status in ("pending", "open", "triggered_unknown"):
+        return (
+            False,
+            f"⏸️ Entrée refusée sur {symbol} : OCO ouverture US {oco_status} (exclusion mutuelle)",
+            free_usdc, total_open_positions, used_margin_usdc,
+        )
     with state_lock:
         meta_symbols = list(active_position_meta.keys())
     if meta_symbols:
@@ -3043,6 +3111,676 @@ def _pro_tf_snapshot(symbol: str, timeframe: str, limit: int) -> dict:
         "donchian_high_20": don_high,
         "donchian_low_20": don_low,
     }
+
+
+def _oco_btc_symbol() -> str:
+    with state_lock:
+        for sym, cfg in PAIR_CONFIGS.items():
+            if cfg.asset_class == "major":
+                return sym
+    return BTC_SYMBOL_KEY
+
+
+def _oco_set_status(msg: str) -> None:
+    global us_open_oco_last_status
+    with state_lock:
+        us_open_oco_last_status = msg
+    print(f"[OCO-US] {msg}", flush=True)
+
+
+def _oco_journal(event: str, **details) -> None:
+    entry = {
+        "ts": int(time.time()),
+        "date_ny": str(details.pop("date_ny", "") or us_open_oco_state.get("date_ny") or ""),
+        "event": event,
+    }
+    entry.update(details)
+    with state_lock:
+        us_open_oco_journal.append(entry)
+        del us_open_oco_journal[:-200]
+
+
+def _oco_save_state(new_state: dict) -> None:
+    global us_open_oco_state
+    with state_lock:
+        us_open_oco_state = dict(new_state)
+    save_daily_state()
+
+
+def _oco_order_cloid(order: dict) -> str:
+    info = order.get("info") or {}
+    for key in ("cloid", "clientOrderId", "client_id"):
+        val = order.get(key) or info.get(key)
+        if val:
+            return str(val)
+    return ""
+
+
+def _oco_open_orders(symbol: str):
+    """Ordres ouverts ou None si lecture impossible (fail-closed)."""
+    try:
+        return _fetch_open_orders_safe(symbol)
+    except Exception as e:
+        print(f"[OCO-US] Lecture ordres ouverts impossible sur {symbol}: {e}", flush=True)
+        return None
+
+
+def _oco_cancel_order(symbol: str, order_id) -> bool:
+    """Annule un ordre précis et vérifie sa disparition."""
+    if not order_id:
+        return True
+    dex_key = _dex_key_for_symbol(symbol)
+    params = {"dex": dex_key} if dex_key else {}
+    try:
+        try:
+            call_with_429_retry(exchange.cancel_order, order_id, symbol, params=params, max_retries=2, base_delay=3.0)
+        except TypeError:
+            call_with_429_retry(exchange.cancel_order, order_id, symbol, max_retries=2, base_delay=3.0)
+    except Exception as e:
+        # Déjà déclenché/annulé côté exchange : la vérification tranche.
+        print(f"[OCO-US] Annulation ordre {order_id} sur {symbol}: {e}", flush=True)
+    orders = _oco_open_orders(symbol)
+    if orders is None:
+        return False
+    return all(str(o.get("id") or "") != str(order_id) for o in orders)
+
+
+def _oco_place_entry_order(symbol: str, side: str, amount: float, trigger: float, date_ny: str):
+    """Ordre stop d'entrée (trigger market, non reduce-only).
+
+    ccxt/Hyperliquid : type market + triggerPrice => ordre trigger
+    isMarket, tpsl=sl des deux côtés (achat qui se déclenche en hausse,
+    vente en baisse), prix borné par le slippage configuré.
+    """
+    order_side = "buy" if side == "long" else "sell"
+    params = {
+        "triggerPrice": float(trigger),
+        "reduceOnly": False,
+        "slippage": MARKET_SLIPPAGE,
+        "clientOrderId": us_open_oco.client_order_id(date_ny, side),
+    }
+    dex_key = _dex_key_for_symbol(symbol)
+    if dex_key:
+        params["dex"] = dex_key
+    resp = call_with_429_retry(
+        exchange.create_order, symbol, "market", order_side, amount, float(trigger),
+        params=params, max_retries=1, base_delay=2.0,
+    )
+    if not resp or (not resp.get("id") and not resp.get("info")):
+        return None
+    return resp.get("id")
+
+
+def _oco_terminal(state: dict, status: str, reason: str, **details) -> dict:
+    state = dict(state)
+    state["status"] = status
+    state["reason"] = reason
+    state["closed_at_utc"] = pd.Timestamp.now("UTC").isoformat()
+    _oco_journal(status, date_ny=state.get("date_ny"), reason=reason, **details)
+    _oco_save_state(state)
+    _oco_set_status(f"{state.get('date_ny')} {status} : {reason}")
+    return state
+
+
+def _oco_cancel_entries(state: dict) -> bool:
+    symbol = str(state.get("symbol") or _oco_btc_symbol())
+    ok = True
+    for side in ("long", "short"):
+        oid = ((state.get("sides") or {}).get(side) or {}).get("order_id")
+        if oid and not _oco_cancel_order(symbol, oid):
+            ok = False
+    return ok
+
+
+def _oco_handle_trigger(state: dict, pos: dict, free_usdc: float):
+    """Position OCO constatée : annule l'autre côté, pose SL/TP, journalise.
+
+    Retourne (state, total_open_positions). Si le SL exchange n'est pas
+    confirmé, fermeture immédiate (même fail-safe que le pro).
+    """
+    global daily_trades
+    symbol = str(state.get("symbol") or _oco_btc_symbol())
+    side = str(pos.get("side") or "")
+    sides = state.get("sides") or {}
+    plan = sides.get(side) or {}
+    if side not in ("long", "short") or not plan:
+        _oco_set_status(f"Position {symbol} {side} sans plan OCO correspondant : aucune action OCO")
+        return state, 1
+    other = "short" if side == "long" else "long"
+    other_oid = (sides.get(other) or {}).get("order_id")
+    other_cancelled = _oco_cancel_order(symbol, other_oid) if other_oid else True
+    if not other_cancelled:
+        alert = f"🚨 OCO-US : ordre {other} non annulé après déclenchement {side} sur {symbol}, nouvelle tentative au prochain cycle"
+        log_event(alert, is_trade=True)
+        send_telegram_message(alert)
+
+    entry = float(pos.get("entry_price") or plan.get("trigger") or 0.0)
+    contracts = float(pos.get("contracts") or plan.get("amount") or 0.0)
+    sl_price = _safe_price_precision(symbol, float(plan.get("stop") or 0.0))
+    tp_price = _safe_price_precision(symbol, float(plan.get("tp") or 0.0))
+    checked = place_protection_orders_checked(symbol, side, contracts, sl_price, tp_price, False)
+
+    already_counted = str(state.get("status") or "") == "open"
+    with state_lock:
+        active_position_meta[symbol] = {
+            "side": side,
+            "entry_price": entry,
+            "entry_bar_ts": int(time.time() * 1000),
+            "peak_price": entry,
+            "trough_price": entry,
+            "peak_pnl_usdc": 0.0,
+            "peak_net_pnl_usdc": 0.0,
+            "trailing_active": False,
+            "initial_sl_price": sl_price,
+            "last_synced_sl": sl_price if checked.get("sl_ok") else None,
+            "tp_price": tp_price,
+            "source": "us_open_oco",
+            "copy_coin": "",
+            "copy_trader_address": "",
+            "copy_risk_usdc": 0.0,
+            "copy_exit_confirmations": 0,
+            "pro_risk_usdc": 0.0,
+            "oco_risk_usdc": float(plan.get("risk_usdc") or 0.0),
+            "oco_date_ny": str(state.get("date_ny") or ""),
+            "oco_trigger_price": float(plan.get("trigger") or 0.0),
+            "oco_range_high": float(state.get("range_high") or 0.0),
+            "oco_range_low": float(state.get("range_low") or 0.0),
+        }
+        if not already_counted:
+            daily_trades += 1
+
+    state = dict(state)
+    state.update({
+        "status": "open",
+        "triggered_side": side,
+        "triggered_at_utc": pd.Timestamp.now("UTC").isoformat(),
+        "entry_price": entry,
+        "contracts": contracts,
+        "other_cancelled": bool(other_cancelled),
+        "protections_ok": bool(checked.get("sl_ok")),
+        "sl_order_id": checked.get("sl_order_id"),
+        "tp_order_id": checked.get("tp_order_id"),
+    })
+    trigger_px = float(plan.get("trigger") or 0.0)
+    slippage_pct = ((entry - trigger_px) / trigger_px * 100.0) if trigger_px > 0 else 0.0
+    if side == "short":
+        slippage_pct = -slippage_pct
+    _oco_journal(
+        "triggered", date_ny=state.get("date_ny"), side=side, symbol=symbol,
+        range_high=state.get("range_high"), range_low=state.get("range_low"),
+        trigger=trigger_px, entry_price=entry, slippage_pct=round(slippage_pct, 4),
+        stop=sl_price, tp=tp_price, contracts=contracts,
+        risk_usdc=float(plan.get("risk_usdc") or 0.0),
+        other_cancelled=bool(other_cancelled), sl_ok=bool(checked.get("sl_ok")),
+    )
+    _oco_save_state(state)
+
+    if REQUIRE_EXCHANGE_SL and PLACE_EXCHANGE_SL_TP and not checked.get("sl_ok"):
+        alert = f"🚨 OCO-US SL exchange non confirmé sur {symbol} : fermeture immédiate de la position"
+        print(alert, flush=True)
+        log_event(alert, is_trade=True)
+        send_telegram_message(alert)
+        with state_lock:
+            if symbol in active_position_meta:
+                active_position_meta[symbol]["oco_exit_reason"] = "OCO_SL_NON_CONFIRME"
+        close_position(
+            symbol,
+            {"side": side, "contracts": contracts, "entry_price": entry,
+             "notional": contracts * entry},
+            "OCO-US SL exchange non confirmé (fermeture de sécurité)",
+            entry, 0.0, 0.0,
+            int(time.time() * 1000), balance_hint=free_usdc,
+        )
+        remaining, read_ok = fetch_open_position_checked(symbol)
+        if read_ok and not remaining:
+            state = _oco_terminal(state, "closed", "SL exchange non confirmé, position fermée")
+            return state, 0
+        return state, 1
+
+    msg = (
+        f"⚡ OCO-US DÉCLENCHÉ {side.upper()} {symbol} @ {entry}$ "
+        f"(trigger {trigger_px}$, range {state.get('range_low')}-{state.get('range_high')}) | "
+        f"SL {sl_price}$ / TP {tp_price}$ | Risque {float(plan.get('risk_usdc') or 0.0):.2f} USDC"
+    )
+    log_event(msg, is_trade=True)
+    send_telegram_message(msg)
+    _oco_set_status(msg)
+    return state, 1
+
+
+def _oco_reconcile_closed(state: dict) -> dict:
+    """Position OCO disparue et meta consommée : clôture journalisée."""
+    last = None
+    with state_lock:
+        for row in reversed(trade_journal):
+            if str(row.get("source") or "") == "us_open_oco":
+                last = dict(row)
+                break
+    details = {}
+    if last:
+        details = {
+            "net_usdc": last.get("net_usdc"),
+            "r_multiple": last.get("r_multiple"),
+            "exit_reason": last.get("exit_reason"),
+            "exit_price": last.get("exit_price"),
+        }
+    return _oco_terminal(state, "closed", "position clôturée (SL/TP/sortie)", **details)
+
+
+def execute_us_open_oco_cycle(
+    now_utc: pd.Timestamp,
+    equity_ref: float,
+    free_usdc: float,
+    used_margin_usdc: float,
+    positions_snapshot,
+    total_open_positions: int,
+    daily_stop_active: bool,
+):
+    """Cycle OCO pré-ouverture US. positions_snapshot=None = lecture en
+    échec : aucune pose, aucune clôture décidée, seules les annulations
+    de sécurité (autre côté / expiration) sont tentées."""
+    window = us_open_oco.session_window(now_utc)
+    today_ny = window["date_ny"]
+    with state_lock:
+        state = dict(us_open_oco_state)
+    state_date = str(state.get("date_ny") or "")
+    status = str(state.get("status") or "")
+    symbol = str(state.get("symbol") or _oco_btc_symbol())
+    snapshot_failed = positions_snapshot is None
+    snapshot = positions_snapshot or {}
+    pos_btc = snapshot.get(symbol)
+
+    # --- Gestion d'un état existant (même désactivé : on finit proprement)
+    if status in ("pending", "triggered_unknown", "open"):
+        expiry_passed = False
+        exit_passed = False
+        try:
+            if state.get("expiry_utc"):
+                expiry_passed = window["now_utc"] >= pd.Timestamp(state["expiry_utc"]).to_pydatetime()
+            if state.get("exit_utc"):
+                exit_passed = window["now_utc"] >= pd.Timestamp(state["exit_utc"]).to_pydatetime()
+        except Exception:
+            expiry_passed = bool(window["past_expiry"]) and state_date == today_ny
+            exit_passed = bool(window["past_exit"]) and state_date == today_ny
+
+        if snapshot_failed:
+            # Fail-closed : on ne sait pas si un côté a déclenché. Si un
+            # seul ordre d'entrée subsiste, l'autre a disparu (déclenché
+            # ou rejeté) : annuler le survivant pour éviter un retournement.
+            if status in ("pending", "triggered_unknown"):
+                orders = _oco_open_orders(symbol)
+                if orders is not None:
+                    open_ids = {str(o.get("id") or "") for o in orders}
+                    entry_ids = {
+                        side: str(((state.get("sides") or {}).get(side) or {}).get("order_id") or "")
+                        for side in ("long", "short")
+                    }
+                    present = [s for s, oid in entry_ids.items() if oid and oid in open_ids]
+                    if expiry_passed:
+                        if _oco_cancel_entries(state):
+                            state = _oco_terminal(state, "expired", "expiration 10:30 NY (snapshot indisponible)")
+                    elif len(present) == 1 and status == "pending":
+                        survivor = present[0]
+                        if _oco_cancel_order(symbol, entry_ids[survivor]):
+                            state = dict(state)
+                            state["status"] = "triggered_unknown"
+                            _oco_journal("triggered_unknown", date_ny=state_date,
+                                         reason="un ordre disparu, snapshot indisponible")
+                            _oco_save_state(state)
+                            _oco_set_status("Un ordre OCO a disparu, autre côté annulé, réconciliation au prochain snapshot")
+            else:
+                _oco_set_status("Position OCO ouverte, snapshot indisponible : protections exchange en place, aucune décision")
+            return free_usdc, used_margin_usdc, max(total_open_positions, 1), positions_snapshot
+
+        # Position d'un autre moteur/symbole pendant l'attente : exclusion.
+        other_positions = [s for s in snapshot.keys() if s != symbol]
+        with state_lock:
+            meta_btc = dict(active_position_meta.get(symbol) or {})
+            any_meta = bool(active_position_meta)
+        if status in ("pending", "triggered_unknown") and (other_positions or (pos_btc and meta_btc and str(meta_btc.get("source") or "") != "us_open_oco")):
+            if _oco_cancel_entries(state):
+                state = _oco_terminal(state, "cancelled", "position d'un autre moteur (exclusion mutuelle)")
+            else:
+                _oco_set_status("Annulation OCO en échec (position autre moteur), nouvel essai au prochain cycle")
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        if status in ("pending", "triggered_unknown"):
+            if pos_btc:
+                state, total_open_positions = _oco_handle_trigger(state, pos_btc, free_usdc)
+                snapshot = dict(snapshot)
+                snapshot[symbol] = pos_btc
+                return free_usdc, used_margin_usdc, total_open_positions, snapshot
+            if daily_stop_active:
+                if _oco_cancel_entries(state):
+                    state = _oco_terminal(state, "cancelled", "stop journalier actif")
+                return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            if expiry_passed:
+                if _oco_cancel_entries(state):
+                    if status == "triggered_unknown":
+                        sync_external_closures([symbol])
+                        state = _oco_terminal(state, "closed_unknown", "déclenchement non confirmé avant expiration")
+                    else:
+                        state = _oco_terminal(state, "expired", "aucun déclenchement avant 10:30 NY")
+                else:
+                    _oco_set_status("Expiration OCO : annulation en échec, nouvel essai au prochain cycle")
+                return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            # Un ordre disparu sans position visible : déclenché puis clos
+            # entre deux scans, ou rejeté. Annuler l'autre côté.
+            orders = _oco_open_orders(symbol)
+            if orders is not None and status == "pending":
+                open_ids = {str(o.get("id") or "") for o in orders}
+                entry_ids = [
+                    str(((state.get("sides") or {}).get(side) or {}).get("order_id") or "")
+                    for side in ("long", "short")
+                ]
+                present = [oid for oid in entry_ids if oid and oid in open_ids]
+                if len(present) < len([oid for oid in entry_ids if oid]):
+                    if _oco_cancel_entries(state):
+                        state = dict(state)
+                        state["status"] = "triggered_unknown"
+                        _oco_journal("triggered_unknown", date_ny=state_date,
+                                     reason="ordre d'entrée disparu sans position visible")
+                        _oco_save_state(state)
+                        _oco_set_status("Ordre OCO disparu sans position : autre côté annulé, réconciliation en cours")
+                    return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            _oco_set_status(
+                f"En attente de cassure {symbol} : achat stop "
+                f"{((state.get('sides') or {}).get('long') or {}).get('trigger')} / vente stop "
+                f"{((state.get('sides') or {}).get('short') or {}).get('trigger')} (expire 10:30 NY)"
+            )
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+        # status == "open"
+        if not pos_btc:
+            if not meta_btc:
+                state = _oco_reconcile_closed(state)
+                return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            _oco_set_status("Position OCO absente du snapshot, confirmation en cours (fail-closed)")
+            return free_usdc, used_margin_usdc, max(total_open_positions, 1), positions_snapshot
+        # Ré-essayer l'annulation de l'autre côté et les protections si besoin.
+        if not state.get("other_cancelled"):
+            other = "short" if str(state.get("triggered_side") or "") == "long" else "long"
+            other_oid = ((state.get("sides") or {}).get(other) or {}).get("order_id")
+            if not other_oid or _oco_cancel_order(symbol, other_oid):
+                state = dict(state)
+                state["other_cancelled"] = True
+                _oco_save_state(state)
+        if not meta_btc or not state.get("protections_ok"):
+            state, total_open_positions = _oco_handle_trigger(state, pos_btc, free_usdc)
+            if str(state.get("status") or "") != "open":
+                return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        if exit_passed:
+            side = str(pos_btc.get("side") or "")
+            entry = float(pos_btc.get("entry_price") or 0.0)
+            contracts = float(pos_btc.get("contracts") or 0.0)
+            px_live = get_current_price(symbol, entry, fetch_ticker_allowed=True)
+            if px_live <= 0 or entry <= 0 or contracts <= 0:
+                _oco_set_status("Sortie horaire OCO : prix indisponible, nouvel essai au prochain cycle")
+                return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+            if side == "long":
+                real_pnl = (px_live - entry) * contracts
+                pnl_pct = (px_live - entry) / entry * 100.0
+            else:
+                real_pnl = (entry - px_live) * contracts
+                pnl_pct = (entry - px_live) / entry * 100.0
+            with state_lock:
+                if symbol in active_position_meta:
+                    active_position_meta[symbol]["oco_exit_reason"] = "OCO_TIME_EXIT"
+            line = close_position(
+                symbol, pos_btc, "Sortie horaire OCO ouverture US (11:30 NY)",
+                px_live, pnl_pct, real_pnl,
+                int(time.time() * 1000), balance_hint=free_usdc,
+            )
+            print(f"[OCO-US] {line}", flush=True)
+            remaining, read_ok = fetch_open_position_checked(symbol)
+            if read_ok and not remaining:
+                snapshot = dict(snapshot)
+                snapshot.pop(symbol, None)
+                state = _oco_reconcile_closed(state)
+                return free_usdc, used_margin_usdc, max(0, total_open_positions - 1), snapshot
+            _oco_set_status("Sortie horaire OCO non confirmée, nouvel essai au prochain cycle")
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        _oco_set_status(
+            f"Position OCO {str(pos_btc.get('side') or '').upper()} {symbol} ouverte, "
+            f"sortie forcée 11:30 NY"
+        )
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    # --- Pose du jour -----------------------------------------------------
+    if not US_OPEN_OCO_ENABLED:
+        _oco_set_status("Désactivé (US_OPEN_OCO_ENABLED=false)")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if DRY_RUN:
+        _oco_set_status("DRY_RUN : aucun ordre OCO réel posé")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if state_date == today_ny and status:
+        _oco_set_status(f"{today_ny} déjà traité ({status}) : 1 OCO/jour maximum")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if not window["is_weekday"]:
+        _oco_set_status("Week-end NY : pas d'OCO ouverture US")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if snapshot_failed:
+        _oco_set_status("Snapshot positions indisponible : pose OCO suspendue (fail-closed)")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if not window["in_placement_window"]:
+        if window["now_utc"] < window["open_utc"]:
+            _oco_set_status("En attente de l'ouverture US (9:30 NY)")
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        skipped = {
+            "date_ny": today_ny, "symbol": symbol,
+            "expiry_utc": window["expiry_utc"].isoformat(),
+            "exit_utc": window["exit_utc"].isoformat(),
+        }
+        state = _oco_terminal(skipped, "skipped", "fenêtre de pose manquée (après 9:45 NY)")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    def skip(reason: str):
+        skipped = {
+            "date_ny": today_ny, "symbol": symbol,
+            "expiry_utc": window["expiry_utc"].isoformat(),
+            "exit_utc": window["exit_utc"].isoformat(),
+        }
+        _oco_terminal(skipped, "skipped", reason)
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    if daily_stop_active:
+        return skip("stop journalier actif")
+    with state_lock:
+        any_meta = bool(active_position_meta)
+    if total_open_positions >= 1 or snapshot or any_meta:
+        return skip("position déjà ouverte (exclusion mutuelle, pas de cumul)")
+
+    # Re-contrôle frais juste avant la pose (fail-closed).
+    existing_pos, read_ok = fetch_open_position_checked(symbol)
+    if not read_ok:
+        _oco_set_status("Re-contrôle position impossible : pose OCO suspendue ce cycle (fail-closed)")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if existing_pos:
+        return skip("position BTC déjà ouverte sur l'exchange")
+
+    orders = _oco_open_orders(symbol)
+    if orders is None:
+        _oco_set_status("Lecture ordres ouverts impossible : pose OCO suspendue ce cycle (fail-closed)")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if orders:
+        ours_today = []
+        ours_old = []
+        unknown = []
+        for order in orders:
+            parsed = us_open_oco.parse_client_order_id(_oco_order_cloid(order))
+            if parsed and parsed["date_ny"] == today_ny:
+                ours_today.append((order, parsed))
+            elif parsed:
+                ours_old.append((order, parsed))
+            else:
+                unknown.append(order)
+        if unknown:
+            return skip(f"{len(unknown)} ordre(s) ouvert(s) inconnu(s) sur {symbol} (fail-closed)")
+        for order, _parsed in ours_old:
+            _oco_cancel_order(symbol, order.get("id"))
+        if ours_today:
+            # État local perdu mais nos ordres du jour existent : adoption
+            # si les deux côtés sont là, jamais de double pose.
+            if len(ours_today) != 2:
+                for order, _parsed in ours_today:
+                    _oco_cancel_order(symbol, order.get("id"))
+                return skip("ordre OCO du jour orphelin annulé (état local perdu)")
+            sides = {}
+            triggers = {}
+            for order, parsed in ours_today:
+                trig = _order_trigger_price(order)
+                triggers[parsed["side"]] = trig
+            range_high = triggers.get("long", 0.0) / (1.0 + us_open_oco.BREAKOUT_BUFFER_PCT / 100.0)
+            range_low = triggers.get("short", 0.0) / (1.0 - us_open_oco.BREAKOUT_BUFFER_PCT / 100.0)
+            for order, parsed in ours_today:
+                side = parsed["side"]
+                levels = us_open_oco.side_levels(side, range_high, range_low)
+                amount = float(order.get("amount") or 0.0)
+                sides[side] = {
+                    **levels, "amount": amount,
+                    "notional": amount * levels["trigger"],
+                    "risk_usdc": amount * levels["risk_dist"],
+                    "order_id": order.get("id"),
+                    "cloid": _oco_order_cloid(order),
+                }
+            adopted = {
+                "date_ny": today_ny, "status": "pending", "symbol": symbol,
+                "range_high": range_high, "range_low": range_low,
+                "sides": sides, "adopted_after_restart": True,
+                "expiry_utc": window["expiry_utc"].isoformat(),
+                "exit_utc": window["exit_utc"].isoformat(),
+            }
+            _oco_journal("adopted", date_ny=today_ny, range_high=range_high, range_low=range_low)
+            _oco_save_state(adopted)
+            _oco_set_status("Ordres OCO du jour retrouvés après redémarrage : adoptés, pas de double pose")
+            return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+        # Ordres anciens annulés : re-vérifier qu'il n'en reste aucun.
+        orders = _oco_open_orders(symbol)
+        if orders is None or orders:
+            return skip("ordres OCO anciens non confirmés annulés (fail-closed)")
+
+    # Range 8:30-9:30 NY sur bougies 1m.
+    dex_key = _dex_key_for_symbol(symbol)
+    try:
+        candles = _fetch_ohlcv_safe(symbol, timeframe="1m", limit=90, dex_key=dex_key)
+    except Exception as e:
+        _oco_set_status(f"Bougies 1m indisponibles ({e}) : pose OCO suspendue ce cycle")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    rng = us_open_oco.range_from_candles(candles, window["range_start_utc"], window["open_utc"])
+    if not rng:
+        _oco_set_status("Range pré-ouverture incomplet : pose OCO suspendue ce cycle")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    range_high = float(rng["range_high"])
+    range_low = float(rng["range_low"])
+
+    last_close = float(candles[-1][4]) if candles else 0.0
+    px_live = get_current_price(symbol, last_close, fetch_ticker_allowed=True)
+    if px_live <= 0:
+        _oco_set_status("Prix BTC indisponible : pose OCO suspendue ce cycle")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+    if not (range_low < px_live < range_high):
+        return skip(f"cassure déjà partie avant la pose (prix {px_live:.2f} hors range {range_low:.2f}-{range_high:.2f})")
+
+    equity = float(equity_ref or free_usdc or 0.0)
+    cfg_sym = PAIR_CONFIGS.get(symbol)
+    symbol_max_lev = get_max_leverage_for_symbol(symbol, cfg_sym) if cfg_sym else PRO_MAX_LEVERAGE
+    eff_lev = int(max(1, min(float(PRO_MAX_LEVERAGE), float(symbol_max_lev))))
+    notional_cap = min(float(MAX_OPEN_NOTIONAL_USDC), us_open_oco.MAX_NOTIONAL_USDC) \
+        if float(MAX_OPEN_NOTIONAL_USDC or 0.0) > 0 else us_open_oco.MAX_NOTIONAL_USDC
+    plan = us_open_oco.build_plan(range_high, range_low, equity, free_usdc, eff_lev, notional_cap)
+    if not plan.get("ok"):
+        return skip(f"dimensionnement refusé : {plan.get('reason')}")
+
+    sides = {}
+    for side in ("long", "short"):
+        side_plan = dict(plan["sides"][side])
+        trigger = _safe_price_precision(symbol, float(side_plan["trigger"]))
+        stop = _safe_price_precision(symbol, float(side_plan["stop"]))
+        amount = _safe_amount_precision(symbol, float(side_plan["amount"]))
+        risk_dist = abs(trigger - stop)
+        if amount <= 0 or risk_dist <= 0 or amount * trigger < us_open_oco.MIN_NOTIONAL_USDC:
+            return skip(f"{side} : quantité/notionnel trop faible après arrondi")
+        tp = trigger + us_open_oco.TP_R_MULTIPLE * risk_dist if side == "long" \
+            else trigger - us_open_oco.TP_R_MULTIPLE * risk_dist
+        side_plan.update({
+            "trigger": trigger,
+            "stop": stop,
+            "tp": _safe_price_precision(symbol, tp),
+            "amount": amount,
+            "notional": amount * trigger,
+            "risk_usdc": amount * risk_dist,
+            "risk_dist": risk_dist,
+            "order_id": None,
+            "cloid": us_open_oco.client_order_id(today_ny, side),
+        })
+        sides[side] = side_plan
+
+    set_initial_leverage(symbol, eff_lev)
+    placed_ids = {}
+    try:
+        for side in ("long", "short"):
+            oid = _oco_place_entry_order(
+                symbol, side, float(sides[side]["amount"]),
+                float(sides[side]["trigger"]), today_ny,
+            )
+            if not oid:
+                raise RuntimeError(f"ordre {side} non confirmé")
+            placed_ids[side] = oid
+            sides[side]["order_id"] = oid
+    except Exception as e:
+        for side, oid in placed_ids.items():
+            _oco_cancel_order(symbol, oid)
+        failed = {
+            "date_ny": today_ny, "symbol": symbol,
+            "range_high": range_high, "range_low": range_low, "sides": sides,
+            "expiry_utc": window["expiry_utc"].isoformat(),
+            "exit_utc": window["exit_utc"].isoformat(),
+        }
+        _oco_terminal(failed, "failed", f"pose incomplète annulée : {e}")
+        return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
+
+    state = {
+        "date_ny": today_ny,
+        "status": "pending",
+        "symbol": symbol,
+        "range_high": range_high,
+        "range_low": range_low,
+        "range_width_pct": plan.get("range_width_pct"),
+        "equity_ref": equity,
+        "leverage": eff_lev,
+        "sides": sides,
+        "placed_at_utc": pd.Timestamp.now("UTC").isoformat(),
+        "expiry_utc": window["expiry_utc"].isoformat(),
+        "exit_utc": window["exit_utc"].isoformat(),
+    }
+    _oco_journal(
+        "placed", date_ny=today_ny, symbol=symbol,
+        range_high=range_high, range_low=range_low,
+        long_trigger=sides["long"]["trigger"], short_trigger=sides["short"]["trigger"],
+        long_stop=sides["long"]["stop"], short_stop=sides["short"]["stop"],
+        long_tp=sides["long"]["tp"], short_tp=sides["short"]["tp"],
+        long_amount=sides["long"]["amount"], short_amount=sides["short"]["amount"],
+        risk_usdc=sides["long"]["risk_usdc"],
+    )
+    _oco_save_state(state)
+    msg = (
+        f"📌 OCO-US posé {symbol} range {range_low:.2f}-{range_high:.2f} | "
+        f"achat stop {sides['long']['trigger']:.2f} (SL {sides['long']['stop']:.2f}, TP {sides['long']['tp']:.2f}) | "
+        f"vente stop {sides['short']['trigger']:.2f} (SL {sides['short']['stop']:.2f}, TP {sides['short']['tp']:.2f}) | "
+        f"risque ~{sides['long']['risk_usdc']:.2f} USDC, expire 10:30 NY"
+    )
+    log_event(msg, is_trade=True)
+    send_telegram_message(msg)
+    _oco_set_status(msg)
+
+    # Déclenchement immédiat possible entre pose et ce contrôle.
+    pos_now, read_ok = fetch_open_position_checked(symbol)
+    if read_ok and pos_now:
+        state, total_open_positions = _oco_handle_trigger(state, pos_now, free_usdc)
+        snapshot = dict(snapshot)
+        snapshot[symbol] = pos_now
+        return free_usdc, used_margin_usdc, total_open_positions, snapshot
+    return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
 
 def execute_shadow_momentum_cycle() -> None:
@@ -3727,6 +4465,20 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
             analysis["status"] = f"Position {side.upper()} ({bars_elapsed}/{cfg.max_hold_bars}b)"
             analysis["setup"] = f"Entrée {entry}$ | Brut {real_pnl_usdc:+.4f}$ | Frais≈{est_fees_usdc:.4f}$ | Net≈{projected_net_pnl_usdc:+.4f}$"
 
+            # Position OCO ouverture US : sorties uniquement SL/TP exchange
+            # et sortie horaire 11:30 NY (cycle OCO). Aucune sortie legacy
+            # (trailing/stagnation/temps max) ne s'applique.
+            if str(meta.get("source") or "") == "us_open_oco":
+                icon_side = "🟢 LONG" if side == "long" else "🔻 SHORT"
+                line = (
+                    f"{icon_side} {symbol} [OCO-US] | Entrée: {entry}$ | Actuel: {live_price}$ | "
+                    f"Net≈{projected_net_pnl_usdc:+.4f}$ | SL {float(meta.get('initial_sl_price') or 0.0):.2f}$ "
+                    f"TP {float(meta.get('tp_price') or 0.0):.2f}$ | sortie 11:30 NY"
+                )
+                analysis["status"] = f"Position {side.upper()} OCO-US"
+                analysis["detail"] = line
+                return line, free_usdc, total_open_positions, used_margin_usdc, analysis
+
             # Position copiée : le trader décide de la sortie (sortie synchronisée
             # dans le cycle copy). Ici, seul le stop de sécurité au risque du
             # trade s'applique ; pas de trailing/stagnation/temps max autonomes.
@@ -4187,6 +4939,26 @@ def bot_loop():
 
         if snapshot_failed:
             print("⏸️ Snapshot positions indisponible : copy/pro/entrées suspendus ce cycle (fail-closed)", flush=True)
+        # OCO pré-ouverture US : prioritaire sur copy/pro (exclusion
+        # mutuelle). Tourne même snapshot en échec pour les annulations
+        # de sécurité ; aucune pose/clôture décidée dans ce cas.
+        with state_lock:
+            scan_phase = "OCO ouverture US..."
+        try:
+            free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_us_open_oco_cycle(
+                now_utc=now_utc,
+                equity_ref=equity_ref,
+                free_usdc=free_usdc,
+                used_margin_usdc=used_margin_usdc,
+                positions_snapshot=None if snapshot_failed else positions_snapshot,
+                total_open_positions=total_open_positions,
+                daily_stop_active=stop_hit,
+            )
+            if positions_snapshot is None:
+                positions_snapshot = {}
+        except Exception as e:
+            print(f"[OCO-US] Cycle en erreur : {e}", flush=True)
+            log_event(f"[OCO-US] Cycle en erreur : {e}", is_trade=False)
         with state_lock:
             scan_phase = "Sync Copy-Trading..."
         if not snapshot_failed:
@@ -4687,6 +5459,14 @@ def status():
                 "risk_pct_per_trade": PRO_RISK_PCT_PER_TRADE,
                 "max_leverage": PRO_MAX_LEVERAGE,
                 "timeframes": "4h biais / 1h structure / 15m déclencheur",
+            },
+            "us_open_oco": {
+                "enabled": US_OPEN_OCO_ENABLED,
+                "status": us_open_oco_last_status,
+                "state": dict(us_open_oco_state),
+                "journal_recent": list(us_open_oco_journal)[-10:],
+                "risk_pct_per_trade": us_open_oco.RISK_PCT_PER_TRADE,
+                "max_notional_usdc": us_open_oco.MAX_NOTIONAL_USDC,
             },
             "pairs_status": dict(last_pair_lines),
             "pairs_analysis": {k: dict(v) for k, v in last_pair_analysis.items()},
