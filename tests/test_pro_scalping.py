@@ -180,21 +180,78 @@ def test_rearm_bloque_reentree_immediate():
 
 
 def test_rearm_reset_puis_nouveau_signal():
+    # Adapté le 23/12/2026 (rearm renforcé) : avant, 1 bougie sans signal
+    # suffisait à réarmer ; il en faut désormais REARM_RESET_BARS (4)
+    # consécutives. Le reste du scénario est inchangé.
+    assert pro_scalping.REARM_RESET_BARS == 4
     state = pro_scalping.rearm_on_stop(None, "short", 1000)
-    # Bougie suivante sans signal : réinitialisation observée.
-    allowed, state = pro_scalping.rearm_update(state, None, 2000)
+    # Bougies 1 à 3 sans signal : toujours bloqué, compteur incrémenté.
+    for i, bar_ts in enumerate((2000, 3000, 4000), start=1):
+        allowed, state = pro_scalping.rearm_update(state, None, bar_ts)
+        assert allowed is False
+        assert state["need_reset"] is True
+        assert state["reset_bars"] == i
+    # 4e bougie sans signal : réinitialisation observée.
+    allowed, state = pro_scalping.rearm_update(state, None, 5000)
     assert allowed is True
     assert state["need_reset"] is False
+    assert state["reset_bars"] == 0
     # Nouveau signal complet ensuite : autorisé.
-    allowed, state = pro_scalping.rearm_update(state, "short", 3000)
+    allowed, state = pro_scalping.rearm_update(state, "short", 6000)
     assert allowed is True
+
+
+def test_rearm_signal_reapparu_remet_compteur_a_zero():
+    state = pro_scalping.rearm_on_stop(None, "short", 1000)
+    for bar_ts in (2000, 3000, 4000):
+        allowed, state = pro_scalping.rearm_update(state, None, bar_ts)
+        assert allowed is False
+    assert state["reset_bars"] == 3
+    # Signal complet même sens avant la 4e bougie : bloqué, compte à zéro.
+    allowed, state = pro_scalping.rearm_update(state, "short", 5000)
+    assert allowed is False
+    assert state["need_reset"] is True
+    assert state["reset_bars"] == 0
+    # Il faut de nouveau 4 bougies sans signal pour débloquer.
+    for bar_ts in (6000, 7000, 8000):
+        allowed, state = pro_scalping.rearm_update(state, None, bar_ts)
+        assert allowed is False
+    allowed, state = pro_scalping.rearm_update(state, None, 9000)
+    assert allowed is True
+    assert state["need_reset"] is False
+
+
+def test_rearm_meme_bougie_ne_compte_quune_fois():
+    state = pro_scalping.rearm_on_stop(None, "short", 1000)
+    # Plusieurs scans sur la même bougie clôturée sans signal : 1 compte.
+    for _ in range(5):
+        allowed, state = pro_scalping.rearm_update(state, None, 2000)
+        assert allowed is False
+    assert state["reset_bars"] == 1
+    assert state["need_reset"] is True
+
+
+def test_rearm_etat_ancien_sans_compteur():
+    # État persisté d'avant le correctif (pas de reset_bars) : le compte
+    # repart de 0, pas de déblocage immédiat au redéploiement.
+    state = {"need_reset": True, "stopped_side": "short", "last_bar_ts": 1000}
+    allowed, state = pro_scalping.rearm_update(state, None, 2000)
+    assert allowed is False
+    assert state["reset_bars"] == 1
+    assert state["need_reset"] is True
 
 
 def test_rearm_sens_oppose_autorise():
+    # Règle inchangée par le rearm renforcé : le sens opposé réarme
+    # immédiatement, même en plein compte de bougies sans signal.
     state = pro_scalping.rearm_on_stop(None, "short", 1000)
-    allowed, state = pro_scalping.rearm_update(state, "long", 1000)
+    allowed, state = pro_scalping.rearm_update(state, None, 2000)
+    assert allowed is False
+    assert state["reset_bars"] == 1
+    allowed, state = pro_scalping.rearm_update(state, "long", 3000)
     assert allowed is True
     assert state["need_reset"] is False
+    assert state["reset_bars"] == 0
 
 
 def test_rearm_sans_stop_toujours_autorise():

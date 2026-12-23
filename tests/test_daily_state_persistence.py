@@ -1,5 +1,7 @@
 """Tests de persistance des compteurs journaliers (fichier + brainbot)."""
 
+import json
+
 import pandas as pd
 
 import bot
@@ -36,6 +38,30 @@ def test_build_et_apply_aller_retour():
         assert bot.daily_losses == 2
         assert bot.consecutive_losses == 2
         assert bot.daily_realized_pnl_usdc == -0.84
+
+
+def test_rearm_reset_bars_persiste(monkeypatch):
+    # Rearm renforcé (23/12/2026) : reset_bars fait partie de
+    # pro_rearm_state, copié tel quel dans daily_state ; un redéploiement
+    # en plein compte ne doit pas réarmer la re-entrée même sens.
+    _reset_counters()
+    rearm = {
+        "BTC/USDC:USDC": {
+            "need_reset": True,
+            "stopped_side": "short",
+            "last_bar_ts": 1766484900000,
+            "reset_bars": 3,
+        }
+    }
+    monkeypatch.setattr(bot, "pro_rearm_state", {k: dict(v) for k, v in rearm.items()})
+    # Aller-retour JSON : simule le fichier daily_state / le payload brainbot.
+    state = json.loads(json.dumps(bot._build_daily_state_dict()))
+    assert state["pro_rearm_state"] == rearm
+
+    monkeypatch.setattr(bot, "pro_rearm_state", {})
+    assert bot._apply_daily_state_dict(state) is True
+    with bot.state_lock:
+        assert bot.pro_rearm_state == rearm
 
 
 def test_apply_autre_jour_refuse_les_compteurs():

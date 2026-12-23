@@ -17,8 +17,9 @@ manger les bénéfices.
 
 Après un stop perdant, pas de délai fixe : la re-entrée dans le même sens
 exige un signal complet nouveau, c'est-à-dire que les conditions du
-déclencheur aient été observées non remplies sur une bougie 15m clôturée
-(réinitialisation), puis à nouveau remplies. Voir rearm_update().
+déclencheur aient été observées non remplies sur REARM_RESET_BARS bougies
+15m clôturées consécutives (réinitialisation), puis à nouveau remplies.
+Voir rearm_update().
 
 Fonctions pures : elles reçoivent des instantanés d'indicateurs (dicts) et
 retournent un signal ou la liste des conditions bloquantes, pour que les
@@ -58,6 +59,14 @@ DEFAULTS = {
 }
 
 STRATEGY_VERSION = "v2.1"
+
+# Rearm renforcé (23/12/2026) : après une clôture pro perdante, la
+# re-entrée même sens/symbole exige 4 bougies 15m clôturées consécutives
+# sans signal complet (≈1 h), contre 1 seule auparavant — une seule
+# bougie sans signal avait suffi à réarmer le BTC SHORT rouvert à 09:45
+# après le stop-out de 08:22. Sens opposé inchangé (réarme
+# immédiatement), aucun autre paramètre touché.
+REARM_RESET_BARS = 4
 
 
 def _f(d: dict, key: str, default: float = 0.0) -> float:
@@ -301,37 +310,58 @@ def exit_reason_from_fill(
 def rearm_update(state: dict | None, sig_side: str | None, bar_ts: int) -> tuple[bool, dict]:
     """Garde anti-re-entrée immédiate après un stop perdant, sans délai fixe.
 
-    state : {"need_reset": bool, "stopped_side": str|None, "last_bar_ts": int}
-    Retourne (entrée_autorisée, nouvel_état).
+    state : {"need_reset": bool, "stopped_side": str|None,
+             "last_bar_ts": int, "reset_bars": int}
+    Retourne (entrée_autorisée, nouvel_état). L'état est persisté tel quel
+    dans daily_state (pro_rearm_state), reset_bars compris ; un état
+    d'avant ce correctif, sans reset_bars, repart de 0.
 
     - Sans need_reset : entrée autorisée.
-    - Avec need_reset : si le signal actuel est absent (conditions non
-      remplies) sur une bougie 15m clôturée plus récente que la dernière
-      vue, la réinitialisation est observée et need_reset tombe.
-    - Un signal dans le sens opposé au stop est une idée nouvelle : autorisé.
-    - Un signal dans le même sens tant que need_reset tient : bloqué.
+    - Avec need_reset : chaque bougie 15m clôturée plus récente que la
+      dernière vue et sans signal complet incrémente reset_bars ; à
+      REARM_RESET_BARS bougies consécutives sans signal, la
+      réinitialisation est observée et need_reset tombe. La même bougie
+      relue à plusieurs scans ne compte qu'une fois.
+    - Un signal complet dans le même sens avant la fin du compte remet
+      reset_bars à zéro et reste bloqué.
+    - Un signal dans le sens opposé au stop est une idée nouvelle :
+      autorisé immédiatement, comme avant.
     """
+    try:
+        reset_bars = max(0, int((state or {}).get("reset_bars") or 0))
+    except Exception:
+        reset_bars = 0
     st = {
         "need_reset": bool((state or {}).get("need_reset")),
         "stopped_side": (state or {}).get("stopped_side"),
         "last_bar_ts": int((state or {}).get("last_bar_ts") or 0),
+        "reset_bars": reset_bars,
     }
     if not st["need_reset"]:
+        st["reset_bars"] = 0
         st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
         return True, st
 
     if sig_side and st["stopped_side"] and sig_side != st["stopped_side"]:
         st["need_reset"] = False
         st["stopped_side"] = None
+        st["reset_bars"] = 0
         st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
         return True, st
 
-    if sig_side is None and int(bar_ts or 0) > st["last_bar_ts"]:
-        st["need_reset"] = False
-        st["stopped_side"] = None
-        st["last_bar_ts"] = int(bar_ts)
-        return True, st
+    if sig_side is None:
+        if int(bar_ts or 0) > st["last_bar_ts"]:
+            st["reset_bars"] += 1
+            st["last_bar_ts"] = int(bar_ts)
+            if st["reset_bars"] >= REARM_RESET_BARS:
+                st["need_reset"] = False
+                st["stopped_side"] = None
+                st["reset_bars"] = 0
+                return True, st
+        return False, st
 
+    # Signal complet même sens (ou sens inconnu) : le compte repart de zéro.
+    st["reset_bars"] = 0
     st["last_bar_ts"] = max(st["last_bar_ts"], int(bar_ts or 0))
     return False, st
 
@@ -342,6 +372,7 @@ def rearm_on_stop(state: dict | None, stopped_side: str, bar_ts: int) -> dict:
         "need_reset": True,
         "stopped_side": stopped_side,
         "last_bar_ts": int(bar_ts or 0),
+        "reset_bars": 0,
     }
 
 
