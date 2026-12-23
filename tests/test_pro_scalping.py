@@ -262,3 +262,38 @@ def test_exit_reason_from_fill_tp_sl_be():
     assert pro_scalping.exit_reason_from_fill(
         "short", 47167.0, 0.0, peak_r=0.2, net_r=-1.0,
     ) == "SL"
+
+
+# --- Garde frais GOLD (23/12/2026) ---
+# sl_pct = 1,2 * atr_pct : atr_pct 0,1667 -> stop 0,20 % ; 0,3333 -> 0,40 %.
+
+def test_gold_stop_serre_refuse():
+    m15 = _m15_long_trigger()
+    m15["atr_pct"] = 0.1667
+    sig = pro_scalping.evaluate_pro_signal(
+        _d1_long(), _h4_long(), m15, asset_class="gold"
+    )
+    assert sig["side"] is None
+    assert sig["sl_pct"] == 0.2
+    assert any("stop GOLD trop serré" in r and "0.35" in r for r in sig["blocked_by"])
+
+
+def test_gold_stop_large_accepte():
+    m15 = _m15_long_trigger()
+    m15["atr_pct"] = 0.3333
+    sig = pro_scalping.evaluate_pro_signal(
+        _d1_long(), _h4_long(), m15, asset_class="gold"
+    )
+    assert sig["side"] == "long"
+    assert sig["sl_pct"] == 0.4
+
+
+def test_btc_stop_serre_accepte():
+    # BTC inchangé : frais aller-retour ~0,07 %, stop 0,20 % accepté.
+    m15 = _m15_long_trigger()
+    m15["atr_pct"] = 0.1667
+    sig = pro_scalping.evaluate_pro_signal(
+        _d1_long(), _h4_long(), m15, asset_class="major"
+    )
+    assert sig["side"] == "long"
+    assert sig["sl_pct"] == 0.2
