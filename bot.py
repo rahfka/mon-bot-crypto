@@ -3051,12 +3051,16 @@ def execute_pro_scalping_cycle(
         if not d1 or not h4 or not m15:
             print(f"[PRO] {symbol} : données insuffisantes (1d/4h/15m)", flush=True)
             continue
-        sig = evaluate_pro_signal(d1, h4, m15)
+        cfg_sym = PAIR_CONFIGS.get(symbol)
+        sig = evaluate_pro_signal(
+            d1, h4, m15, asset_class=cfg_sym.asset_class if cfg_sym else None
+        )
         with state_lock:
             pro_last_eval[symbol] = {
                 "bias": sig.get("bias"),
                 "side": sig.get("side"),
                 "blocked_by": list(sig.get("blocked_by") or []),
+                "sl_pct": float(sig.get("sl_pct") or 0.0),
                 "bar_ts": int(m15.get("bar_ts") or 0),
             }
 

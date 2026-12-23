@@ -48,6 +48,13 @@ DEFAULTS = {
     "trail_start_r": 1.5,
     "trail_distance_r": 0.5,
     "fees_buffer_pct": 0.10,
+    # Garde frais GOLD (23/12/2026, fills réels du 22/12) : frais GOLD
+    # mesurés 0,086 %/côté, aller-retour ~0,17 %, contre ~0,07 % sur BTC.
+    # frais/R = 0,17 / stop % : à stop 0,15 % (plancher) les frais valent
+    # ~1,15R, le breakeven en prix finit en perte nette. On refuse donc
+    # les entrées GOLD dont le stop calculé est sous 0,35 % (frais
+    # ≤ ~0,5R). BTC inchangé. Refus journalisé via blocked_by.
+    "gold_min_sl_pct": 0.35,
 }
 
 STRATEGY_VERSION = "v2.1"
@@ -60,7 +67,9 @@ def _f(d: dict, key: str, default: float = 0.0) -> float:
         return float(default)
 
 
-def evaluate_pro_signal(d1: dict, h4: dict, m15: dict, cfg: dict | None = None) -> dict:
+def evaluate_pro_signal(
+    d1: dict, h4: dict, m15: dict, cfg: dict | None = None, asset_class: str | None = None
+) -> dict:
     """Évalue le signal v2. Retourne toujours un dict :
 
     {"side": "long"|"short"|None, "sl_pct": float, "tp_pct": float,
@@ -129,6 +138,21 @@ def evaluate_pro_signal(d1: dict, h4: dict, m15: dict, cfg: dict | None = None) 
         max(float(c["sl_atr_mult"]) * atr_pct, float(c["sl_min_pct"])),
         float(c["sl_max_pct"]),
     )
+    # Garde frais GOLD : stop trop serré = frais aller-retour (~0,17 %)
+    # supérieurs à ~0,5R. Refus explicite, sl_pct conservé pour mesurer
+    # la fréquence des signaux écartés dans les logs/journal.
+    if asset_class == "gold" and sl_pct < float(c["gold_min_sl_pct"]):
+        blocked.append(
+            f"stop GOLD trop serré ({sl_pct:.2f} % < {float(c['gold_min_sl_pct']):.2f} %)"
+            " — frais aller-retour ~0,17 % > 0,5R"
+        )
+        return {
+            "side": None,
+            "sl_pct": round(sl_pct, 4),
+            "tp_pct": 0.0,
+            "blocked_by": blocked,
+            "bias": bias,
+        }
     tp_pct = float(c["tp_r"]) * sl_pct
     return {
         "side": bias,
