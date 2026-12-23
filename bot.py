@@ -3066,8 +3066,9 @@ def execute_pro_scalping_cycle(
 
         # Garde « signal complet nouveau » : après un stop perdant, la
         # re-entrée dans le même sens exige que les conditions aient été
-        # observées non remplies sur une bougie 15m clôturée, puis à
-        # nouveau remplies. Pas de délai fixe (décision utilisateur).
+        # observées non remplies sur REARM_RESET_BARS bougies 15m
+        # clôturées consécutives, puis à nouveau remplies. Pas de délai
+        # fixe (décision utilisateur).
         with state_lock:
             allowed, new_rearm = rearm_update(
                 pro_rearm_state.get(symbol), sig.get("side"), int(m15.get("bar_ts") or 0)
