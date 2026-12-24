@@ -102,6 +102,11 @@ PLACE_EXCHANGE_SL_TP = os.environ.get("PLACE_EXCHANGE_SL_TP", "true").lower() ==
 # entraîne la fermeture immédiate de la position plutôt qu'un suivi logiciel seul.
 REQUIRE_EXCHANGE_SL = os.environ.get("REQUIRE_EXCHANGE_SL", "true").lower() == "true"
 PROTECTION_VERIFY_RETRIES = int(os.environ.get("PROTECTION_VERIFY_RETRIES", "2"))
+# Borne d'exécution du SL trigger market : le prix limite Hyperliquid (p)
+# doit dépasser largement le trigger, sinon un franchissement rapide
+# laisse l'ordre non exécuté (incident OCO 24/12/2026 : stop-limit posé
+# au prix exact du trigger, traversé sans clôture, -0,56 USDC manuel).
+SL_TRIGGER_SLIPPAGE = float(os.environ.get("SL_TRIGGER_SLIPPAGE", "0.05"))
 
 MAX_LEVERAGE = int(os.environ.get("MAX_LEVERAGE", os.environ.get("LEVERAGE", "40")))
 LEVERAGE = MAX_LEVERAGE
@@ -2312,19 +2317,34 @@ def _fetch_open_orders_safe(symbol) -> list:
 
 
 def verify_protection_order(symbol, order_id, expected_price: float) -> bool:
-    """Confirme qu'un ordre de protection est bien ouvert sur l'exchange."""
+    """Confirme qu'un ordre de protection précis est ouvert sur l'exchange.
+
+    Correspondance stricte par id : l'ancien repli « trigger proche »
+    pouvait valider l'ordre d'entrée opposé OCO (trigger à 0,05 % du
+    stop) à la place du SL. Un stop-LIMIT (isMarket=false, prix limite
+    au trigger) est refusé : traversé en mouvement rapide, il ne clôture
+    pas (incident 24/12/2026). Seul un trigger market est accepté quand
+    l'exchange expose le type d'ordre.
+    """
+    if not order_id:
+        return False
     for _attempt in range(max(1, PROTECTION_VERIFY_RETRIES)):
         try:
             orders = _fetch_open_orders_safe(symbol)
         except Exception:
             orders = []
         for order in orders:
-            oid = str(order.get("id") or "")
-            if order_id and oid == str(order_id):
-                return True
+            if str(order.get("id") or "") != str(order_id):
+                continue
+            info = order.get("info") or {}
+            order_type = str(info.get("orderType") or order.get("type") or "")
+            if "stop" in order_type.lower() and "limit" in order_type.lower():
+                print(f"⚠️ SL {order_id} sur {symbol} est un stop-limit ({order_type}), refusé", flush=True)
+                return False
             trig = _order_trigger_price(order)
-            if expected_price > 0 and trig > 0 and abs(trig - expected_price) / expected_price <= 0.001:
-                return True
+            if expected_price > 0 and trig > 0 and abs(trig - expected_price) / expected_price > 0.001:
+                return False
+            return True
         time.sleep(1.0)
     return False
 
@@ -2346,10 +2366,15 @@ def place_protection_orders_checked(symbol, side, amount, sl_price, tp_price, sp
     if dex_key:
         base_params["dex"] = dex_key
 
+    # SL en trigger MARKET uniquement : chez ccxt/Hyperliquid, seul
+    # type="market" donne isMarket=true ; "stopLoss"/"stop" posent un
+    # stop-limit au prix du trigger, traversable sans exécution
+    # (incident OCO 24/12/2026). Le slippage borne le prix limite (p)
+    # à ±5 % du trigger : l'exécution prime sur le slippage.
     sl_attempts = [
-        ("stopLoss", close_side, amount, None, {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price}),
-        ("stopLoss", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price, "stopPrice": sl_price}),
-        ("stop", close_side, amount, sl_price, {**base_params, "triggerPrice": sl_price}),
+        ("market", close_side, amount, sl_price,
+         {**base_params, "stopLossPrice": sl_price, "triggerPrice": sl_price,
+          "slippage": SL_TRIGGER_SLIPPAGE}),
     ]
     sl_ok = False
     sl_order_id = None
@@ -2388,9 +2413,11 @@ def place_protection_orders_checked(symbol, side, amount, sl_price, tp_price, sp
             resp = call_with_429_retry(exchange.create_order, symbol, otype, oside, oamt, opx, params=oparams, max_retries=1, base_delay=2.0)
             if resp and (resp.get("id") or resp.get("info")):
                 tp_order_id = resp.get("id")
-                tp_ok = True
-                placed.append(f"TP@{tp_price}")
-                break
+                if verify_protection_order(symbol, tp_order_id, float(tp_price or 0.0)):
+                    tp_ok = True
+                    placed.append(f"TP@{tp_price}")
+                    break
+                print(f"⚠️ TP placé mais non retrouvé dans les ordres ouverts sur {symbol}", flush=True)
         except Exception:
             continue
 
@@ -3524,7 +3551,19 @@ def execute_us_open_oco_cycle(
                 state = dict(state)
                 state["other_cancelled"] = True
                 _oco_save_state(state)
-        if not meta_btc or not state.get("protections_ok"):
+        # Re-vérification exchange à CHAQUE cycle : protections_ok figé à
+        # la pose ne prouve rien ensuite (ordre annulé/expiré/stop-limit
+        # traversé). Absent ou illisible => re-pose, et fermeture par le
+        # fail-safe de _oco_handle_trigger si le SL n'est pas confirmé.
+        sl_present = bool(state.get("protections_ok")) and verify_protection_order(
+            symbol, state.get("sl_order_id"),
+            float(((state.get("sides") or {}).get(str(state.get("triggered_side") or "")) or {}).get("stop") or 0.0),
+        )
+        if not meta_btc or not sl_present:
+            if meta_btc and state.get("protections_ok"):
+                alert = f"🚨 OCO-US : SL exchange introuvable sur {symbol} (position ouverte), re-pose/fermeture de sécurité"
+                log_event(alert, is_trade=True)
+                send_telegram_message(alert)
             state, total_open_positions = _oco_handle_trigger(state, pos_btc, free_usdc)
             if str(state.get("status") or "") != "open":
                 return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
