@@ -121,8 +121,9 @@ class FakeExchange:
             "id": oid, "symbol": symbol, "type": otype, "side": side,
             "amount": amount, "price": price, "params": dict(params),
         })
-        if otype == "market" and params.get("reduceOnly"):
-            # Clôture market : la position disparaît.
+        if otype == "market" and params.get("reduceOnly") and not params.get("triggerPrice"):
+            # Clôture market immédiate : la position disparaît.
+            # (market + triggerPrice = SL trigger market au repos)
             self.positions = []
             return {"id": oid, "info": {}, "filled": amount, "average": price}
         trig = params.get("triggerPrice") or price or 0.0

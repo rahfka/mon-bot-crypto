@@ -24,7 +24,7 @@ class FakeExchange:
 
     def create_order(self, symbol, otype, side, amount, price=None, params=None):
         params = params or {}
-        is_sl = otype in ("stopLoss", "stop")
+        is_sl = bool(params.get("stopLossPrice"))  # SL = trigger market ccxt
         if is_sl and not self.sl_succeeds:
             raise RuntimeError("SL rejeté par l'exchange")
         self._next_id += 1
@@ -104,3 +104,29 @@ def test_ensure_position_protected_replaces_sl(monkeypatch):
 
 def test_protection_defaults():
     assert bot.REQUIRE_EXCHANGE_SL is True
+
+
+def test_sl_is_market_trigger_not_stop_limit(monkeypatch):
+    """Incident 24/12/2026 : type stopLoss/stop = stop-limit au trigger,
+    traversé sans clôture. Le SL doit partir en type market + slippage."""
+    fake = FakeExchange(sl_succeeds=True)
+    _setup(monkeypatch, fake)
+    checked = bot.place_protection_orders_checked("BTC/USDC:USDC", "short", 0.00041, 48719.0, 47444.0, False)
+    assert checked["sl_ok"] is True
+    sl_orders = [o for o in fake.created if o["triggerPrice"] == 48719.0]
+    assert sl_orders and all(o["type"] == "market" for o in sl_orders)
+
+
+def test_verify_rejects_stop_limit_and_foreign_order(monkeypatch):
+    stop_limit = {"id": "7", "symbol": "BTC/USDC:USDC", "triggerPrice": 48719.0,
+                  "info": {"orderType": "Stop Limit", "triggerPx": "48719", "limitPx": "48719"}}
+    other_entry = {"id": "8", "symbol": "BTC/USDC:USDC", "triggerPrice": 48743.0,
+                   "info": {"orderType": "Stop Market", "triggerPx": "48743"}}
+    fake = FakeExchange(open_orders=[stop_limit, other_entry])
+    _setup(monkeypatch, fake)
+    # Stop-limit refusé même avec le bon id et le bon trigger
+    assert bot.verify_protection_order("BTC/USDC:USDC", "7", 48719.0) is False
+    # Pas de validation par proximité : l'ordre d'entrée opposé (0,05 %)
+    # ne doit pas tenir lieu de SL
+    assert bot.verify_protection_order("BTC/USDC:USDC", "999", 48719.0) is False
+    assert bot.verify_protection_order("BTC/USDC:USDC", None, 48719.0) is False
