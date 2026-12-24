@@ -36,6 +36,7 @@ from pro_scalping import (
 )
 import shadow_momentum
 import us_open_oco
+import preopen_bias_shadow
 
 app = Flask(__name__)
 
@@ -183,6 +184,9 @@ PRO_COOLDOWN_SECONDS = float(os.environ.get("PRO_COOLDOWN_SECONDS", "0"))
 # historique non prouvée (+0,07 R, n=33). DÉFAUT FALSE : aucun ordre
 # tant que la variable n'est pas posée à true après merge/déploiement.
 US_OPEN_OCO_ENABLED = os.environ.get("US_OPEN_OCO_ENABLED", "false").lower() == "true"
+# Variante biais 15h SHADOW uniquement (preopen_bias_shadow.py) :
+# mesure sans aucun ordre réel, activée par défaut comme instrument.
+PREOPEN_BIAS_SHADOW_ENABLED = os.environ.get("PREOPEN_BIAS_SHADOW_ENABLED", "true").lower() == "true"
 
 CLOSE_WRONG_WINDOW_POSITIONS = os.environ.get("CLOSE_WRONG_WINDOW_POSITIONS", "true").lower() == "true"
 
@@ -471,6 +475,9 @@ shadow_last_status: str = ""
 us_open_oco_state: dict = {}
 us_open_oco_journal: list[dict] = []
 us_open_oco_last_status: str = "Désactivé (US_OPEN_OCO_ENABLED=false)"
+preopen_bias_shadow_state: dict = {}
+preopen_bias_shadow_journal: list[dict] = []
+preopen_bias_shadow_last_status: str = ""
 _journal_pending_meta: dict[str, dict] = {}
 # Positions de traders déjà stoppées en copie : ne jamais re-copier la
 # même position (même trader, même coin, même sens, entrée proche) —
@@ -617,6 +624,8 @@ def _build_daily_state_dict() -> dict:
             "shadow_journal": list(shadow_journal)[-200:],
             "us_open_oco_state": dict(us_open_oco_state),
             "us_open_oco_journal": list(us_open_oco_journal)[-200:],
+            "preopen_bias_shadow_state": dict(preopen_bias_shadow_state),
+            "preopen_bias_shadow_journal": list(preopen_bias_shadow_journal)[-200:],
             "stopped_copy_positions": [dict(x) for x in stopped_copy_positions][-50:],
         }
 
@@ -642,6 +651,7 @@ def _apply_daily_state_dict(state: dict) -> bool:
     global missing_position_confirmations
     global shadow_positions, shadow_journal
     global us_open_oco_state, us_open_oco_journal
+    global preopen_bias_shadow_state, preopen_bias_shadow_journal
     try:
         today_str = str(pd.Timestamp.now("UTC").date())
         saved_day = state.get("current_day")
@@ -692,6 +702,10 @@ def _apply_daily_state_dict(state: dict) -> bool:
             us_open_oco_state = dict(saved_oco_state) if isinstance(saved_oco_state, dict) else {}
             saved_oco_journal = state.get("us_open_oco_journal", []) or []
             us_open_oco_journal = [dict(x) for x in saved_oco_journal if isinstance(x, dict)][-200:]
+            saved_pb_state = state.get("preopen_bias_shadow_state", {}) or {}
+            preopen_bias_shadow_state = dict(saved_pb_state) if isinstance(saved_pb_state, dict) else {}
+            saved_pb_journal = state.get("preopen_bias_shadow_journal", []) or []
+            preopen_bias_shadow_journal = [dict(x) for x in saved_pb_journal if isinstance(x, dict)][-200:]
             if saved_day != today_str:
                 # Le capital simulé cumulé survit au changement de jour.
                 dry_realized_total_usdc = float(state.get("dry_realized_total_usdc", 0.0))
@@ -1057,6 +1071,11 @@ def envoyer_scan_au_cerveau(
         "us_open_oco_status": us_open_oco_last_status,
         "us_open_oco_state": dict(us_open_oco_state),
         "us_open_oco_journal_recent": list(us_open_oco_journal)[-10:],
+        "preopen_bias_shadow_enabled": bool(PREOPEN_BIAS_SHADOW_ENABLED),
+        "preopen_bias_shadow_status": preopen_bias_shadow_last_status,
+        "preopen_bias_shadow_state": dict(preopen_bias_shadow_state),
+        "preopen_bias_shadow_journal_recent": list(preopen_bias_shadow_journal)[-10:],
+        "preopen_bias_shadow_stats": preopen_bias_shadow.shadow_stats(list(preopen_bias_shadow_journal)),
         # Sauvegarde de l'état journalier : relue au démarrage après un
         # redéploiement Render (le fichier local est éphémère).
         "daily_state": _build_daily_state_dict(),
@@ -3783,6 +3802,91 @@ def execute_us_open_oco_cycle(
     return free_usdc, used_margin_usdc, total_open_positions, positions_snapshot
 
 
+
+def execute_preopen_bias_shadow_cycle(now_utc) -> None:
+    """Variante biais 15h en ombre : journalise, ne trade JAMAIS.
+
+    Évaluation 15:00-15:10 Paris (biais 14:30-15:00), entrée théorique
+    15:00, stop bord opposé plancher 0,35 %, TP 2R, sortie 17:30.
+    Idempotent par date Paris ; comparaison OCO réel à la clôture.
+    """
+    global preopen_bias_shadow_state, preopen_bias_shadow_last_status
+    if not PREOPEN_BIAS_SHADOW_ENABLED:
+        return
+    window = preopen_bias_shadow.session_window(now_utc)
+    if not window["is_weekday"]:
+        return
+    with state_lock:
+        state = dict(preopen_bias_shadow_state)
+    symbol = _oco_btc_symbol()
+    dex_key = _dex_key_for_symbol(symbol)
+
+    # Position ombre ouverte : mise à jour simulée sur bougies 1m.
+    if state.get("status") == "open":
+        try:
+            candles = _fetch_ohlcv_safe(symbol, timeframe="1m", limit=240, dex_key=dex_key)
+        except Exception:
+            return
+        decision = pd.Timestamp(state["decision_utc"]).to_pydatetime()
+        exit_dt = pd.Timestamp(state["exit_utc"]).to_pydatetime()
+        closed = preopen_bias_shadow.update_shadow(
+            state, candles, decision, exit_dt, window["now_utc"])
+        if closed:
+            with state_lock:
+                closed["oco_comparison"] = preopen_bias_shadow.compare_with_oco(
+                    closed, list(us_open_oco_journal))
+                preopen_bias_shadow_journal.append(closed)
+                del preopen_bias_shadow_journal[:-200]
+                preopen_bias_shadow_state = {"date_paris": state["date_paris"],
+                                             "status": "closed"}
+                preopen_bias_shadow_last_status = (
+                    f"Biais 15h ombre {closed['side']} clos {closed['reason']} "
+                    f"{closed['r']:+.2f}R (comparaison OCO journalisée)")
+            save_daily_state()
+            print(f"[BIAIS15H-OMBRE] {preopen_bias_shadow_last_status}", flush=True)
+        return
+
+    if not window["in_decision_window"]:
+        return
+    if state.get("date_paris") == window["date_paris"]:
+        return  # déjà évalué aujourd'hui (idempotence redémarrage)
+    try:
+        candles = _fetch_ohlcv_safe(symbol, timeframe="1m", limit=90, dex_key=dex_key)
+    except Exception as e:
+        print(f"[BIAIS15H-OMBRE] Bougies indisponibles: {e}", flush=True)
+        return
+    m15 = _pro_tf_snapshot(symbol, "15m", 140) or {}
+    bias = preopen_bias_shadow.evaluate_bias(
+        candles, window["bias_start_utc"], window["decision_utc"],
+        rsi7_15m=m15.get("rsi7"), adx_15m=m15.get("adx"))
+    if bias is None:
+        print("[BIAIS15H-OMBRE] Couverture 14:30-15:00 insuffisante, pas d'évaluation", flush=True)
+        return
+    entry = {"ts": int(time.time()), "date_paris": window["date_paris"],
+             "event": "bias_evaluated", **{k: bias[k] for k in
+             ("side", "score", "votes", "slope_pct", "rsi7_15m", "adx_15m",
+              "range_high", "range_low", "entry")}}
+    with state_lock:
+        preopen_bias_shadow_journal.append(entry)
+        del preopen_bias_shadow_journal[:-200]
+        if bias["side"]:
+            pos = preopen_bias_shadow.open_shadow(window["date_paris"], bias)
+            pos["decision_utc"] = window["decision_utc"].isoformat()
+            pos["exit_utc"] = window["exit_utc"].isoformat()
+            preopen_bias_shadow_state = pos
+            preopen_bias_shadow_last_status = (
+                f"Biais 15h ombre {bias['side']} score {bias['score']} "
+                f"entrée théorique {bias['entry']:.2f} stop {bias['stop']:.2f} "
+                f"TP {bias['tp']:.2f} (aucun ordre réel)")
+        else:
+            preopen_bias_shadow_state = {"date_paris": window["date_paris"],
+                                         "status": "neutral"}
+            preopen_bias_shadow_last_status = (
+                f"Biais 15h ombre neutre score {bias['score']} : aucun trade simulé")
+    save_daily_state()
+    print(f"[BIAIS15H-OMBRE] {preopen_bias_shadow_last_status}", flush=True)
+
+
 def execute_shadow_momentum_cycle() -> None:
     """Variante momentum en ombre : évalue et journalise, ne trade jamais.
 
@@ -4987,6 +5091,10 @@ def bot_loop():
             )
 
         # Variante momentum en ombre : mesure seule, aucun ordre réel.
+        try:
+            execute_preopen_bias_shadow_cycle(now_utc)
+        except Exception as e:
+            print(f"[BIAIS15H-OMBRE] Cycle en erreur (sans impact réel) : {e}", flush=True)
         try:
             execute_shadow_momentum_cycle()
         except Exception as e:
