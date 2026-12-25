@@ -523,11 +523,32 @@ recent_trades = deque(maxlen=25)
 state_lock = threading.Lock()
 markets_loaded = False
 bot_thread_started = False
+bot_thread = None
+bot_loop_last_heartbeat_ts = 0.0
+bot_loop_last_error = ""
+bot_loop_consecutive_errors = 0
 
 
 def is_429_error(exc: Exception) -> bool:
     txt = str(exc).lower()
     return "429" in txt or "too many requests" in txt or "rate limit" in txt
+
+
+def loop_error_backoff_seconds(exc, consecutive_errors):
+    base = 60.0 if is_429_error(exc) else 15.0
+    return min(300.0, base * (2 ** max(0, consecutive_errors - 1)))
+
+
+def bot_health_status(now_ts=None):
+    if not RUN_BOT_LOOP:
+        return "ok", 200
+    now_ts = time.time() if now_ts is None else now_ts
+    alive = bool(bot_thread is not None and bot_thread.is_alive())
+    heartbeat_age = now_ts - bot_loop_last_heartbeat_ts if bot_loop_last_heartbeat_ts else None
+    stale_after = max(360.0, LOOP_INTERVAL * 10.0)
+    if not alive or heartbeat_age is None or heartbeat_age > stale_after:
+        return "degraded", 503
+    return "ok", 200
 
 
 def call_with_429_retry(fn, *args, max_retries=3, base_delay=4.0, **kwargs):
@@ -838,10 +859,14 @@ def fetch_optional_brain_config():
 @app.route("/health")
 def health():
     # Endpoint public pour le health check Render : informations minimales uniquement.
+    status, code = bot_health_status()
     return jsonify({
-        "status": "ok",
+        "status": status,
         "last_scan_utc": last_scan_utc,
-    }), 200
+        "bot_loop_alive": bool(bot_thread is not None and bot_thread.is_alive()),
+        "bot_loop_last_error": bot_loop_last_error,
+        "bot_loop_consecutive_errors": bot_loop_consecutive_errors,
+    }), code
 
 
 @app.route("/manifest.json")
@@ -4970,14 +4995,19 @@ def check_signal(symbol, free_usdc, equity_ref=None, daily_stop_active=False, to
 def bot_loop():
     global daily_trades, daily_losses, consecutive_losses, daily_realized_pnl_usdc, daily_start_equity
     global current_day, last_scan_utc, scan_phase, last_free_usdc, consecutive_network_errors
+    global bot_loop_last_heartbeat_ts, bot_loop_last_error, bot_loop_consecutive_errors
 
     mode_label = "DRY_RUN" if DRY_RUN else ("TESTNET" if USE_TESTNET else "LIVE")
     with state_lock:
         scan_phase = "Résolution symboles & leviers max..."
 
-    fetch_optional_brain_config()
-    resolved_gold = resolve_gold_symbol()
-    resolved_btc = resolve_btc_symbol()
+    resolved_gold = resolved_btc = None
+    try:
+        fetch_optional_brain_config()
+        resolved_gold = resolve_gold_symbol()
+        resolved_btc = resolve_btc_symbol()
+    except Exception as e:
+        print(f"⚠️ Initialisation différée (réseau/rate limit): {e}", flush=True)
 
     log_event(
         f"Démarrage ({mode_label}) - OR semaine / BTC week-end | Notionnel {UNIFORM_NOTIONAL}$ | Levier max ({MAX_LEVERAGE}x)",
@@ -5008,222 +5038,239 @@ def bot_loop():
         log_event(err_init, is_trade=False)
 
     while True:
-        maybe_keepalive_ping()
-        now_utc = pd.Timestamp.now("UTC")
-        now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
-        with state_lock:
-            last_scan_utc = now_str
-            scan_phase = "Scan en cours..."
-
-        today = now_utc.date()
-        with state_lock:
-            if today != current_day:
-                current_day = today
-                daily_trades = 0
-                daily_losses = 0
-                consecutive_losses = 0
-                daily_realized_pnl_usdc = 0.0
-                daily_start_equity = None
-
-        free_usdc, total_eq = get_free_and_total_usdc()
-
-        if total_eq is None:
-            consecutive_network_errors += 1
-            log_event(
-                f"⚠️ Échec fetch solde ({consecutive_network_errors}/{MAX_CONSECUTIVE_ERRORS})",
-                is_trade=False,
-            )
-            if consecutive_network_errors >= MAX_CONSECUTIVE_ERRORS:
-                msg = f"🛑 Circuit breaker : {consecutive_network_errors} échecs réseau consécutifs → pause {ERROR_BACKOFF_SEC}s"
-                log_event(msg, is_trade=False)
-                send_telegram_message(msg)
-                time.sleep(ERROR_BACKOFF_SEC)
-                consecutive_network_errors = 0
-            else:
-                time.sleep(LOOP_INTERVAL)
-            continue
-        else:
-            consecutive_network_errors = 0
-
-        with state_lock:
-            if daily_start_equity is None and total_eq > 0:
-                daily_start_equity = total_eq
-
-        equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
-        time.sleep(0.3)
-        refreshed_snapshot = fetch_positions_snapshot()
-        # Fail-closed : lecture positions en échec (None) = aucune entrée
-        # ce cycle (copy/pro/check_signal sautés). Les protections exchange
-        # des positions connues restent en place, rien n'est annulé.
-        snapshot_failed = refreshed_snapshot is None
-        if not snapshot_failed:
-            positions_snapshot = refreshed_snapshot
-            total_open_positions = len(positions_snapshot)
-        else:
-            positions_snapshot = {}
+        bot_loop_last_heartbeat_ts = time.time()
+        try:
+            maybe_keepalive_ping()
+            now_utc = pd.Timestamp.now("UTC")
+            now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
             with state_lock:
-                total_open_positions = max(1, len(active_position_meta))
-        used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
-        stop_hit, stop_reason = is_daily_stop_hit()
-        if stop_hit and CLOSE_POSITIONS_ON_DAILY_SL and positions_snapshot:
-            for sym, p in list(positions_snapshot.items()):
-                cfg_p = PAIR_CONFIGS.get(sym) or next(iter(PAIR_CONFIGS.values()))
-                lev_p = 1 if is_spot_symbol(sym) else get_max_leverage_for_symbol(sym, cfg_p)
-                px_p = get_current_price(sym, p.get("entry_price"), fetch_ticker_allowed=True)
-                pnl_pct_p, pnl_usdc_p = compute_real_pnl_usdc(p, px_p, leverage=lev_p)
-                close_position(sym, {**p, "pnl_pct": pnl_pct_p, "pnl_usdc": pnl_usdc_p}, stop_reason, px_p, pnl_pct_p, pnl_usdc_p, balance_hint=free_usdc)
+                last_scan_utc = now_str
+                scan_phase = "Scan en cours..."
+
+            today = now_utc.date()
+            with state_lock:
+                if today != current_day:
+                    current_day = today
+                    daily_trades = 0
+                    daily_losses = 0
+                    consecutive_losses = 0
+                    daily_realized_pnl_usdc = 0.0
+                    daily_start_equity = None
+
+            free_usdc, total_eq = get_free_and_total_usdc()
+
+            if total_eq is None:
+                consecutive_network_errors += 1
+                log_event(
+                    f"⚠️ Échec fetch solde ({consecutive_network_errors}/{MAX_CONSECUTIVE_ERRORS})",
+                    is_trade=False,
+                )
+                if consecutive_network_errors >= MAX_CONSECUTIVE_ERRORS:
+                    msg = f"🛑 Circuit breaker : {consecutive_network_errors} échecs réseau consécutifs → pause {ERROR_BACKOFF_SEC}s"
+                    log_event(msg, is_trade=False)
+                    send_telegram_message(msg)
+                    time.sleep(ERROR_BACKOFF_SEC)
+                    consecutive_network_errors = 0
+                else:
+                    time.sleep(LOOP_INTERVAL)
+                continue
+            else:
+                consecutive_network_errors = 0
+
+            with state_lock:
+                if daily_start_equity is None and total_eq > 0:
+                    daily_start_equity = total_eq
+
+            equity_ref = total_eq if (total_eq and total_eq > 0) else (daily_start_equity or free_usdc)
+            time.sleep(0.3)
             refreshed_snapshot = fetch_positions_snapshot()
-            if refreshed_snapshot is not None:
+            # Fail-closed : lecture positions en échec (None) = aucune entrée
+            # ce cycle (copy/pro/check_signal sautés). Les protections exchange
+            # des positions connues restent en place, rien n'est annulé.
+            snapshot_failed = refreshed_snapshot is None
+            if not snapshot_failed:
                 positions_snapshot = refreshed_snapshot
                 total_open_positions = len(positions_snapshot)
             else:
-                total_open_positions = max(total_open_positions, 1)
-            used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
-
-        if snapshot_failed:
-            print("⏸️ Snapshot positions indisponible : copy/pro/entrées suspendus ce cycle (fail-closed)", flush=True)
-        # OCO pré-ouverture US : prioritaire sur copy/pro (exclusion
-        # mutuelle). Tourne même snapshot en échec pour les annulations
-        # de sécurité ; aucune pose/clôture décidée dans ce cas.
-        with state_lock:
-            scan_phase = "OCO ouverture US..."
-        try:
-            free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_us_open_oco_cycle(
-                now_utc=now_utc,
-                equity_ref=equity_ref,
-                free_usdc=free_usdc,
-                used_margin_usdc=used_margin_usdc,
-                positions_snapshot=None if snapshot_failed else positions_snapshot,
-                total_open_positions=total_open_positions,
-                daily_stop_active=stop_hit,
-            )
-            if positions_snapshot is None:
                 positions_snapshot = {}
-        except Exception as e:
-            print(f"[OCO-US] Cycle en erreur : {e}", flush=True)
-            log_event(f"[OCO-US] Cycle en erreur : {e}", is_trade=False)
-        with state_lock:
-            scan_phase = "Sync Copy-Trading..."
-        if not snapshot_failed:
-            free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_copy_trading_cycle(
-                now_utc=now_utc,
-                equity_ref=equity_ref,
-                free_usdc=free_usdc,
-                used_margin_usdc=used_margin_usdc,
-                positions_snapshot=positions_snapshot,
-                total_open_positions=total_open_positions,
-                daily_stop_active=stop_hit,
-            )
+                with state_lock:
+                    total_open_positions = max(1, len(active_position_meta))
+            used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
+            stop_hit, stop_reason = is_daily_stop_hit()
+            if stop_hit and CLOSE_POSITIONS_ON_DAILY_SL and positions_snapshot:
+                for sym, p in list(positions_snapshot.items()):
+                    cfg_p = PAIR_CONFIGS.get(sym) or next(iter(PAIR_CONFIGS.values()))
+                    lev_p = 1 if is_spot_symbol(sym) else get_max_leverage_for_symbol(sym, cfg_p)
+                    px_p = get_current_price(sym, p.get("entry_price"), fetch_ticker_allowed=True)
+                    pnl_pct_p, pnl_usdc_p = compute_real_pnl_usdc(p, px_p, leverage=lev_p)
+                    close_position(sym, {**p, "pnl_pct": pnl_pct_p, "pnl_usdc": pnl_usdc_p}, stop_reason, px_p, pnl_pct_p, pnl_usdc_p, balance_hint=free_usdc)
+                refreshed_snapshot = fetch_positions_snapshot()
+                if refreshed_snapshot is not None:
+                    positions_snapshot = refreshed_snapshot
+                    total_open_positions = len(positions_snapshot)
+                else:
+                    total_open_positions = max(total_open_positions, 1)
+                used_margin_usdc = estimate_used_margin_usdc(positions_snapshot)
 
-        # Scalping pro autonome : seulement si le copy n'a rien ouvert.
-        with state_lock:
-            scan_phase = "Scalping pro (4h/1h/15m)..."
-        if not snapshot_failed:
-            free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_pro_scalping_cycle(
-                now_utc=now_utc,
-                equity_ref=equity_ref,
-                free_usdc=free_usdc,
-                used_margin_usdc=used_margin_usdc,
-                positions_snapshot=positions_snapshot,
-                total_open_positions=total_open_positions,
-                daily_stop_active=stop_hit,
-            )
-
-        # Variante momentum en ombre : mesure seule, aucun ordre réel.
-        try:
-            execute_preopen_bias_shadow_cycle(now_utc)
-        except Exception as e:
-            print(f"[BIAIS15H-OMBRE] Cycle en erreur (sans impact réel) : {e}", flush=True)
-        try:
-            execute_shadow_momentum_cycle()
-        except Exception as e:
-            print(f"[OMBRE] Cycle ombre en erreur (sans impact réel) : {e}", flush=True)
-
-        now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-        with state_lock:
-            last_scan_utc = now_str
-            last_free_usdc = free_usdc
-            losses_now = daily_losses
-            trades_now = daily_trades
-            pnl_day_now = daily_realized_pnl_usdc
-            scan_symbols = list(cryptos)
-
-        win_label = "OR + BTC (tous les jours)" if COPY_BTC_EVERY_DAY else ("WEEK-END (BTC)" if is_weekend_utc(now_utc) else "SEMAINE (OR)")
-        print(
-            f"\n--- Scan [{mode_label} | {win_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
-            f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/1 | "
-            f"Trades jour: {trades_now} | PnL net jour: {pnl_day_now:+.2f} USDC ---",
-            flush=True,
-        )
-
-        for crypto in scan_symbols:
-            with state_lock:
-                scan_phase = f"Analyse {crypto}..."
             if snapshot_failed:
-                line = f"⏸️ {crypto} : snapshot positions indisponible, entrées suspendues ce cycle (fail-closed)"
-                analysis = {"symbol": crypto, "status": "Snapshot indisponible", "detail": line}
+                print("⏸️ Snapshot positions indisponible : copy/pro/entrées suspendus ce cycle (fail-closed)", flush=True)
+            # OCO pré-ouverture US : prioritaire sur copy/pro (exclusion
+            # mutuelle). Tourne même snapshot en échec pour les annulations
+            # de sécurité ; aucune pose/clôture décidée dans ce cas.
+            with state_lock:
+                scan_phase = "OCO ouverture US..."
+            try:
+                free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_us_open_oco_cycle(
+                    now_utc=now_utc,
+                    equity_ref=equity_ref,
+                    free_usdc=free_usdc,
+                    used_margin_usdc=used_margin_usdc,
+                    positions_snapshot=None if snapshot_failed else positions_snapshot,
+                    total_open_positions=total_open_positions,
+                    daily_stop_active=stop_hit,
+                )
+                if positions_snapshot is None:
+                    positions_snapshot = {}
+            except Exception as e:
+                print(f"[OCO-US] Cycle en erreur : {e}", flush=True)
+                log_event(f"[OCO-US] Cycle en erreur : {e}", is_trade=False)
+            with state_lock:
+                scan_phase = "Sync Copy-Trading..."
+            if not snapshot_failed:
+                free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_copy_trading_cycle(
+                    now_utc=now_utc,
+                    equity_ref=equity_ref,
+                    free_usdc=free_usdc,
+                    used_margin_usdc=used_margin_usdc,
+                    positions_snapshot=positions_snapshot,
+                    total_open_positions=total_open_positions,
+                    daily_stop_active=stop_hit,
+                )
+
+            # Scalping pro autonome : seulement si le copy n'a rien ouvert.
+            with state_lock:
+                scan_phase = "Scalping pro (4h/1h/15m)..."
+            if not snapshot_failed:
+                free_usdc, used_margin_usdc, total_open_positions, positions_snapshot = execute_pro_scalping_cycle(
+                    now_utc=now_utc,
+                    equity_ref=equity_ref,
+                    free_usdc=free_usdc,
+                    used_margin_usdc=used_margin_usdc,
+                    positions_snapshot=positions_snapshot,
+                    total_open_positions=total_open_positions,
+                    daily_stop_active=stop_hit,
+                )
+
+            # Variante momentum en ombre : mesure seule, aucun ordre réel.
+            try:
+                execute_preopen_bias_shadow_cycle(now_utc)
+            except Exception as e:
+                print(f"[BIAIS15H-OMBRE] Cycle en erreur (sans impact réel) : {e}", flush=True)
+            try:
+                execute_shadow_momentum_cycle()
+            except Exception as e:
+                print(f"[OMBRE] Cycle ombre en erreur (sans impact réel) : {e}", flush=True)
+
+            now_str = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+            with state_lock:
+                last_scan_utc = now_str
+                last_free_usdc = free_usdc
+                losses_now = daily_losses
+                trades_now = daily_trades
+                pnl_day_now = daily_realized_pnl_usdc
+                scan_symbols = list(cryptos)
+
+            win_label = "OR + BTC (tous les jours)" if COPY_BTC_EVERY_DAY else ("WEEK-END (BTC)" if is_weekend_utc(now_utc) else "SEMAINE (OR)")
+            print(
+                f"\n--- Scan [{mode_label} | {win_label}] | {now_str} | Solde libre: {free_usdc:.2f} USDC | "
+                f"Marge: {used_margin_usdc:.2f} USDC | Pos: {total_open_positions}/1 | "
+                f"Trades jour: {trades_now} | PnL net jour: {pnl_day_now:+.2f} USDC ---",
+                flush=True,
+            )
+
+            for crypto in scan_symbols:
+                with state_lock:
+                    scan_phase = f"Analyse {crypto}..."
+                if snapshot_failed:
+                    line = f"⏸️ {crypto} : snapshot positions indisponible, entrées suspendues ce cycle (fail-closed)"
+                    analysis = {"symbol": crypto, "status": "Snapshot indisponible", "detail": line}
+                    print(line, flush=True)
+                    with state_lock:
+                        last_scan_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
+                        last_pair_lines[crypto] = line
+                        last_pair_analysis[crypto] = analysis
+                        last_free_usdc = free_usdc
+                    continue
+                line, free_usdc, total_open_positions, used_margin_usdc, analysis = check_signal(
+                    crypto,
+                    free_usdc=free_usdc,
+                    equity_ref=equity_ref,
+                    daily_stop_active=stop_hit,
+                    total_open_positions=total_open_positions,
+                    positions_snapshot=positions_snapshot,
+                    used_margin_usdc=used_margin_usdc,
+                )
                 print(line, flush=True)
                 with state_lock:
                     last_scan_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
                     last_pair_lines[crypto] = line
                     last_pair_analysis[crypto] = analysis
                     last_free_usdc = free_usdc
-                continue
-            line, free_usdc, total_open_positions, used_margin_usdc, analysis = check_signal(
-                crypto,
-                free_usdc=free_usdc,
-                equity_ref=equity_ref,
-                daily_stop_active=stop_hit,
-                total_open_positions=total_open_positions,
-                positions_snapshot=positions_snapshot,
-                used_margin_usdc=used_margin_usdc,
-            )
-            print(line, flush=True)
+                time.sleep(PAIR_SLEEP_SECONDS)
+
             with state_lock:
-                last_scan_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d %H:%M:%S UTC")
-                last_pair_lines[crypto] = line
-                last_pair_analysis[crypto] = analysis
-                last_free_usdc = free_usdc
-            time.sleep(PAIR_SLEEP_SECONDS)
+                scan_time_done = last_scan_utc or now_str
+                trades_done = daily_trades
+                pnl_done = daily_realized_pnl_usdc
+                losses_done = daily_losses
+                scan_pairs_payload = []
+                for sym in scan_symbols:
+                    item = dict(last_pair_analysis.get(sym) or {"symbol": sym})
+                    item["line"] = last_pair_lines.get(sym, "")
+                    scan_pairs_payload.append(item)
 
-        with state_lock:
-            scan_time_done = last_scan_utc or now_str
-            trades_done = daily_trades
-            pnl_done = daily_realized_pnl_usdc
-            losses_done = daily_losses
-            scan_pairs_payload = []
-            for sym in scan_symbols:
-                item = dict(last_pair_analysis.get(sym) or {"symbol": sym})
-                item["line"] = last_pair_lines.get(sym, "")
-                scan_pairs_payload.append(item)
+            envoyer_scan_au_cerveau(
+                now_str=scan_time_done,
+                free_usdc=free_usdc,
+                used_margin_usdc=used_margin_usdc,
+                total_open_positions=total_open_positions,
+                trades_now=trades_now,
+                pnl_day_now=pnl_done,
+                losses_now=losses_done,
+                pair_results=scan_pairs_payload,
+            )
 
-        envoyer_scan_au_cerveau(
-            now_str=scan_time_done,
-            free_usdc=free_usdc,
-            used_margin_usdc=used_margin_usdc,
-            total_open_positions=total_open_positions,
-            trades_now=trades_now,
-            pnl_day_now=pnl_done,
-            losses_now=losses_done,
-            pair_results=scan_pairs_payload,
-        )
+            save_daily_state()
 
-        save_daily_state()
-
-        with state_lock:
-            scan_phase = f"Pause {LOOP_INTERVAL}s..."
-        time.sleep(LOOP_INTERVAL)
+            with state_lock:
+                scan_phase = f"Pause {LOOP_INTERVAL}s..."
+            time.sleep(LOOP_INTERVAL)
+            bot_loop_consecutive_errors = 0
+            bot_loop_last_error = ""
+        except Exception as e:
+            bot_loop_consecutive_errors += 1
+            bot_loop_last_error = f"{type(e).__name__}: {e}"
+            delay = loop_error_backoff_seconds(e, bot_loop_consecutive_errors)
+            msg = f"⚠️ Cycle bot en erreur ({bot_loop_consecutive_errors}) : {bot_loop_last_error} → reprise dans {delay:.0f}s"
+            print(msg, flush=True)
+            try:
+                log_event(msg, is_trade=False)
+            except Exception:
+                pass
+            bot_loop_last_heartbeat_ts = time.time()
+            time.sleep(delay)
 
 
 def start_bot_thread_once():
-    global bot_thread_started
+    global bot_thread_started, bot_thread
     if not RUN_BOT_LOOP:
         return
     with state_lock:
         if bot_thread_started:
             return
         bot_thread_started = True
-    threading.Thread(target=bot_loop, daemon=True).start()
+    bot_thread = threading.Thread(target=bot_loop, daemon=True)
+    bot_thread.start()
 
 
 def is_authorized():
