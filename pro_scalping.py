@@ -1,9 +1,11 @@
 """Stratégie autonome « tendance + trailing » (v2, décision utilisateur 2026-12-16).
 
 Approche top-down inspirée des stratégies multi-timeframe :
-- 1D : biais directionnel (prix et EMA50 au-dessus/au-dessous de l'EMA200) —
-  on ne trade que dans le sens du mouvement journalier, haussier ou baissier ;
-- 4H : confirmation de structure (EMA21 vs EMA50 alignées, ADX >= 20) ;
+- 4H : direction de structure (EMA21 vs EMA50) — long si haussière,
+  short si baissière, symétrique (v2.2, 26/12/2026 : avant, le biais 1D
+  baissier contredisant une structure 4H haussière bloquait tout trade,
+  sans jamais évaluer le long). Le biais 1D reste calculé et journalisé
+  (bias_1d) mais ne bloque plus ; ADX 4H >= seuil inchangé ;
 - 15m : déclencheur — repli vers l'EMA21 (zone d'entrée mesurable, proche
   de l'« order block » des vidéos) puis bougie de reprise dans le sens du
   biais, RSI7 repassant du bon côté de 50, volatilité ni morte ni
@@ -58,7 +60,7 @@ DEFAULTS = {
     "gold_min_sl_pct": 0.35,
 }
 
-STRATEGY_VERSION = "v2.1"
+STRATEGY_VERSION = "v2.2"
 
 # Rearm renforcé (23/12/2026) : après une clôture pro perdante, la
 # re-entrée même sens/symbole exige 4 bougies 15m clôturées consécutives
@@ -87,24 +89,22 @@ def evaluate_pro_signal(
     c = {**DEFAULTS, **(cfg or {})}
     blocked: list[str] = []
 
-    # --- Biais 1D ---
+    # --- Biais 1D (informatif, journalisé, non bloquant depuis v2.2) ---
     d1_close, d1_ema50, d1_ema200 = _f(d1, "close"), _f(d1, "ema50"), _f(d1, "ema200")
-    bias = None
+    bias_1d = None
     if d1_close > 0 and d1_ema200 > 0:
         if d1_close > d1_ema200 and d1_ema50 > d1_ema200:
-            bias = "long"
+            bias_1d = "long"
         elif d1_close < d1_ema200 and d1_ema50 < d1_ema200:
-            bias = "short"
-    if bias is None:
-        blocked.append("biais 1D neutre (prix/EMA50 vs EMA200)")
-        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": None}
+            bias_1d = "short"
 
-    # --- Confirmation 4H ---
+    # --- Direction 4H symétrique : long si EMA21 > EMA50, short si < ---
     h4_ema21, h4_ema50, h4_adx = _f(h4, "ema21"), _f(h4, "ema50"), _f(h4, "adx")
-    if bias == "long" and not h4_ema21 > h4_ema50:
-        blocked.append("structure 4H non haussière (EMA21 <= EMA50)")
-    if bias == "short" and not h4_ema21 < h4_ema50:
-        blocked.append("structure 4H non baissière (EMA21 >= EMA50)")
+    if h4_ema21 <= 0 or h4_ema50 <= 0 or h4_ema21 == h4_ema50:
+        blocked.append("structure 4H neutre ou données insuffisantes (EMA21 vs EMA50)")
+        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked,
+                "bias": None, "bias_1d": bias_1d}
+    bias = "long" if h4_ema21 > h4_ema50 else "short"
     if h4_adx < float(c["adx_min"]):
         blocked.append(f"ADX 4H faible ({h4_adx:.1f} < {float(c['adx_min']):.0f})")
 
@@ -117,7 +117,7 @@ def evaluate_pro_signal(
 
     if close <= 0 or ema21 <= 0 or atr <= 0:
         blocked.append("données 15m insuffisantes")
-        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": bias}
+        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": bias, "bias_1d": bias_1d}
 
     if not (float(c["atr_min_pct"]) <= atr_pct <= float(c["atr_max_pct"])):
         blocked.append(f"volatilité 15m hors plage (ATR {atr_pct:.2f} %)")
@@ -141,7 +141,7 @@ def evaluate_pro_signal(
             blocked.append(f"RSI7 15m non baissier ({rsi:.1f})")
 
     if blocked:
-        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": bias}
+        return {"side": None, "sl_pct": 0.0, "tp_pct": 0.0, "blocked_by": blocked, "bias": bias, "bias_1d": bias_1d}
 
     sl_pct = min(
         max(float(c["sl_atr_mult"]) * atr_pct, float(c["sl_min_pct"])),
@@ -161,6 +161,7 @@ def evaluate_pro_signal(
             "tp_pct": 0.0,
             "blocked_by": blocked,
             "bias": bias,
+            "bias_1d": bias_1d,
         }
     tp_pct = float(c["tp_r"]) * sl_pct
     return {
@@ -169,6 +170,7 @@ def evaluate_pro_signal(
         "tp_pct": round(tp_pct, 4),
         "blocked_by": [],
         "bias": bias,
+        "bias_1d": bias_1d,
     }
 
 
