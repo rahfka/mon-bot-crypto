@@ -49,18 +49,36 @@ def test_signal_short_complet():
     assert sig["bias"] == "short"
 
 
-def test_biais_1d_neutre_bloque():
+def test_biais_1d_neutre_ne_bloque_plus():
+    # v2.2 : direction = structure 4H, biais 1D informatif seulement.
     d1 = {"close": 101.0, "ema50": 99.0, "ema200": 100.0}
     sig = pro_scalping.evaluate_pro_signal(d1, _h4_long(), _m15_long_trigger())
-    assert sig["side"] is None
-    assert any("1D" in r for r in sig["blocked_by"])
+    assert sig["side"] == "long"
+    assert sig["bias_1d"] is None
 
 
-def test_contre_tendance_1d_bloque():
-    # Biais 1D haussier mais structure 4H baissière : pas de short, pas de long.
+def test_direction_4h_symetrique_contre_1d():
+    # Cas 26/12 inversé : 1D haussier, 4H baissière -> short évalué.
     sig = pro_scalping.evaluate_pro_signal(_d1_long(), _h4_short(), _m15_short_trigger())
+    assert sig["side"] == "short"
+    assert sig["bias"] == "short"
+    assert sig["bias_1d"] == "long"
+
+
+def test_cas_26_dec_1d_baissier_4h_haussiere_long():
+    # Cas réel 26/12 : biais 1D short, structure 4H haussière, déclencheur
+    # long complet -> long (avant v2.2 : refus permanent, aucun long évalué).
+    sig = pro_scalping.evaluate_pro_signal(_d1_short(), _h4_long(), _m15_long_trigger())
+    assert sig["side"] == "long"
+    assert sig["bias_1d"] == "short"
+    assert sig["sl_pct"] == 0.36 and sig["tp_pct"] == 1.44
+
+
+def test_structure_4h_neutre_bloque():
+    h4 = {"ema21": 100.0, "ema50": 100.0, "adx": 28.0}
+    sig = pro_scalping.evaluate_pro_signal(_d1_long(), h4, _m15_long_trigger())
     assert sig["side"] is None
-    assert sig["bias"] == "long"
+    assert any("4H" in r for r in sig["blocked_by"])
 
 
 def test_adx_4h_faible_bloque():
