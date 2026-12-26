@@ -47,9 +47,9 @@ DEFAULTS = {
     "vol_ratio_min": 0.6,
     "rsi_long_min": 45.0,
     "rsi_short_max": 55.0,
-    "breakeven_r": 1.0,
-    "trail_start_r": 1.5,
-    "trail_distance_r": 0.5,
+    "breakeven_r": 0.5,
+    "trail_start_r": 0.75,
+    "trail_distance_r": 0.35,
     "fees_buffer_pct": 0.10,
     # Garde frais GOLD (23/12/2026, fills réels du 22/12) : frais GOLD
     # mesurés 0,086 %/côté, aller-retour ~0,17 %, contre ~0,07 % sur BTC.
