@@ -33,7 +33,8 @@ def main():
     config["tradable_balance_ratio"] = 0.99
     config["exchange"]["key"] = wallet
     config["exchange"]["wallet_address"] = wallet
-    config["exchange"]["secret"] = private_key
+    config["exchange"]["secret"] = private
+    config["exchange"]["private_key"] = private_key
     port = int(os.environ.get("PORT", "8080"))
     config["api_server"].update({
         "enabled": True,
