@@ -7,7 +7,8 @@ Securite :
   HL_WALLET_ADDRESS (adresse publique du compte) et HL_PRIVATE_KEY
   (cle agent Hyperliquid, peut trader, ne peut pas retirer).
   Jamais affichees, jamais commitees.
-- 1 trade max, BTC seul, levier <= 2 (strategie), stop sur l'echange.
+- 2 trades max, BTC + XYZ-GOLD (HIP-3 xyz), levier <= 2 (strategie),
+  risque 0,5 % par trade, stop sur l'echange. Decision utilisateur 27/12.
 """
 import json
 import os
@@ -33,6 +34,12 @@ def main():
     config["stake_amount"] = "unlimited"
     config["tradable_balance_ratio"] = 0.99
     config["cancel_open_orders_on_exit"] = False
+    config["max_open_trades"] = 2
+    config["exchange"]["hip3_dexes"] = ["xyz"]
+    config["exchange"]["pair_whitelist"] = ["BTC/USDC:USDC", "XYZ-GOLD/USDC:USDC"]
+    for key in ("ccxt_config", "ccxt_async_config"):
+        opts = config["exchange"].setdefault(key, {}).setdefault("options", {})
+        opts["fetchMarkets"] = {"types": ["swap", "hip3"]}
     config["exchange"]["key"] = wallet
     config["exchange"]["wallet_address"] = wallet
     config["exchange"]["secret"] = private_key
@@ -52,7 +59,7 @@ def main():
     runtime.write_text(json.dumps(config))
     runtime.chmod(0o600)
     os.environ["PYTHONPATH"] = str(ROOT / "hl_patch") + os.pathsep + os.environ.get("PYTHONPATH", "")
-    print(f"Freqtrade demarre: dry_run={dry_run} pair=BTC/USDC:USDC max_open=1 levier<=2")
+    print(f"Freqtrade demarre: dry_run={dry_run} pairs=BTC,XYZ-GOLD max_open=2 levier<=2")
     cmd = [sys.executable, "-m", "freqtrade", "trade",
            "--config", str(runtime),
            "--strategy", "BtcKiloShadowStrategy",
