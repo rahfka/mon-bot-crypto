@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parent
 
 def main():
     dry_run = os.environ.get("FREQTRADE_DRY_RUN", "true").strip().lower() != "false"
-    wallet = os.environ.get("HL_WALLET_ADDRESS", "").strip()
-    private_key = os.environ.get("HL_PRIVATE_KEY", "").strip()
+    wallet = (os.environ.get("HL_WALLET_ADDRESS") or os.environ.get("HYPERLIQUID_WALLET_ADDRESS", "")).strip()
+    private_key = (os.environ.get("HL_PRIVATE_KEY") or os.environ.get("HYPERLIQUID_PRIVATE_KEY", "")).strip()
     if not dry_run and (not wallet or not private_key):
         print("REFUS: FREQTRADE_DRY_RUN=false mais HL_WALLET_ADDRESS/HL_PRIVATE_KEY absentes.")
         sys.exit(1)
