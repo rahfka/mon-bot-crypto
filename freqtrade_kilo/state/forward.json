@@ -1,7 +1,21 @@
 {
- "wallet": 1000.0,
+ "wallet": 999.874999,
  "open": null,
- "closed": [],
- "last_processed": "2026-12-27T12:30:00+00:00",
+ "closed": [
+  {
+   "side": "long",
+   "entry": 49799.0,
+   "entry_time": "2026-12-27T14:00:00+00:00",
+   "notional": 416.67,
+   "peak": 50124.0,
+   "kilo_avis": null,
+   "exit": 49828.8794,
+   "exit_time": "2026-12-27T14:30:00+00:00",
+   "reason": "stop_trailing",
+   "pnl_usdc": -0.125,
+   "r_multiple": -0.025
+  }
+ ],
+ "last_processed": "2026-12-27T17:45:00+00:00",
  "started": "2026-12-27T12:30:00+00:00"
 }
