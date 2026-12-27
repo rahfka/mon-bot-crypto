@@ -42,3 +42,27 @@ try:
         cls.fetch_hip3_markets = _hip3_empty_async
 except Exception:
     pass
+
+# UptimeRobot controle en HEAD; l'API Freqtrade ne repond qu'en GET (405).
+# Convertit HEAD en GET au niveau Starlette et retire le corps de reponse.
+try:
+    from starlette.applications import Starlette
+
+    _orig_call = Starlette.__call__
+
+    async def _head_as_get(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "HEAD":
+            scope = dict(scope, method="GET")
+
+            async def send_no_body(message):
+                if message["type"] == "http.response.body":
+                    message = dict(message, body=b"")
+                await send(message)
+
+            await _orig_call(self, scope, receive, send_no_body)
+        else:
+            await _orig_call(self, scope, receive, send)
+
+    Starlette.__call__ = _head_as_get
+except Exception:
+    pass
