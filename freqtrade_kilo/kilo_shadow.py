@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "user_data" / "data" / "hyperliquid"
+DATA = ROOT / "user_data" / "data" / "hyperliquid" / "futures"
 STATE = ROOT / "state"
 STATE.mkdir(parents=True, exist_ok=True)
 
