@@ -47,6 +47,7 @@ def main():
     runtime.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_text(json.dumps(config))
     runtime.chmod(0o600)
+    os.environ["PYTHONPATH"] = str(ROOT / "hl_patch") + os.pathsep + os.environ.get("PYTHONPATH", "")
     print(f"Freqtrade demarre: dry_run={dry_run} pair=BTC/USDC:USDC max_open=1 levier<=2")
     cmd = [sys.executable, "-m", "freqtrade", "trade",
            "--config", str(runtime),
