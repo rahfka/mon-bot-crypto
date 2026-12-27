@@ -1,0 +1,92 @@
+{
+  "$schema": "https://schema.freqtrade.io/schema.json",
+  "api_server": {
+    "CORS_origins": [],
+    "enable_openapi": false,
+    "enabled": false,
+    "jwt_secret_key": "paper-only-change-before-any-live",
+    "listen_ip_address": "127.0.0.1",
+    "listen_port": 8080,
+    "password": "paper-only-change-before-any-live",
+    "username": "paper",
+    "verbosity": "error",
+    "ws_token": "paper-only-change-before-any-live"
+  },
+  "bot_name": "btc-freqtrade-kilo-paper",
+  "cancel_open_orders_on_exit": true,
+  "db_url": "sqlite:///user_data/tradesv3.paper.sqlite",
+  "dry_run": true,
+  "dry_run_wallet": 1000,
+  "entry_pricing": {
+    "check_depth_of_market": {
+      "bids_to_ask_delta": 1,
+      "enabled": false
+    },
+    "order_book_top": 1,
+    "price_last_balance": 0.0,
+    "price_side": "other",
+    "use_order_book": true
+  },
+  "exchange": {
+    "ccxt_async_config": {
+      "options": {
+        "builderFee": false,
+        "fetchMarkets": {
+          "types": [
+            "swap"
+          ]
+        },
+        "hip3TokensByName": {},
+        "cachedCurrenciesById": {}
+      }
+    },
+    "ccxt_config": {
+      "options": {
+        "builderFee": false,
+        "fetchMarkets": {
+          "types": [
+            "swap"
+          ]
+        },
+        "hip3TokensByName": {},
+        "cachedCurrenciesById": {}
+      }
+    },
+    "key": "",
+    "name": "hyperliquid",
+    "pair_blacklist": [],
+    "pair_whitelist": [
+      "BTC/USDC:USDC"
+    ],
+    "password": "",
+    "secret": ""
+  },
+  "exit_pricing": {
+    "order_book_top": 1,
+    "price_side": "other",
+    "use_order_book": true
+  },
+  "fiat_display_currency": "EUR",
+  "initial_state": "running",
+  "internals": {
+    "process_throttle_secs": 5
+  },
+  "margin_mode": "isolated",
+  "max_open_trades": 1,
+  "pairlists": [
+    {
+      "method": "StaticPairList"
+    }
+  ],
+  "stake_amount": 250,
+  "stake_currency": "USDC",
+  "strategy": "BtcKiloShadowStrategy",
+  "telegram": {
+    "chat_id": "",
+    "enabled": false,
+    "token": ""
+  },
+  "timeframe": "15m",
+  "tradable_balance_ratio": 0.99,
+  "trading_mode": "futures"
+}

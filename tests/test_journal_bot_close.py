@@ -99,7 +99,7 @@ def test_cloture_pro_par_le_bot_journalisee_et_non_reagregee(monkeypatch):
         _fill("open1", ENTRY1_MS, "Open Short", fee=0.01),
         _fill("close1", ENTRY1_MS + 900_000, "Close Short", closed_pnl=0.15, fee=0.02),
     ]
-    bot.active_position_meta[SYM] = _pro_meta(ENTRY1_MS, peak_r=1.2)
+    bot.active_position_meta[SYM] = _pro_meta(ENTRY1_MS, peak_r=0.6)
 
     calls = {"n": 0}
 
@@ -112,7 +112,7 @@ def test_cloture_pro_par_le_bot_journalisee_et_non_reagregee(monkeypatch):
     monkeypatch.setattr(bot, "get_open_position", fake_get_open_position)
 
     pos = {"side": "short", "contracts": 0.001, "entry_price": 90000.0, "notional": 90.0}
-    bot.close_position(SYM, pos, "Sortie BE pro (pic 1.20R)", 89800.0, 0.001, 0.14, ENTRY1_MS + 900_000)
+    bot.close_position(SYM, pos, "Sortie BE pro (pic 0.60R)", 89800.0, 0.001, 0.14, ENTRY1_MS + 900_000)
 
     assert len(bot.trade_journal) == 1
     line1 = bot.trade_journal[0]
