@@ -79,7 +79,7 @@ jobs:
           cd /tmp/paper-state
           git add freqtrade_kilo/state/forward.json
           git diff --cached --quiet || git commit -m "forward paper state $(date -u +%FT%TZ)"
-          git push origin paper-state
+          git push origin HEAD:paper-state
       - name: Publier les preuves paper
         if: always()
         uses: actions/upload-artifact@v4
