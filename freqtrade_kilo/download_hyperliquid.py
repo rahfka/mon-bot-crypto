@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "user_data" / "data" / "hyperliquid"
+OUT = ROOT / "user_data" / "data" / "hyperliquid" / "futures"
 OUT.mkdir(parents=True, exist_ok=True)
 
 # Hyperliquid returns at most about 5000 candles per request.

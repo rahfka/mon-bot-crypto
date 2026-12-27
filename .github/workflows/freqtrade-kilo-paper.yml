@@ -34,6 +34,7 @@ jobs:
         run: .venv/bin/python download_hyperliquid.py
       - name: Backtest Freqtrade récent avec protections
         run: |
+          set -o pipefail
           mkdir -p logs user_data/backtest_results
           .venv/bin/python run_freqtrade.py backtesting \
             --strategy BtcKiloShadowStrategy \
