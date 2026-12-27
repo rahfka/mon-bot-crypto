@@ -64,7 +64,7 @@ body = {
         },
     ],
     "temperature": 0,
-    "max_tokens": 220,
+    "max_tokens": 1200,
 }
 cmd = [
     "curl", "-sS", "--max-time", "60", "-w", "\n%{http_code}",
