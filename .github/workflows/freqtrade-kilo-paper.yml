@@ -47,7 +47,9 @@ jobs:
             2>&1 | tee logs/backtest.log
       - name: Avis Kilo shadow
         if: always()
-        run: .venv/bin/python kilo_shadow.py | tee logs/kilo-shadow.json
+        run: |
+          set -o pipefail
+          .venv/bin/python kilo_shadow.py | tee logs/kilo-shadow.json
       - name: Publier les preuves paper
         if: always()
         uses: actions/upload-artifact@v4
