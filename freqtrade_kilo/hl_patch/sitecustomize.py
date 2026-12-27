@@ -28,18 +28,63 @@ try:
             result.append(data)
         return self.parse_markets(result)
 
-    def _hip3_empty(self, params=None):
-        return []
+    def _hip3_xyz(self, params=None):
+        # HIP-3 xyz uniquement (GOLD), via type meta + dex (metaAndAssetCtxs retire).
+        dexes = self.publicPostInfo({"type": "perpDexs"})
+        offset = 110000
+        for i, d in enumerate(dexes or []):
+            if isinstance(d, dict) and d.get("name") == "xyz":
+                offset = 110000 + (i - 1) * 10000
+                break
+        response = self.publicPostInfo({"type": "meta", "dex": "xyz"})
+        universe = self.safe_list(response, "universe", [])
+        self.options["hip3TokensByName"] = {}
+        result = []
+        for j in range(len(universe)):
+            data = dict(self.safe_dict(universe, j, {}))
+            name = self.safe_string(data, "name")
+            if name != "xyz:GOLD":
+                continue
+            data["baseId"] = j + offset
+            data["collateralToken"] = "0"
+            data["collateralTokenName"] = "USDC"
+            data["hip3"] = True
+            data["dex"] = "xyz"
+            self.options["hip3TokensByName"][name] = {"quote": "USDC", "code": "XYZ-GOLD"}
+            result.append(data)
+        return self.parse_markets(result)
 
-    async def _hip3_empty_async(self, params=None):
-        return []
+    async def _hip3_xyz_async(self, params=None):
+        dexes = await self.publicPostInfo({"type": "perpDexs"})
+        offset = 110000
+        for i, d in enumerate(dexes or []):
+            if isinstance(d, dict) and d.get("name") == "xyz":
+                offset = 110000 + (i - 1) * 10000
+                break
+        response = await self.publicPostInfo({"type": "meta", "dex": "xyz"})
+        universe = self.safe_list(response, "universe", [])
+        self.options["hip3TokensByName"] = {}
+        result = []
+        for j in range(len(universe)):
+            data = dict(self.safe_dict(universe, j, {}))
+            name = self.safe_string(data, "name")
+            if name != "xyz:GOLD":
+                continue
+            data["baseId"] = j + offset
+            data["collateralToken"] = "0"
+            data["collateralTokenName"] = "USDC"
+            data["hip3"] = True
+            data["dex"] = "xyz"
+            self.options["hip3TokensByName"][name] = {"quote": "USDC", "code": "XYZ-GOLD"}
+            result.append(data)
+        return self.parse_markets(result)
 
     for cls in (ccxt.hyperliquid,):
         cls.fetch_swap_markets = _swap_markets
-        cls.fetch_hip3_markets = _hip3_empty
+        cls.fetch_hip3_markets = _hip3_xyz
     for cls in (ccxt_async.hyperliquid,):
         cls.fetch_swap_markets = _swap_markets_async
-        cls.fetch_hip3_markets = _hip3_empty_async
+        cls.fetch_hip3_markets = _hip3_xyz_async
 except Exception:
     pass
 

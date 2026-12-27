@@ -102,7 +102,15 @@ class BtcKiloShadowStrategy(IStrategy):
     target_r = 2.5
 
     def informative_pairs(self):
-        return [("BTC/USDC:USDC", "1h"), ("BTC/USDC:USDC", "4h")]
+        pairs = []
+        whitelist = []
+        try:
+            whitelist = self.dp.current_whitelist()
+        except Exception:
+            whitelist = []
+        for pair in whitelist or ["BTC/USDC:USDC"]:
+            pairs += [(pair, "1h"), (pair, "4h")]
+        return pairs
 
     @informative("1h")
     def populate_indicators_1h(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
