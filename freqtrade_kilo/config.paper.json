@@ -35,7 +35,9 @@
           "types": [
             "swap"
           ]
-        }
+        },
+        "hip3TokensByName": {},
+        "cachedCurrenciesById": {}
       }
     },
     "ccxt_config": {
@@ -45,7 +47,9 @@
           "types": [
             "swap"
           ]
-        }
+        },
+        "hip3TokensByName": {},
+        "cachedCurrenciesById": {}
       }
     },
     "key": "",
