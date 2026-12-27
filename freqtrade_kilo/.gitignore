@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+state/config.runtime.json
+user_data/data/
+user_data/backtest_results/
+user_data/*.sqlite
+logs/*.log
+.env
