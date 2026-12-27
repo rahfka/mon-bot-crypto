@@ -1,0 +1,60 @@
+name: Paper Freqtrade + Kilo shadow
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+      KILO_MODEL: kilo-auto/free
+      CRYPTO_FREQ_KILO_HOME: ${{ github.workspace }}/freqtrade_kilo
+    defaults:
+      run:
+        working-directory: freqtrade_kilo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Installer Freqtrade
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt
+      - name: Télécharger les bougies publiques Hyperliquid BTC
+        run: .venv/bin/python download_hyperliquid.py
+      - name: Backtest Freqtrade récent avec protections
+        run: |
+          mkdir -p logs user_data/backtest_results
+          .venv/bin/python run_freqtrade.py backtesting \
+            --strategy BtcKiloShadowStrategy \
+            --timeframe 15m \
+            --timerange 20261120- \
+            --enable-protections \
+            --fee 0.00045 \
+            --export trades \
+            --backtest-directory user_data/backtest_results \
+            2>&1 | tee logs/backtest.log
+      - name: Avis Kilo shadow
+        if: always()
+        run: .venv/bin/python kilo_shadow.py | tee logs/kilo-shadow.json
+      - name: Publier les preuves paper
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-proof-${{ github.run_number }}
+          path: |
+            freqtrade_kilo/logs/
+            freqtrade_kilo/state/kilo-shadow.jsonl
+            freqtrade_kilo/user_data/backtest_results/
+          if-no-files-found: warn
+          retention-days: 30
