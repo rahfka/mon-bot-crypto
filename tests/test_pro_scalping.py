@@ -118,21 +118,21 @@ def test_volume_faible_bloque():
 
 def test_trailing_long_phases():
     entry, sl_pct = 100.0, 0.5
-    # Avant +1R : stop initial.
-    assert pro_scalping.trailing_sl_price("long", entry, 100.3, sl_pct, 0.6) == 99.5
-    # Entre +1R et +1,5R : breakeven frais couverts (+0,10 %).
-    assert pro_scalping.trailing_sl_price("long", entry, 100.6, sl_pct, 1.2) == 100.1
-    # À partir de +1,5R : trailing 0,5R (0,25) derrière le pic.
-    assert pro_scalping.trailing_sl_price("long", entry, 102.0, sl_pct, 4.0) == 101.75
+    # Avant +0,5R : stop initial (seuils PR #32 du 26/12).
+    assert pro_scalping.trailing_sl_price("long", entry, 100.2, sl_pct, 0.4) == 99.5
+    # Entre +0,5R et +0,75R : breakeven frais couverts (+0,10 %).
+    assert pro_scalping.trailing_sl_price("long", entry, 100.3, sl_pct, 0.6) == 100.1
+    # À partir de +0,75R : trailing 0,35R (0,175) derrière le pic.
+    assert abs(pro_scalping.trailing_sl_price("long", entry, 102.0, sl_pct, 4.0) - 101.825) < 1e-9
     # Le trailing ne repasse jamais sous le breakeven.
-    assert pro_scalping.trailing_sl_price("long", entry, 100.8, sl_pct, 1.6) == 100.55
+    assert abs(pro_scalping.trailing_sl_price("long", entry, 100.4, sl_pct, 0.8) - 100.225) < 1e-9
 
 
 def test_trailing_short_phases():
     entry, sl_pct = 100.0, 0.5
-    assert pro_scalping.trailing_sl_price("short", entry, 99.7, sl_pct, 0.6) == 100.5
-    assert pro_scalping.trailing_sl_price("short", entry, 99.4, sl_pct, 1.2) == 99.9
-    assert pro_scalping.trailing_sl_price("short", entry, 98.0, sl_pct, 4.0) == 98.25
+    assert pro_scalping.trailing_sl_price("short", entry, 99.8, sl_pct, 0.4) == 100.5
+    assert pro_scalping.trailing_sl_price("short", entry, 99.7, sl_pct, 0.6) == 99.9
+    assert abs(pro_scalping.trailing_sl_price("short", entry, 98.0, sl_pct, 4.0) - 98.175) < 1e-9
 
 
 def test_pro_tp_price_plafond_4r():
@@ -175,7 +175,8 @@ def test_gestion_pro_sans_tp_legacy():
 
 def test_exit_reason():
     assert pro_scalping.exit_reason_for(0.4, -1.0) == "SL"
-    assert pro_scalping.exit_reason_for(1.2, 0.1) == "BE"
+    assert pro_scalping.exit_reason_for(0.6, 0.1) == "BE"
+    assert pro_scalping.exit_reason_for(1.2, 0.1) == "TRAIL"
     assert pro_scalping.exit_reason_for(2.0, 1.4) == "TRAIL"
     assert pro_scalping.exit_reason_for(4.0, 3.9) == "TP"
 
