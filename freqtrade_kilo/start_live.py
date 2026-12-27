@@ -1,0 +1,60 @@
+"""Demarrage Freqtrade reel petit sur Render.
+
+Securite :
+- dry_run par defaut TRUE. Le passage en reel exige FREQTRADE_DRY_RUN=false
+  pose manuellement par le proprietaire dans Render (son geste).
+- Cles uniquement via variables d'environnement Render :
+  HL_WALLET_ADDRESS (adresse publique du compte) et HL_PRIVATE_KEY
+  (cle agent Hyperliquid, peut trader, ne peut pas retirer).
+  Jamais affichees, jamais commitees.
+- 1 trade max, BTC seul, levier <= 2 (strategie), stop sur l'echange.
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main():
+    dry_run = os.environ.get("FREQTRADE_DRY_RUN", "true").strip().lower() != "false"
+    wallet = os.environ.get("HL_WALLET_ADDRESS", "").strip()
+    private_key = os.environ.get("HL_PRIVATE_KEY", "").strip()
+    if not dry_run and (not wallet or not private_key):
+        print("REFUS: FREQTRADE_DRY_RUN=false mais HL_WALLET_ADDRESS/HL_PRIVATE_KEY absentes.")
+        sys.exit(1)
+    config = json.loads((ROOT / "config.paper.json").read_text())
+    config["dry_run"] = dry_run
+    config["bot_name"] = "btc-freqtrade-kilo-live" if not dry_run else "btc-freqtrade-kilo-paper"
+    config["db_url"] = "sqlite:///user_data/tradesv3.live.sqlite"
+    config["stake_amount"] = "unlimited"
+    config["tradable_balance_ratio"] = 0.99
+    config["exchange"]["key"] = wallet
+    config["exchange"]["secret"] = private_key
+    port = int(os.environ.get("PORT", "8080"))
+    config["api_server"].update({
+        "enabled": True,
+        "listen_ip_address": "0.0.0.0",
+        "listen_port": port,
+        "username": os.environ.get("FT_API_USER", "freqtrade"),
+        "password": os.environ.get("FT_API_PASSWORD", "change-me-in-render"),
+        "jwt_secret_key": os.environ.get("FT_JWT_SECRET", "change-me-in-render-jwt"),
+        "ws_token": os.environ.get("FT_WS_TOKEN", "change-me-in-render-ws"),
+    })
+    runtime = ROOT / "state" / "config.live.runtime.json"
+    runtime.parent.mkdir(parents=True, exist_ok=True)
+    runtime.write_text(json.dumps(config))
+    runtime.chmod(0o600)
+    print(f"Freqtrade demarre: dry_run={dry_run} pair=BTC/USDC:USDC max_open=1 levier<=2")
+    cmd = [sys.executable, "-m", "freqtrade", "trade",
+           "--config", str(runtime),
+           "--strategy", "BtcKiloShadowStrategy",
+           "--strategy-path", str(ROOT / "user_data" / "strategies"),
+           "--userdir", str(ROOT / "user_data")]
+    os.execv(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    main()
