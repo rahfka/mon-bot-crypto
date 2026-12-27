@@ -6,7 +6,7 @@ on:
     - cron: "7 * * * *"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   paper:
@@ -50,6 +50,28 @@ jobs:
         run: |
           set -o pipefail
           .venv/bin/python kilo_shadow.py | tee logs/kilo-shadow.json
+      - name: Journal forward paper (vrais trades en avant)
+        if: always()
+        env:
+          KILO_AVIS_FILE: logs/kilo-shadow.json
+        run: |
+          set -o pipefail
+          mkdir -p state logs
+          git fetch origin paper-state 2>/dev/null || true
+          git show origin/paper-state:freqtrade_kilo/state/forward.json > state/forward.json 2>/dev/null || rm -f state/forward.json
+          .venv/bin/python forward_paper.py | tee logs/forward.json
+      - name: Persister l'état forward sur paper-state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git worktree add /tmp/paper-state origin/paper-state 2>/dev/null || git worktree add --orphan -b paper-state /tmp/paper-state
+          mkdir -p /tmp/paper-state/freqtrade_kilo/state
+          cp state/forward.json /tmp/paper-state/freqtrade_kilo/state/forward.json
+          cd /tmp/paper-state
+          git add freqtrade_kilo/state/forward.json
+          git diff --cached --quiet || git commit -m "forward paper state $(date -u +%FT%TZ)"
+          git push origin paper-state
       - name: Publier les preuves paper
         if: always()
         uses: actions/upload-artifact@v4
@@ -58,6 +80,7 @@ jobs:
           path: |
             freqtrade_kilo/logs/
             freqtrade_kilo/state/kilo-shadow.jsonl
+            freqtrade_kilo/state/forward.json
             freqtrade_kilo/user_data/backtest_results/
           if-no-files-found: warn
           retention-days: 30
