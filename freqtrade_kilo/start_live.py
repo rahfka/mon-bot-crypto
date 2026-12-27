@@ -11,6 +11,7 @@ Securite :
 """
 import json
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -31,6 +32,7 @@ def main():
     config["db_url"] = "sqlite:///user_data/tradesv3.live.sqlite"
     config["stake_amount"] = "unlimited"
     config["tradable_balance_ratio"] = 0.99
+    config["cancel_open_orders_on_exit"] = False
     config["exchange"]["key"] = wallet
     config["exchange"]["wallet_address"] = wallet
     config["exchange"]["secret"] = private_key
@@ -41,9 +43,9 @@ def main():
         "listen_ip_address": "0.0.0.0",
         "listen_port": port,
         "username": os.environ.get("FT_API_USER", "freqtrade"),
-        "password": os.environ.get("FT_API_PASSWORD", "change-me-in-render-password"),
-        "jwt_secret_key": os.environ.get("FT_JWT_SECRET", "change-me-in-render-jwt-secret-32chars-min"),
-        "ws_token": os.environ.get("FT_WS_TOKEN", "change-me-in-render-ws-token-32chars-minimum"),
+        "password": os.environ.get("FT_API_PASSWORD") or secrets.token_urlsafe(24),
+        "jwt_secret_key": os.environ.get("FT_JWT_SECRET") or secrets.token_urlsafe(32),
+        "ws_token": os.environ.get("FT_WS_TOKEN") or secrets.token_urlsafe(32),
     })
     runtime = ROOT / "state" / "config.live.runtime.json"
     runtime.parent.mkdir(parents=True, exist_ok=True)
