@@ -60,6 +60,12 @@ jobs:
           git fetch origin paper-state 2>/dev/null || true
           git show origin/paper-state:freqtrade_kilo/state/forward.json > state/forward.json 2>/dev/null || rm -f state/forward.json
           .venv/bin/python forward_paper.py | tee logs/forward.json
+      - name: Preuve dry-run or xyz GOLD
+        working-directory: freqtrade_kilo
+        run: |
+          set -o pipefail
+          PYTHONPATH=hl_patch timeout 100 freqtrade trade --config config.gold.dry.json --strategy BtcKiloShadowStrategy --dry-run 2>&1 | tee logs/gold-dryrun.log || true
+          grep -E "Runmode set to dry_run|XYZ-GOLD|RUNNING|heartbeat" logs/gold-dryrun.log | tail -20
       - name: Persister l'état forward sur paper-state
         if: always()
         run: |
