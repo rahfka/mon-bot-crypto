@@ -45,7 +45,8 @@
         "builderFee": false,
         "fetchMarkets": {
           "types": [
-            "swap"
+            "swap",
+            "hip3"
           ]
         },
         "hip3TokensByName": {},
