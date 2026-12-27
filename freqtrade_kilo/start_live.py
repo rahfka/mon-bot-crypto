@@ -39,9 +39,9 @@ def main():
         "listen_ip_address": "0.0.0.0",
         "listen_port": port,
         "username": os.environ.get("FT_API_USER", "freqtrade"),
-        "password": os.environ.get("FT_API_PASSWORD", "change-me-in-render"),
-        "jwt_secret_key": os.environ.get("FT_JWT_SECRET", "change-me-in-render-jwt"),
-        "ws_token": os.environ.get("FT_WS_TOKEN", "change-me-in-render-ws"),
+        "password": os.environ.get("FT_API_PASSWORD", "change-me-in-render-password"),
+        "jwt_secret_key": os.environ.get("FT_JWT_SECRET", "change-me-in-render-jwt-secret-32chars-min"),
+        "ws_token": os.environ.get("FT_WS_TOKEN", "change-me-in-render-ws-token-32chars-minimum"),
     })
     runtime = ROOT / "state" / "config.live.runtime.json"
     runtime.parent.mkdir(parents=True, exist_ok=True)
