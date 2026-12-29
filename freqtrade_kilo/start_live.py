@@ -7,8 +7,7 @@ Securite :
   HL_WALLET_ADDRESS (adresse publique du compte) et HL_PRIVATE_KEY
   (cle agent Hyperliquid, peut trader, ne peut pas retirer).
   Jamais affichees, jamais commitees.
-- 2 trades max, BTC + XYZ-GOLD (HIP-3 xyz), levier <= 2 (strategie),
-  risque 0,5 % par trade, stop sur l'echange. Decision utilisateur 27/12.
+- 2 trades max, BTC + XYZ-GOLD (HIP-3 xyz), levier 10, marge prudente notionnel ~16, stop sur l'echange. Decision utilisateur 27/12.
 """
 import json
 import os
@@ -59,7 +58,7 @@ def main():
     runtime.write_text(json.dumps(config))
     runtime.chmod(0o600)
     os.environ["PYTHONPATH"] = str(ROOT / "hl_patch") + os.pathsep + os.environ.get("PYTHONPATH", "")
-    print(f"Freqtrade demarre: dry_run={dry_run} pairs=BTC,XYZ-GOLD max_open=2 levier<=2")
+    print(f"Freqtrade demarre: dry_run={dry_run} pairs=BTC,XYZ-GOLD max_open=2 levier10 marge prudente notionnel~16")
     cmd = [sys.executable, "-m", "freqtrade", "trade",
            "--config", str(runtime),
            "--strategy", "BtcKiloShadowStrategy",

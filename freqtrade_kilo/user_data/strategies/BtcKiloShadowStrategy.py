@@ -57,7 +57,7 @@ class BtcKiloShadowStrategy(IStrategy):
     startup_candle_count = 300
 
     # Hard maximum loss on margin. With leverage 2 this is about -1.2% price.
-    stoploss = -0.024
+    stoploss = -0.20  # hard cap margin at lev10 = 2% price; custom ATR stop tighter
     use_custom_stoploss = True
     trailing_stop = False
 
@@ -95,11 +95,12 @@ class BtcKiloShadowStrategy(IStrategy):
     ]
 
     # 1R is defined from ATR at entry. These are price-distance multiples.
-    atr_stop_multiple = 1.2
+    atr_stop_multiple = 2.5
+    gold_atr_stop_multiple = 3.0
     breakeven_r = 0.5
     trail_start_r = 0.75
     trail_distance_r = 0.35
-    target_r = 2.5
+    target_r = 2.0
 
     def informative_pairs(self):
         pairs = []
@@ -137,83 +138,49 @@ class BtcKiloShadowStrategy(IStrategy):
         dataframe["volume_ma"] = dataframe["volume"].rolling(20).mean()
         dataframe["range_high_20"] = dataframe["high"].shift(1).rolling(20).max()
         dataframe["range_low_20"] = dataframe["low"].shift(1).rolling(20).min()
+        dataframe["donch_high_30"] = dataframe["high"].shift(1).rolling(30).max()
+        dataframe["donch_low_30"] = dataframe["low"].shift(1).rolling(30).min()
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        # Informative columns are suffixed _1h / _4h by Freqtrade.
-        long_trend = (
-            (dataframe["ema20_4h"] > dataframe["ema50_4h"])
-            & (dataframe["close_1h"] > dataframe["ema20_1h"])
-            & (dataframe["ema20_1h"] > dataframe["ema50_1h"])
-        )
-        short_trend = (
-            (dataframe["ema20_4h"] < dataframe["ema50_4h"])
-            & (dataframe["close_1h"] < dataframe["ema20_1h"])
-            & (dataframe["ema20_1h"] < dataframe["ema50_1h"])
-        )
-        # Pullback reclaim/rejection on 15m, not chasing a vertical candle.
-        long_trigger = (
-            (dataframe["close"].shift(1) <= dataframe["ema20"].shift(1))
-            & (dataframe["close"] > dataframe["ema20"])
-            & (dataframe["close"] > dataframe["open"])
-        )
-        short_trigger = (
-            (dataframe["close"].shift(1) >= dataframe["ema20"].shift(1))
-            & (dataframe["close"] < dataframe["ema20"])
-            & (dataframe["close"] < dataframe["open"])
-        )
-        sane_volatility = dataframe["atr_pct"].between(0.0005, 0.01)
-        enough_volume = dataframe["volume"] > (0.7 * dataframe["volume_ma"])
-
-        dataframe.loc[
-            long_trend
-            & long_trigger
-            & sane_volatility
-            & enough_volume
-            & dataframe["rsi"].between(45, 68),
-            ["enter_long", "enter_tag"],
-        ] = (1, "btc_long_4h_1h_pullback")
-        dataframe.loc[
-            short_trend
-            & short_trigger
-            & sane_volatility
-            & enough_volume
-            & dataframe["rsi"].between(32, 55),
-            ["enter_short", "enter_tag"],
-        ] = (1, "btc_short_4h_1h_pullback")
+        pair = metadata.get("pair", "")
+        if "GOLD" in pair:
+            long_sig = (dataframe["rsi"].shift(1) < 35) & (dataframe["rsi"] >= 35)
+            short_sig = (dataframe["rsi"].shift(1) > 65) & (dataframe["rsi"] <= 65)
+            dataframe.loc[long_sig, ["enter_long", "enter_tag"]] = (1, "gold_rsi35_meanrev")
+            dataframe.loc[short_sig, ["enter_short", "enter_tag"]] = (1, "gold_rsi65_meanrev")
+        else:
+            long_sig = dataframe["close"] > dataframe["donch_high_30"]
+            short_sig = dataframe["close"] < dataframe["donch_low_30"]
+            dataframe.loc[long_sig, ["enter_long", "enter_tag"]] = (1, "btc_donchian30_long")
+            dataframe.loc[short_sig, ["enter_short", "enter_tag"]] = (1, "btc_donchian30_short")
         return dataframe
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        dataframe.loc[
-            (dataframe["ema20_4h"] < dataframe["ema50_4h"])
-            & (dataframe["close"] < dataframe["ema50"]),
-            ["exit_long", "exit_tag"],
-        ] = (1, "structure_long_broken")
-        dataframe.loc[
-            (dataframe["ema20_4h"] > dataframe["ema50_4h"])
-            & (dataframe["close"] > dataframe["ema50"]),
-            ["exit_short", "exit_tag"],
-        ] = (1, "structure_short_broken")
         return dataframe
 
     def leverage(self, pair, current_time, current_rate, proposed_leverage, max_leverage, entry_tag, side, **kwargs):
-        return min(2.0, max_leverage)
+        return min(10.0, max_leverage)
 
     def custom_stake_amount(self, pair, current_time, current_rate, proposed_stake, min_stake, max_stake, leverage, entry_tag, side, **kwargs):
-        """Risk about 0.5% of paper wallet if the ATR stop is hit.
-
-        Freqtrade stake is margin. Notional = stake * leverage.
-        We approximate stop distance with the hard price stop (1.2% at lev 2)
-        and cap stake at 25% of available wallet. Exchange minimum wins.
-        """
-        wallet = max_stake
-        risk_budget = wallet * 0.005
-        stop_price_distance = abs(self.stoploss) / max(leverage, 1.0)
-        stake_for_risk = risk_budget / max(stop_price_distance * leverage, 1e-9)
-        stake = min(stake_for_risk, wallet * 0.25, proposed_stake if proposed_stake else wallet)
+        # Prudent margin: notional target 16 USDC at lev10 (backtest 14.16),
+        # cap 5% wallet margin per position, exchange minimum wins.
+        stake = min(16.0 / max(leverage, 1.0), max_stake * 0.05)
         if min_stake:
             stake = max(stake, min_stake)
         return min(stake, max_stake)
+
+    def _entry_atr_distance(self, pair, trade) -> float:
+        mult = self.gold_atr_stop_multiple if "GOLD" in pair else self.atr_stop_multiple
+        try:
+            df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            past = df[df["date"] <= trade.open_date_utc]
+            atr = float(past.iloc[-1]["atr"]) if len(past) else 0.0
+            if atr > 0 and trade.open_rate:
+                return min(mult * atr / float(trade.open_rate), 0.02)
+        except Exception:
+            pass
+        return 0.0107 if "GOLD" not in pair else 0.008
 
     def _initial_risk_distance(self, trade: Trade) -> float:
         # Recover the intended 1R price distance from the hard stop:
@@ -222,37 +189,13 @@ class BtcKiloShadowStrategy(IStrategy):
         return abs(self.stoploss) / lev
 
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, after_fill, **kwargs):
-        """Breakeven at +0.5R, then trail 0.35R behind price from +0.75R.
-
-        current_profit is margin profit ratio. Convert R using hard-stop risk:
-        1R margin profit = abs(stoploss). The returned value is distance from
-        current_rate, as required by Freqtrade.
-        """
-        risk_margin = abs(self.stoploss)
-        profit_r = current_profit / risk_margin if risk_margin else 0.0
-        open_rate = float(trade.open_rate)
-        is_short = bool(getattr(trade, "is_short", False))
-
-        if profit_r >= self.trail_start_r:
-            trail_distance_price = current_rate * self._initial_risk_distance(trade) * self.trail_distance_r
-            if is_short:
-                stop_price = current_rate + trail_distance_price
-            else:
-                stop_price = current_rate - trail_distance_price
-            lev = float(getattr(trade, "leverage", 1.0) or 1.0)
-            return -stoploss_from_absolute(stop_price, current_rate, is_short=is_short, leverage=lev)
-        if profit_r >= self.breakeven_r:
-            # Small buffer for fees/slippage: 0.05R beyond entry.
-            buffer_price = open_rate * self._initial_risk_distance(trade) * 0.05
-            stop_price = open_rate - buffer_price if is_short else open_rate + buffer_price
-            lev = float(getattr(trade, "leverage", 1.0) or 1.0)
-            return -stoploss_from_absolute(stop_price, current_rate, is_short=is_short, leverage=lev)
-        return self.stoploss
+        lev = float(getattr(trade, "leverage", 10.0) or 10.0)
+        return -min(self._entry_atr_distance(pair, trade) * lev, 0.20)
 
     def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
-        profit_r = current_profit / abs(self.stoploss)
-        if profit_r >= self.target_r:
-            return "target_2_5R"
+        lev = float(getattr(trade, "leverage", 10.0) or 10.0)
+        if current_profit >= self.target_r * self._entry_atr_distance(pair, trade) * lev:
+            return "target_2R"
         return None
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force, current_time, entry_tag, side, **kwargs) -> bool:
