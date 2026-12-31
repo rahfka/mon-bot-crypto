@@ -1,13 +1,6 @@
 {
- "wallet": 994.50073,
- "open": {
-  "side": "long",
-  "entry": 51104.0,
-  "entry_time": "2026-12-31T07:15:00+00:00",
-  "notional": 414.38,
-  "peak": 51301.0,
-  "kilo_avis": null
- },
+ "wallet": 989.155228,
+ "open": null,
  "closed": [
   {
    "side": "long",
@@ -34,8 +27,21 @@
    "reason": "stop_trailing",
    "pnl_usdc": -5.3743,
    "r_multiple": -1.075
+  },
+  {
+   "side": "long",
+   "entry": 51104.0,
+   "entry_time": "2026-12-31T07:15:00+00:00",
+   "notional": 414.38,
+   "peak": 51348.0,
+   "kilo_avis": null,
+   "exit": 50490.752,
+   "exit_time": "2026-12-31T14:45:00+00:00",
+   "reason": "stop_trailing",
+   "pnl_usdc": -5.3455,
+   "r_multiple": -1.075
   }
  ],
- "last_processed": "2026-12-31T07:30:00+00:00",
+ "last_processed": "2026-12-31T16:00:00+00:00",
  "started": "2026-12-27T12:30:00+00:00"
 }
