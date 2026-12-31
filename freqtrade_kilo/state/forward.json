@@ -1,6 +1,13 @@
 {
  "wallet": 994.50073,
- "open": null,
+ "open": {
+  "side": "long",
+  "entry": 51104.0,
+  "entry_time": "2026-12-31T07:15:00+00:00",
+  "notional": 414.38,
+  "peak": 51301.0,
+  "kilo_avis": null
+ },
  "closed": [
   {
    "side": "long",
@@ -29,6 +36,6 @@
    "r_multiple": -1.075
   }
  ],
- "last_processed": "2026-12-31T00:00:00+00:00",
+ "last_processed": "2026-12-31T07:30:00+00:00",
  "started": "2026-12-27T12:30:00+00:00"
 }
