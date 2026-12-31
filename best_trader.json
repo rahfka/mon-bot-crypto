@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-30 23:20:04 UTC",
+  "updated_at_utc": "2026-12-31 04:55:49 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
@@ -20,110 +20,151 @@
     "stale": true
   },
   "best_btc": {
-    "address": "0xaebd5fcfe9894d3cc67829c8088d5e999a9fe99c",
+    "address": "0x753998bd5c477cd006fdeb67c5f402539ae95384",
     "specialty": "BTC",
-    "account_value": 20492.53,
-    "asset_closed_pnl": 19125.29,
-    "asset_fills_count": 131,
-    "completed_trades": 21,
-    "median_hold_hours": 2.18,
-    "expectancy_usd": 910.73,
-    "max_drawdown_pct": 4.6,
-    "asset_pnl_share_pct": 68.5,
+    "account_value": 286489.76,
+    "asset_closed_pnl": 196806.15,
+    "asset_fills_count": 1835,
+    "completed_trades": 28,
+    "median_hold_hours": 8.83,
+    "expectancy_usd": 7028.79,
+    "max_drawdown_pct": 0.5,
+    "asset_pnl_share_pct": 100.5,
     "qualified": true,
-    "pnl_week": 13395.13,
-    "pnl_month": 24209.03,
-    "roi_month_pct": 281.26,
-    "win_rate_pct": 57.14,
-    "profit_factor": 18.56,
+    "pnl_week": 150043.55,
+    "pnl_month": 253096.04,
+    "roi_month_pct": 1135.36,
+    "win_rate_pct": 64.29,
+    "profit_factor": 82.42,
     "trades_per_day": 0.51,
-    "current_leverage": 4.48,
+    "current_leverage": 10.76,
     "open_positions": [
       {
         "coin": "BTC",
-        "side": "short",
-        "size": -1.75,
-        "entry_px": 50664.0
+        "side": "long",
+        "size": 60.0,
+        "entry_px": 49616.6
       }
     ],
     "open_positions_count": 1,
-    "score": 105.4,
-    "updated_at_utc": "2026-12-30T04:47:52.258804+00:00",
-    "stale": true
+    "score": 110.25,
+    "updated_at_utc": "2026-12-31T04:53:12.493136+00:00"
   },
   "top_gold": [],
-  "top_btc": [],
+  "top_btc": [
+    {
+      "address": "0x753998bd5c477cd006fdeb67c5f402539ae95384",
+      "specialty": "BTC",
+      "account_value": 286489.76,
+      "asset_closed_pnl": 196806.15,
+      "asset_fills_count": 1835,
+      "completed_trades": 28,
+      "median_hold_hours": 8.83,
+      "expectancy_usd": 7028.79,
+      "max_drawdown_pct": 0.5,
+      "asset_pnl_share_pct": 100.5,
+      "qualified": true,
+      "pnl_week": 150043.55,
+      "pnl_month": 253096.04,
+      "roi_month_pct": 1135.36,
+      "win_rate_pct": 64.29,
+      "profit_factor": 82.42,
+      "trades_per_day": 0.51,
+      "current_leverage": 10.76,
+      "open_positions": [
+        {
+          "coin": "BTC",
+          "side": "long",
+          "size": 60.0,
+          "entry_px": 49616.6
+        }
+      ],
+      "open_positions_count": 1,
+      "score": 110.25,
+      "updated_at_utc": "2026-12-31T04:53:12.493136+00:00"
+    }
+  ],
   "near_miss_gold": [],
   "near_miss_btc": [
     {
-      "address": "0x48fd36230abf36cb67c5f4f79281fbce66ece057",
+      "address": "0x585f4fbe2d2a889c286fa71fb81d01f30773f4b1",
       "asset": "BTC",
       "failures": [
-        "drawdown_eleve"
+        "dernier_trade_trop_ancien"
       ],
       "metrics": {
-        "completed_trades": 26,
-        "last_trade_age_days": 2.4,
-        "net_pnl": 6243.31,
-        "win_rate_pct": 57.69,
-        "median_hold_hours": 1.17,
-        "trades_per_day": 1.04,
-        "expectancy_usd": 240.13,
-        "max_drawdown_pct": 57.36,
-        "asset_pnl_share_pct": 50.3
+        "completed_trades": 32,
+        "last_trade_age_days": 47.55,
+        "net_pnl": 1328.99,
+        "win_rate_pct": 59.38,
+        "median_hold_hours": 0.33,
+        "trades_per_day": 3.17,
+        "expectancy_usd": 41.53,
+        "max_drawdown_pct": 0.19,
+        "asset_pnl_share_pct": 100.0
       }
     },
     {
-      "address": "0xfec02e864c6c851b99ce669e218ab6480f7a45f0",
+      "address": "0x69767f759fb656e1692cf2e39a6b3b4be91a2882",
       "asset": "BTC",
       "failures": [
         "win_rate_bas"
       ],
       "metrics": {
-        "completed_trades": 236,
-        "last_trade_age_days": 1.45,
-        "net_pnl": 2534.57,
-        "win_rate_pct": 29.24,
-        "median_hold_hours": 0.66,
-        "trades_per_day": 4.18,
-        "expectancy_usd": 10.74,
-        "max_drawdown_pct": 10.71,
-        "asset_pnl_share_pct": 117.0
+        "completed_trades": 270,
+        "last_trade_age_days": 0.43,
+        "net_pnl": 9693.04,
+        "win_rate_pct": 26.67,
+        "median_hold_hours": 0.79,
+        "trades_per_day": 4.57,
+        "expectancy_usd": 35.9,
+        "max_drawdown_pct": 10.0,
+        "asset_pnl_share_pct": 102.1
       }
     },
     {
-      "address": "0x212dce60dcd9aba27b8f3ee21940129fe468f28c",
+      "address": "0xf7be84e0bfe95e1f3936011784176c5c25c47e71",
       "asset": "BTC",
       "failures": [
-        "trades_insuffisants"
+        "win_rate_bas"
       ],
       "metrics": {
-        "completed_trades": 12
+        "completed_trades": 74,
+        "last_trade_age_days": 2.22,
+        "net_pnl": 1364.64,
+        "win_rate_pct": 31.08,
+        "median_hold_hours": 1.97,
+        "trades_per_day": 1.52,
+        "expectancy_usd": 18.44,
+        "max_drawdown_pct": 19.22,
+        "asset_pnl_share_pct": 374.4
       }
     }
   ],
   "scan_diagnostics": {
-    "leaderboard_rows": 48960,
-    "after_prefilter": 3118,
+    "leaderboard_rows": 49136,
+    "after_prefilter": 4248,
     "analyzed": 400,
     "gold_failures": {
-      "trades_insuffisants": 209,
-      "compte_hors_plage": 165,
-      "levier_eleve": 16,
+      "trades_insuffisants": 200,
+      "compte_hors_plage": 179,
+      "levier_eleve": 11,
       "fills_insuffisants": 8,
       "erreur_api": 2
     },
     "btc_failures": {
-      "trades_insuffisants": 193,
-      "compte_hors_plage": 165,
-      "levier_eleve": 16,
-      "win_rate_bas": 15,
-      "drawdown_eleve": 13,
-      "dernier_trade_trop_ancien": 9,
+      "trades_insuffisants": 181,
+      "compte_hors_plage": 179,
+      "win_rate_bas": 17,
+      "dernier_trade_trop_ancien": 12,
+      "levier_eleve": 11,
+      "drawdown_eleve": 11,
+      "pnl_net_negatif": 10,
       "fills_insuffisants": 8,
-      "pnl_net_negatif": 6,
+      "specialite_faible": 6,
       "erreur_api": 2,
-      "specialite_faible": 2
+      "duree_mediane_longue": 1,
+      "frequence_hors_plage": 1
     }
   }
 }
