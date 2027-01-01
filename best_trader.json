@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2027-01-01 14:31:10 UTC",
+  "updated_at_utc": "2027-01-01 23:17:23 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
@@ -56,82 +56,82 @@
   "near_miss_gold": [],
   "near_miss_btc": [
     {
-      "address": "0xe1232ff2f459004543b6993d7ab0a70846e8142c",
+      "address": "0xaebd5fcfe9894d3cc67829c8088d5e999a9fe99c",
       "asset": "BTC",
       "failures": [
         "dernier_trade_trop_ancien"
       ],
       "metrics": {
-        "completed_trades": 31,
-        "last_trade_age_days": 22.36,
-        "net_pnl": 47247.94,
-        "win_rate_pct": 51.61,
-        "median_hold_hours": 0.39,
-        "trades_per_day": 6.62,
-        "expectancy_usd": 1524.13,
-        "max_drawdown_pct": 5.01,
-        "asset_pnl_share_pct": 100.2
+        "completed_trades": 21,
+        "last_trade_age_days": 7.53,
+        "net_pnl": 19125.29,
+        "win_rate_pct": 57.14,
+        "median_hold_hours": 2.18,
+        "trades_per_day": 0.51,
+        "expectancy_usd": 910.73,
+        "max_drawdown_pct": 3.26,
+        "asset_pnl_share_pct": 68.5
       }
     },
     {
-      "address": "0x012e43b23d3d6fe811b9265702b3fb55fef7dbfd",
+      "address": "0xbf1e78fcd3b89a8a3375e68a11a2e7412f24f2af",
       "asset": "BTC",
       "failures": [
-        "win_rate_bas"
+        "drawdown_eleve"
       ],
       "metrics": {
-        "completed_trades": 32,
-        "last_trade_age_days": 1.42,
-        "net_pnl": 19905.0,
-        "win_rate_pct": 46.88,
-        "median_hold_hours": 1.39,
-        "trades_per_day": 4.4,
-        "expectancy_usd": 622.03,
-        "max_drawdown_pct": 13.64,
-        "asset_pnl_share_pct": 98.2
+        "completed_trades": 30,
+        "last_trade_age_days": 1.26,
+        "net_pnl": 18810.47,
+        "win_rate_pct": 53.33,
+        "median_hold_hours": 1.01,
+        "trades_per_day": 0.53,
+        "expectancy_usd": 627.02,
+        "max_drawdown_pct": 40.63,
+        "asset_pnl_share_pct": 70.6
       }
     },
     {
-      "address": "0xb931cf0f25b44aed2bb5b4bc0aca048fe0d7d54c",
+      "address": "0x61913cc83c738726559b7b3b206345b0192353e1",
       "asset": "BTC",
       "failures": [
-        "win_rate_bas"
+        "dernier_trade_trop_ancien"
       ],
       "metrics": {
-        "completed_trades": 22,
-        "last_trade_age_days": 3.63,
-        "net_pnl": 5149.44,
-        "win_rate_pct": 40.91,
-        "median_hold_hours": 3.19,
-        "trades_per_day": 0.62,
-        "expectancy_usd": 234.07,
-        "max_drawdown_pct": 15.02,
-        "asset_pnl_share_pct": 68.6
+        "completed_trades": 89,
+        "last_trade_age_days": 10.35,
+        "net_pnl": 26608.21,
+        "win_rate_pct": 51.69,
+        "median_hold_hours": 1.23,
+        "trades_per_day": 2.06,
+        "expectancy_usd": 298.97,
+        "max_drawdown_pct": 9.78,
+        "asset_pnl_share_pct": 85.2
       }
     }
   ],
   "scan_diagnostics": {
-    "leaderboard_rows": 49275,
-    "after_prefilter": 8284,
+    "leaderboard_rows": 49224,
+    "after_prefilter": 7314,
     "analyzed": 400,
     "gold_failures": {
-      "compte_hors_plage": 229,
-      "trades_insuffisants": 140,
-      "fills_insuffisants": 15,
-      "levier_eleve": 15,
-      "erreur_api": 1
+      "compte_hors_plage": 218,
+      "trades_insuffisants": 149,
+      "fills_insuffisants": 16,
+      "levier_eleve": 14,
+      "erreur_api": 3
     },
     "btc_failures": {
-      "compte_hors_plage": 229,
-      "trades_insuffisants": 124,
-      "fills_insuffisants": 15,
-      "levier_eleve": 15,
-      "win_rate_bas": 11,
-      "drawdown_eleve": 10,
-      "dernier_trade_trop_ancien": 10,
-      "pnl_net_negatif": 7,
+      "compte_hors_plage": 218,
+      "trades_insuffisants": 131,
+      "fills_insuffisants": 16,
+      "drawdown_eleve": 16,
+      "levier_eleve": 14,
+      "dernier_trade_trop_ancien": 14,
+      "win_rate_bas": 13,
+      "pnl_net_negatif": 8,
+      "erreur_api": 3,
       "specialite_faible": 2,
-      "erreur_api": 1,
       "duree_mediane_longue": 1,
       "frequence_hors_plage": 1
     }
