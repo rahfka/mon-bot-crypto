@@ -1,5 +1,5 @@
 {
- "wallet": 989.155228,
+ "wallet": 989.0315830000001,
  "open": null,
  "closed": [
   {
@@ -40,8 +40,21 @@
    "reason": "stop_trailing",
    "pnl_usdc": -5.3455,
    "r_multiple": -1.075
+  },
+  {
+   "side": "short",
+   "entry": 46878.0,
+   "entry_time": "2027-01-02T13:45:00+00:00",
+   "notional": 412.15,
+   "peak": 46467.0,
+   "kilo_avis": null,
+   "exit": 46849.873199999995,
+   "exit_time": "2027-01-02T14:00:00+00:00",
+   "reason": "stop_trailing",
+   "pnl_usdc": -0.1236,
+   "r_multiple": -0.025
   }
  ],
- "last_processed": "2027-01-02T08:45:00+00:00",
+ "last_processed": "2027-01-02T15:45:00+00:00",
  "started": "2026-12-27T12:30:00+00:00"
 }
