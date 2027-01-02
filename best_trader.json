@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2027-01-02 04:46:00 UTC",
+  "updated_at_utc": "2027-01-02 13:03:38 UTC",
   "best_gold": {
     "address": "0x837686cfda8a79adfb8465d39240c54166bf9a1e",
     "specialty": "GOLD",
@@ -63,14 +63,32 @@
       ],
       "metrics": {
         "completed_trades": 21,
-        "last_trade_age_days": 7.75,
+        "last_trade_age_days": 8.1,
         "net_pnl": 19125.29,
         "win_rate_pct": 57.14,
         "median_hold_hours": 2.18,
         "trades_per_day": 0.51,
         "expectancy_usd": 910.73,
-        "max_drawdown_pct": 3.2,
+        "max_drawdown_pct": 3.18,
         "asset_pnl_share_pct": 68.5
+      }
+    },
+    {
+      "address": "0xf579c0aafc828dad272bd1ff07a0fcbd08828907",
+      "asset": "BTC",
+      "failures": [
+        "win_rate_bas"
+      ],
+      "metrics": {
+        "completed_trades": 40,
+        "last_trade_age_days": 0.05,
+        "net_pnl": 23792.44,
+        "win_rate_pct": 42.5,
+        "median_hold_hours": 2.16,
+        "trades_per_day": 1.32,
+        "expectancy_usd": 594.81,
+        "max_drawdown_pct": 23.56,
+        "asset_pnl_share_pct": 45.8
       }
     },
     {
@@ -82,40 +100,30 @@
       "metrics": {
         "completed_trades": 19
       }
-    },
-    {
-      "address": "0x61ceef212ff4a86933c69fb6aca2fe35d8f2a62b",
-      "asset": "BTC",
-      "failures": [
-        "trades_insuffisants"
-      ],
-      "metrics": {
-        "completed_trades": 11
-      }
     }
   ],
   "scan_diagnostics": {
-    "leaderboard_rows": 49128,
-    "after_prefilter": 3468,
+    "leaderboard_rows": 49102,
+    "after_prefilter": 3143,
     "analyzed": 400,
     "gold_failures": {
-      "trades_insuffisants": 207,
-      "compte_hors_plage": 168,
-      "fills_insuffisants": 13,
-      "levier_eleve": 11,
-      "erreur_api": 1
+      "trades_insuffisants": 222,
+      "compte_hors_plage": 155,
+      "fills_insuffisants": 15,
+      "levier_eleve": 6,
+      "erreur_api": 2
     },
     "btc_failures": {
-      "trades_insuffisants": 190,
-      "compte_hors_plage": 168,
-      "win_rate_bas": 16,
-      "fills_insuffisants": 13,
-      "drawdown_eleve": 13,
+      "trades_insuffisants": 204,
+      "compte_hors_plage": 155,
+      "win_rate_bas": 17,
+      "fills_insuffisants": 15,
       "dernier_trade_trop_ancien": 12,
-      "levier_eleve": 11,
+      "drawdown_eleve": 12,
       "pnl_net_negatif": 7,
-      "specialite_faible": 2,
-      "erreur_api": 1,
+      "levier_eleve": 6,
+      "specialite_faible": 3,
+      "erreur_api": 2,
       "frequence_hors_plage": 1
     }
   }
